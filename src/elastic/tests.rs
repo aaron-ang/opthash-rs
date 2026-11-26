@@ -412,7 +412,7 @@ fn query_schedule_stays_in_position_order_through_every_extension() {
     let mut extensions_in_place = 0;
     while high_water < QUERY_POSITION_CAP {
         // While a level is left, each step first brings in the next one,
-        // which rebuilds the schedule up to the high water reached so far.
+        // whose routes up to the high water reached so far join the others.
         // The steps after that extend it in place.
         if (table.scheduled_levels as usize) < level_count {
             table.schedule_levels_through(table.scheduled_levels as usize);
@@ -2965,7 +2965,7 @@ fn settled_plan_stays_readable_past_a_leaked_drain() {
 }
 
 #[test]
-fn rebuild_that_keeps_the_grouped_levels_writes_no_group_route_again() {
+fn levels_joining_past_the_grouped_ones_write_no_group_route_again() {
     let mut table = table_with_slots(1 << 8, IdentityBuildHasher);
     let level_count = table.levels.len();
     let (whole, fitted) = table.probe_schedule.whole_groups();
@@ -2973,8 +2973,8 @@ fn rebuild_that_keeps_the_grouped_levels_writes_no_group_route_again() {
     assert_ne!(fitted, 0);
     assert!(level_count > schedule::GROUPED_LEVELS + 1);
     let unwritten = ProbeSchedule::group_appends();
-    // A rebuild that first brings a grouped level in writes the groups'
-    // runs from their start.
+    // Bringing in the last grouped level writes the groups' runs from
+    // their start.
     for through in 0..schedule::GROUPED_LEVELS {
         table.schedule_levels_through(through);
         table.extend_probe_schedule(40 * (through as u128 + 1));
@@ -2987,8 +2987,8 @@ fn rebuild_that_keeps_the_grouped_levels_writes_no_group_route_again() {
     assert_ne!(ProbeSchedule::group_appends(), unwritten);
     for through in schedule::GROUPED_LEVELS..level_count {
         let held = ProbeSchedule::group_appends();
-        // One that brings a deeper level in pushes the same routes of the
-        // grouped levels, which the runs hold.
+        // Bringing in a deeper level writes no route of the grouped levels
+        // again.
         table.schedule_levels_through(through);
         assert_eq!(ProbeSchedule::group_appends(), held);
         assert!(table.probe_schedule.addresses(&table.levels));
@@ -3000,6 +3000,46 @@ fn rebuild_that_keeps_the_grouped_levels_writes_no_group_route_again() {
     let held = ProbeSchedule::group_appends();
     table.extend_probe_schedule(QUERY_POSITION_CAP);
     assert!(ProbeSchedule::group_appends() > held);
+}
+
+/// Levels that join the schedule, one or two at a time, leave it as a
+/// rebuild that pushes every route again would.
+#[test]
+fn levels_joining_the_schedule_leave_it_as_a_rebuild_does() {
+    for (slots, exponent) in [(64, 3), (1 << 11, 5), (1 << 15, 3), (1 << 15, 10)] {
+        let mut table = ElasticTable::<u64, u64, IdentityBuildHasher>::
+            try_with_slots_and_reserve_fraction_and_hasher_in(
+                slots,
+                ReserveFraction::from_exponent(exponent).unwrap(),
+                IdentityBuildHasher,
+                Global,
+            )
+            .unwrap();
+        let level_count = table.levels.len();
+        let state = |table: &ElasticTable<u64, u64, IdentityBuildHasher>| {
+            let probes = table.levels.iter().map(|level| level.scheduled_probes);
+            (
+                table.probe_schedule.state(),
+                probes.collect::<Vec<_>>(),
+                table.probe_high_water,
+            )
+        };
+        let (mut through, mut high_water) = (0, 0);
+        while through < level_count {
+            table.schedule_levels_through(through);
+            let joined = state(&table);
+            table.probe_high_water &= HIGH_WATER_FLAGS;
+            for level in &mut table.levels {
+                level.scheduled_probes = 0;
+            }
+            table.probe_schedule.rewind(through + 1);
+            table.extend_probe_schedule(high_water);
+            assert_eq!(joined, state(&table), "{slots} slots, through {through}");
+            high_water = (high_water * 3 + 7).min(QUERY_POSITION_CAP);
+            table.extend_probe_schedule(high_water);
+            through += 1 + through % 2;
+        }
+    }
 }
 
 #[test]
@@ -3093,6 +3133,9 @@ fn every_walk_start_leads_to_the_routes_its_summary_leaves_open() {
             // Cleared, the schedule is empty and every run whole.
             table.probe_high_water &= HIGH_WATER_FLAGS;
             table.scheduled_levels = 0;
+            for level in &mut table.levels {
+                level.scheduled_probes = 0;
+            }
             table.probe_schedule.rewind(0);
             assert_eq!(table.probe_schedule.routes(), []);
             assert_eq!(table.probe_schedule.whole_runs(), named);
@@ -3100,10 +3143,9 @@ fn every_walk_start_leads_to_the_routes_its_summary_leaves_open() {
             let mut high_water = 0_u128;
             if staged {
                 // Levels come into the schedule as placements reach them,
-                // and the routes pushed so far are pushed again with the
-                // new level's among them: first among the grouped levels'
-                // own, which the groups have no runs for, then with those
-                // all there.
+                // and the new level's routes join the ones pushed so far:
+                // first among the grouped levels' own, which the groups
+                // have no runs for, then with those all there.
                 for (through, to, grouped) in
                     [(1, 40, 0), (schedule::GROUPED_LEVELS - 1, 120, fitted)]
                 {

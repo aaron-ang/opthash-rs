@@ -2467,37 +2467,30 @@ where
     #[cold]
     #[inline(never)]
     fn schedule_placement(&mut self, placement: ExactPlacement) {
-        if placement.level >= self.scheduled_levels as usize {
-            self.schedule_levels_through(placement.level);
-        }
+        let levels = u32::try_from(placement.level + 1).expect("Elastic level count fits u32");
+        self.scheduled_levels = self.scheduled_levels.max(levels);
         self.extend_probe_schedule(placement.phi());
     }
 
-    /// Rebuilds the schedule to hold the routes of every level up to `level`,
-    /// the first placement of this epoch past the levels scheduled so far.
+    /// Brings every level up to `level` into the schedule, with its routes
+    /// up to the high water reached so far.
+    #[cfg(test)]
     fn schedule_levels_through(&mut self, level: usize) {
-        let high_water = self.probe_high_water & !HIGH_WATER_FLAGS;
-        self.probe_high_water &= HIGH_WATER_FLAGS;
-        // The levels scheduled before and after are scheduled again, to the
-        // same position.
-        self.probe_schedule.rewind(level + 1);
         self.scheduled_levels = u32::try_from(level + 1).expect("Elastic level count fits u32");
-        for level in &mut self.levels {
-            level.scheduled_probes = 0;
-        }
-        self.extend_probe_schedule(u128::from(high_water));
+        self.extend_probe_schedule(u128::from(self.probe_high_water & !HIGH_WATER_FLAGS));
     }
 
+    /// Schedules every route of the scheduled levels up to `high_water`,
+    /// or up to the high water reached so far where that is above it.
     fn extend_probe_schedule(&mut self, high_water: u128) {
         assert!(
             high_water <= QUERY_POSITION_CAP,
             "Elastic query-position convention exhausted"
         );
-        let prior_high_water = self.probe_high_water & !HIGH_WATER_FLAGS;
-        if high_water <= u128::from(prior_high_water) {
-            return;
-        }
-        let high_water = u64::try_from(high_water).expect("Elastic query cap fits u64");
+        let prior_high_water = u64::from(self.probe_high_water & !HIGH_WATER_FLAGS);
+        let high_water = u64::try_from(high_water)
+            .expect("Elastic query cap fits u64")
+            .max(prior_high_water);
         // A level's positions grow with its probe, so each level offers its
         // next unscheduled probe and the lowest position among them is the
         // next route in position order. A level with no probe left at or
@@ -2510,30 +2503,51 @@ where
                 .filter(|&phi| phi <= high_water)
                 .unwrap_or(u64::MAX)
         };
-        let levels = &mut self.levels[..self.scheduled_levels as usize];
+        // Level zero's first probe is the direct slot, which every lookup
+        // reads before it walks the schedule.
+        let is_route =
+            |level: usize, logical_probe_index: u64| level != 0 || logical_probe_index != 0;
+        let levels = &self.levels[..self.scheduled_levels as usize];
+        let mut probes = [0; MAX_LEVELS];
         let mut next = [u64::MAX; MAX_LEVELS];
+        // The probes of a level new to the schedule lie among the positions
+        // it already holds up to the prior high water.
+        let mut inside = 0;
         for (level, region) in levels.iter().enumerate() {
-            next[level] = position(level, u64::from(region.scheduled_probes) + 1);
-        }
-        while let Some((level, _)) = next[..levels.len()]
-            .iter()
-            .enumerate()
-            .min_by_key(|&(_, &phi)| phi)
-            .filter(|&(_, &phi)| phi != u64::MAX)
-        {
-            let logical_probe_index = u64::from(levels[level].scheduled_probes);
-            // Level zero's first probe is the direct slot, which every
-            // lookup reads before it walks the schedule.
-            if level != 0 || logical_probe_index != 0 {
-                assert!(
-                    logical_probe_index < QUERY_PROBE_LIMIT,
-                    "Elastic query-probe convention exhausted"
-                );
-                self.probe_schedule.push(levels, level, logical_probe_index);
+            probes[level] = u64::from(region.scheduled_probes);
+            next[level] = position(level, probes[level] + 1);
+            if next[level] <= prior_high_water {
+                inside += (probes[level]..QUERY_PROBE_LIMIT)
+                    .take_while(|&probe| position(level, probe + 1) <= prior_high_water)
+                    .filter(|&probe| is_route(level, probe))
+                    .count();
             }
-            let region = &mut levels[level];
-            region.scheduled_probes += 1;
-            next[level] = position(level, u64::from(region.scheduled_probes) + 1);
+        }
+        let routes = core::iter::from_fn(|| {
+            loop {
+                let (level, &phi) = next[..levels.len()]
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|&(_, &phi)| phi)
+                    .filter(|&(_, &phi)| phi != u64::MAX)?;
+                let logical_probe_index = probes[level];
+                probes[level] += 1;
+                next[level] = position(level, probes[level] + 1);
+                if is_route(level, logical_probe_index) {
+                    assert!(
+                        logical_probe_index < QUERY_PROBE_LIMIT,
+                        "Elastic query-probe convention exhausted"
+                    );
+                    return Some((level, logical_probe_index, phi));
+                }
+            }
+        });
+        self.probe_schedule.extend(levels, inside, routes);
+        for (region, probes) in self.levels[..self.scheduled_levels as usize]
+            .iter_mut()
+            .zip(probes)
+        {
+            region.scheduled_probes = u16::try_from(probes).expect("Elastic probe count fits u16");
         }
         self.probe_high_water = (self.probe_high_water & HIGH_WATER_FLAGS)
             | u32::try_from(high_water).expect("Elastic query cap fits u32");

@@ -152,6 +152,12 @@ impl PhiRoute {
         probe::elastic_sequence_coordinates(self.sequence_index as u32)
     }
 
+    /// Query position of the route.
+    fn position(&self) -> u64 {
+        let (level, logical) = self.coordinates();
+        probe::elastic_phi_bounded(level + 1, logical + 1).expect("a route has a query position")
+    }
+
     /// Packed retry-zero counter of the route, for the general reduction.
     #[inline]
     pub(super) fn counter_base(&self) -> u32 {
@@ -344,8 +350,6 @@ impl ProbeScheduleRoom {
             levels: level_count,
             whole_runs: named_levels(level_count),
             open_groups: 0,
-            grouped_pushed: 0,
-            grouped_held: 0,
             whole_groups: 0,
             allocated: book.capacity(),
         });
@@ -416,13 +420,6 @@ struct ScheduleBook {
     /// [`GROUPED_LEVELS`] while a group's run is whole, and no level
     /// otherwise: the levels whose routes a push also gives to groups.
     open_groups: usize,
-    /// Routes of the grouped levels among the pushed ones, counted while a
-    /// group's run is whole.
-    grouped_pushed: u16,
-    /// Routes of the grouped levels the whole groups' runs were given, in
-    /// the order they were pushed. It runs ahead of `grouped_pushed` while
-    /// routes dropped by [`ProbeSchedule::rewind`] are pushed again.
-    grouped_held: u16,
     /// The groups whose runs are whole, a bit each: every one of
     /// [`FITTED_GROUPS`] once the grouped levels are all pushed, and none
     /// before.
@@ -879,9 +876,21 @@ impl ProbeSchedule {
     /// The pushed routes, in query-position order.
     #[inline]
     pub(super) fn routes(&self) -> &[PhiRoute] {
-        let pushed = &self.slots[1..=self.book.pushed];
-        // SAFETY: the slots of the pushed routes hold routes, and a slot
-        // that holds a route is laid out as one.
+        // SAFETY: the slots of the pushed routes hold routes.
+        unsafe { self.routes_from(1) }
+    }
+
+    /// The pushed routes from slot `first` on.
+    ///
+    /// # Safety
+    ///
+    /// Every slot from `first` through the last pushed route's holds a
+    /// route.
+    #[inline]
+    unsafe fn routes_from(&self, first: usize) -> &[PhiRoute] {
+        let pushed = &self.slots[first..=self.book.pushed];
+        // SAFETY: the caller's contract, and a slot that holds a route is
+        // laid out as one.
         unsafe { &*(ptr::from_ref(pushed) as *const [PhiRoute]) }
     }
 
@@ -933,23 +942,11 @@ impl ProbeSchedule {
     }
 
     /// Drops the pushed routes ahead of pushing those of the first `after`
-    /// levels, every one of them and in the order a schedule of those
-    /// levels takes them. Only whether every grouped level is among them,
-    /// and whether more than [`SPECULATED_LEVELS`] are, is read, so
-    /// [`GROUPED_LEVELS`] stands for any count from there up.
-    ///
-    /// A group's run is whole only since a call that named every grouped
-    /// level, and it holds no route of another level. So where one is whole
-    /// and every grouped level is named again, the routes the groups' runs
-    /// hold are pushed again in the same order: the runs keep them and are
-    /// not written again. Otherwise the groups have runs from the first
-    /// push on where every grouped level is named, and none where one is
-    /// not: a walk of a group's levels has no route to skip until then.
+    /// levels, as [`Self::admit`] reads them.
     pub(super) fn rewind(&mut self, after: usize) {
         let book = &mut *self.book;
         book.run_len = [0; MAX_LEVELS];
         book.pushed = 0;
-        book.grouped_pushed = 0;
         self.open(after);
     }
 
@@ -969,14 +966,28 @@ impl ProbeSchedule {
             .last_mut()
             .expect("a schedule has slots")
             .write(SENTINEL);
+        self.admit(after, runs);
+    }
+
+    /// Fits the walk starts to a schedule of the first `after` levels whose
+    /// first `runs` levels' runs are whole. Only whether every grouped level
+    /// is among them, and whether more than [`SPECULATED_LEVELS`] are, is
+    /// read, so [`GROUPED_LEVELS`] stands for any count from there up.
+    ///
+    /// The groups have runs once every grouped level is among them, and
+    /// none before: a walk of a group's levels has no route to skip until
+    /// then. A group's run takes the pushed routes of its levels when it is
+    /// made and every later one as it is pushed.
+    fn admit(&mut self, after: usize, runs: usize) {
+        let book = &mut *self.book;
         let mut groups = book.whole_groups;
-        if groups == 0 || after < GROUPED_LEVELS {
+        let made = groups == 0 || after < GROUPED_LEVELS || book.pushed == 0;
+        if made {
             groups = if after < GROUPED_LEVELS {
                 0
             } else {
                 FITTED_GROUPS[book.levels]
             };
-            book.grouped_held = 0;
             for (group, run) in GROUP_RUNS[book.levels].iter().enumerate() {
                 if groups >> group & 1 != 0 {
                     book.group_next[group] = run.lead + 1;
@@ -985,6 +996,15 @@ impl ProbeSchedule {
             }
         }
         self.set_whole(runs, groups);
+        if made && groups != 0 {
+            for index in 0..self.book.pushed {
+                let route = self.routes()[index];
+                let level = usize::from(route.level());
+                if level < GROUPED_LEVELS {
+                    self.append_to_groups(route, level);
+                }
+            }
+        }
         let speculated = if after <= SPECULATED_LEVELS {
             i64::from(LEVEL_ZERO_ALONE.cast_signed())
         } else {
@@ -1023,13 +1043,64 @@ impl ProbeSchedule {
     pub(super) fn push<T>(&mut self, levels: &[Level<T>], level: usize, logical_probe_index: u64) {
         if self.book.pushed + 1 >= self.book.reach {
             // No walk may start at a run the routes are about to overwrite.
-            self.leave_reached_runs();
+            self.leave_reached_runs(self.book.pushed + 1);
         }
         let route = PhiRoute::new(level, &levels[level], logical_probe_index);
         let book = &mut *self.book;
-        let in_run = level < book.whole_runs;
-        let run_len = usize::from(book.run_len[level]);
-        if in_run {
+        book.pushed += 1;
+        self.slots[book.pushed].write(route);
+        self.slots[book.pushed + 1].write(SENTINEL);
+        self.hold(route, level, logical_probe_index);
+    }
+
+    /// Takes the routes the iterator yields, each `(level, logical probe,
+    /// query position)`, in query-position order: the first `inside` among
+    /// the pushed routes, whose positions they lie between, and the rest
+    /// after them as [`Self::push`] appends them. `levels` is the prefix of
+    /// the slice this schedule was built for that the routes are of.
+    pub(super) fn extend<T>(
+        &mut self,
+        levels: &[Level<T>],
+        inside: usize,
+        routes: impl IntoIterator<Item = (usize, u64, u64)>,
+    ) {
+        let held = self.book.pushed;
+        if inside != 0 {
+            // The pushed routes move on by `inside` slots, and each route
+            // taken among them closes the gap ahead of them by one.
+            self.leave_reached_runs(held + inside);
+            self.slots.copy_within(1..=held, 1 + inside);
+            self.book.pushed = held + inside;
+            self.slots[held + inside + 1].write(SENTINEL);
+        }
+        let (mut merged, mut next) = (1, 1 + inside);
+        let mut routes = routes.into_iter();
+        while merged < next {
+            let (level, logical_probe_index, position) = routes
+                .next()
+                .expect("probe schedule took fewer routes than it made room for");
+            // SAFETY: the routes not yet moved down fill the slots from
+            // `next` through the last; the gap below them is not read.
+            let ahead = unsafe { self.routes_from(next) }
+                .partition_point(|route| route.position() < position);
+            self.slots.copy_within(next..next + ahead, merged);
+            let route = PhiRoute::new(level, &levels[level], logical_probe_index);
+            self.slots[merged + ahead].write(route);
+            self.hold(route, level, logical_probe_index);
+            (merged, next) = (merged + ahead + 1, next + ahead);
+        }
+        self.admit(levels.len(), self.book.whole_runs);
+        for (level, logical_probe_index, _) in routes {
+            self.push(levels, level, logical_probe_index);
+        }
+    }
+
+    /// Gives the pushed `route`, logical probe `logical_probe_index` of
+    /// `level`, to its level's run and its groups' runs where they are whole.
+    fn hold(&mut self, route: PhiRoute, level: usize, logical_probe_index: u64) {
+        let book = &mut *self.book;
+        if level < book.whole_runs {
+            let run_len = usize::from(book.run_len[level]);
             assert!(
                 run_len < run_capacity(level),
                 "probe schedule outgrew its room"
@@ -1041,11 +1112,6 @@ impl ProbeSchedule {
                     .is_ok_and(|probe| probe == run_len + usize::from(level == 0)),
                 "probe schedule pushed out of order"
             );
-        }
-        book.pushed += 1;
-        self.slots[book.pushed].write(route);
-        self.slots[book.pushed + 1].write(SENTINEL);
-        if in_run {
             let run = run_lead(book.levels, level) + 1 + run_len;
             self.slots[run].write(route);
             // The lead of the run after this one, or the last slot, when
@@ -1054,37 +1120,21 @@ impl ProbeSchedule {
             book.run_len[level] += 1;
         }
         if level < book.open_groups {
-            book.grouped_pushed += 1;
-            if book.grouped_pushed > book.grouped_held {
-                book.grouped_held = book.grouped_pushed;
-                self.append_to_groups(route, level);
-            } else {
-                // The first group has every grouped level, so its run holds
-                // the routes in the order `grouped_pushed` counts them.
-                debug_assert!(
-                    book.whole_groups & 1 == 0 || {
-                        let held =
-                            GROUP_RUNS[book.levels][0].lead() + usize::from(book.grouped_pushed);
-                        // SAFETY: a whole run holds a route in each slot up to
-                        // its next, which the routes it was given reach.
-                        unsafe { self.slots[held].assume_init() == route }
-                    }
-                );
-            }
+            self.append_to_groups(route, level);
         }
     }
 
     /// Stops walks from starting at the levels' runs the routes and their
-    /// sentinel reach with one more pushed, which they do in the runs'
-    /// order.
+    /// sentinel reach once the schedule holds `routes`, which they do in
+    /// the runs' order.
     #[cold]
-    fn leave_reached_runs(&mut self) {
+    fn leave_reached_runs(&mut self, routes: usize) {
         let book = &*self.book;
         assert!(
-            book.pushed < PROBE_SCHEDULE_CAPACITY[book.levels],
+            routes <= PROBE_SCHEDULE_CAPACITY[book.levels],
             "probe schedule outgrew its room"
         );
-        let runs = whole_runs(book.levels, book.pushed + 1, book.whole_runs);
+        let runs = whole_runs(book.levels, routes, book.whole_runs);
         let groups = book.whole_groups;
         self.set_whole(runs, groups);
     }
@@ -1233,6 +1283,39 @@ impl ProbeSchedule {
                 };
                 self.walk_start(summary) == start
             })
+    }
+
+    /// Every slot a walk may read, by index, and everything the book and
+    /// the direct route's word hold, for comparing two schedules exactly.
+    #[cfg(test)]
+    pub(super) fn state(&self) -> impl Eq + core::fmt::Debug + use<> {
+        let book = &*self.book;
+        let mut read: Vec<usize> = (0..=book.pushed + 1)
+            .chain([self.slots.len() - 1])
+            .collect();
+        for level in 0..book.whole_runs {
+            let first = run_lead(book.levels, level) + 1;
+            read.extend(first..=first + usize::from(book.run_len[level]));
+        }
+        for (group, run) in GROUP_RUNS[book.levels].iter().enumerate() {
+            if book.whole_groups >> group & 1 != 0 {
+                read.extend(run.lead() + 1..=usize::from(book.group_next[group]));
+            }
+        }
+        // A run that is not whole keeps a length nothing reads.
+        let mut run_len = book.run_len;
+        run_len[book.whole_runs..].fill(0);
+        // SAFETY: a walk reads only slots that hold routes.
+        let slots = read
+            .into_iter()
+            .map(|slot| (slot, unsafe { self.slots[slot].assume_init() }));
+        (
+            slots.collect::<Vec<_>>(),
+            book.starts,
+            (run_len, book.group_next, book.pushed, book.reach),
+            (book.whole_runs, book.open_groups, book.whole_groups),
+            self.direct_reduction,
+        )
     }
 
     /// Whether a walk under the summary that leaves level zero alone open
