@@ -2602,7 +2602,13 @@ fn bulk_delete_cleans_up_a_group_share_of_the_slots_early() {
     type Map = FunnelHashMap<u64, u64, IdentityBuildHasher>;
     const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
 
-    for requested in [1, 512, 4_096] {
+    // Each insert below recounts the tombstones, so Miri skips the largest.
+    let sizes: &[usize] = if cfg!(miri) {
+        &[1, 512]
+    } else {
+        &[1, 512, 4_096]
+    };
+    for &requested in sizes {
         for (short, cleans) in [(0, true), (1, false)] {
             let mut map = Map::with_capacity_and_hasher(requested, IdentityBuildHasher);
             let capacity = map.capacity() as u64;
