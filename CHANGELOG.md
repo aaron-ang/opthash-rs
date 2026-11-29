@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0](https://github.com/aaron-ang/opthash-rs/compare/v0.12.1...v0.13.0) - 2026-11-29
+
+### Fixed
+
+- keep the map consistent when a drain or removal scan is leaked or unwinds ([#194](https://github.com/aaron-ang/opthash-rs/pull/194))
+- keep live keys reachable when a filter refresh unwinds ([#192](https://github.com/aaron-ang/opthash-rs/pull/192))
+
+### Other
+
+- [**breaking**] cut Elastic and Funnel instructions on lookup, insert and removal, and derive Elastic probe words by double hashing ([#191](https://github.com/aaron-ang/opthash-rs/pull/191))
+- *(funnel)* [**breaking**] cut lookup and insert instructions and prepare a probe with one folded multiply ([#190](https://github.com/aaron-ang/opthash-rs/pull/190))
+- *(funnel)* derive an ordinary level's first probe word with one multiply ([#187](https://github.com/aaron-ang/opthash-rs/pull/187))
+- *(funnel)* answer lookups from the first fingerprint match ([#186](https://github.com/aaron-ang/opthash-rs/pull/186))
+- *(deps)* update rust crate hashbrown to v0.17.2 ([#195](https://github.com/aaron-ang/opthash-rs/pull/195))
+- *(deps)* update rust crate criterion to v6.1.0 ([#193](https://github.com/aaron-ang/opthash-rs/pull/193))
+- use one initial capacity and document the prefetch constants ([#189](https://github.com/aaron-ang/opthash-rs/pull/189))
+- prefetch placements ahead during large rebuilds ([#185](https://github.com/aaron-ang/opthash-rs/pull/185))
+- Use plain Renovate schedule and grouping
+
 ## [0.12.1](https://github.com/aaron-ang/opthash-rs/compare/v0.12.0...v0.12.1) - 2026-11-06
 
 ### Added
