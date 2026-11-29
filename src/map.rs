@@ -3,6 +3,7 @@ use core::fmt;
 use core::hash::{BuildHasher, Hash};
 use core::iter::FusedIterator;
 use core::marker::PhantomData;
+use core::mem::ManuallyDrop;
 use core::ops::Index;
 
 use allocator_api2::alloc::{Allocator, Global};
@@ -166,10 +167,16 @@ pub trait TableBackend<K, V>: Sized {
         self.take(key, hash).map(|(_, value)| value)
     }
 
-    /// Mark `loc` (valid per [`Location`](TableBackend::Location)) as a tombstone
-    /// without updating counters — draining iterators use it after moving the
-    /// value out to avoid a double drop.
-    fn tombstone_slot(&mut self, loc: Self::Location);
+    /// Move the next entry `scan` reaches out of the table and mark its slot
+    /// a tombstone without updating counters, which leaves the table fit only
+    /// for dropping. [`IntoIter`] uses it on a table it owns, so the table's
+    /// `Drop` skips the slot.
+    ///
+    /// # Safety
+    ///
+    /// `scan` came from [`scan`](TableBackend::scan) on this table and has
+    /// stepped only this table, which has seen no insertion or resize since.
+    unsafe fn take_next(&mut self, scan: &mut Self::Scan) -> Option<SlotEntry<K, V>>;
 
     /// Mark a moved-out `loc` (valid per [`Location`](TableBackend::Location)) as
     /// a tombstone and update counters without resizing.
@@ -192,6 +199,74 @@ pub trait TableBackend<K, V>: Sized {
     /// Yield each occupied slot exactly once per traversal, with distinct
     /// pointers: `IterMut`/`Drain` lift each to a `&mut`, so a repeat aliases (UB).
     fn scan_next(&self, scan: &mut Self::Scan) -> Option<(*mut SlotEntry<K, V>, Self::Location)>;
+
+    // -- Drain: detach the storage, move entries out, put it back empty --
+
+    /// The entries and their allocation, apart from the hash builder and the
+    /// allocator. Dropping it leaks the entries and the allocation; only
+    /// [`restore_storage`](TableBackend::restore_storage) gives the allocation
+    /// back to a table.
+    type Storage;
+
+    /// Detach the storage and start a `Clear` epoch, leaving the table empty
+    /// with no entry allocation, its probe seeds and reserve kept. A
+    /// [`Scan`](TableBackend::Scan) created just before, and the locations it
+    /// yields, carry over to the storage.
+    fn take_storage(&mut self) -> Self::Storage;
+
+    /// [`scan_next`](TableBackend::scan_next) over detached storage.
+    fn storage_scan_next(
+        storage: &Self::Storage,
+        scan: &mut Self::Scan,
+    ) -> Option<(*mut SlotEntry<K, V>, Self::Location)>;
+
+    /// [`take_next`](TableBackend::take_next) over detached storage, so
+    /// [`drop_storage_values`](TableBackend::drop_storage_values) skips the
+    /// slot.
+    ///
+    /// # Safety
+    ///
+    /// `scan` carried over to `storage` per
+    /// [`take_storage`](TableBackend::take_storage) and has stepped only it.
+    unsafe fn storage_take_next(
+        storage: &mut Self::Storage,
+        scan: &mut Self::Scan,
+    ) -> Option<SlotEntry<K, V>>;
+
+    /// Folds the entries [`storage_take_next`](TableBackend::storage_take_next)
+    /// would yield from here on, leaving `scan` exhausted. A backend
+    /// overrides it where one pass beats repeated single steps.
+    ///
+    /// # Safety
+    ///
+    /// As for [`storage_take_next`](TableBackend::storage_take_next).
+    #[inline]
+    unsafe fn storage_take_fold<B>(
+        storage: &mut Self::Storage,
+        scan: &mut Self::Scan,
+        init: B,
+        mut f: impl FnMut(B, (K, V)) -> B,
+    ) -> B {
+        let mut acc = init;
+        // SAFETY: the caller's contract is this call's.
+        while let Some(entry) = unsafe { Self::storage_take_next(storage, scan) } {
+            acc = f(acc, (entry.key, entry.value));
+        }
+        acc
+    }
+
+    /// Drop every entry still in `storage`. Like dropping a slice, a panicking
+    /// `Drop` does not stop the walk; a second panic aborts.
+    fn drop_storage_values(storage: &mut Self::Storage);
+
+    /// Put back the storage [`take_storage`](TableBackend::take_storage)
+    /// detached from this table, reset to empty with its allocation kept. No
+    /// entry is dropped, so the caller must have moved out or dropped them
+    /// all. The table must have seen no insertion or resize since
+    /// [`take_storage`](TableBackend::take_storage): the empty storage it
+    /// held meanwhile is dropped without freeing an arena. Runs no user code
+    /// and cannot panic.
+    fn restore_storage(&mut self, storage: Self::Storage);
 
     // -- Lifecycle: construct, resize, clean up, clone --
 
@@ -272,9 +347,6 @@ pub trait TableBackend<K, V>: Sized {
 
     /// Drop all entries while retaining the allocation.
     fn clear(&mut self);
-
-    /// Clear control bytes and counters after [`Drain::drop`] moves out values.
-    fn wipe_all(&mut self);
 
     /// Clone storage, hash builder, allocator, and entries.
     fn clone_table(&self) -> Self
@@ -1363,15 +1435,23 @@ impl<K, V, P: TableBackend<K, V>> HashMap<K, V, P> {
         }
     }
 
-    /// Draining iterator that empties the map.
+    /// Clears the map, returning every entry as an iterator. Keeps the
+    /// allocated memory for reuse.
+    ///
+    /// The map is empty as soon as this returns. Dropping the iterator drops
+    /// the entries it has not yielded and gives the allocation back to the
+    /// map. Leaking the iterator (for example with
+    /// [`mem::forget`](core::mem::forget)) leaks those entries and the
+    /// allocation, and leaves the map empty and usable.
     pub fn drain(&mut self) -> Drain<'_, K, V, P> {
         let scan = self.table.scan();
         let remaining = self.table.len();
+        let storage = ManuallyDrop::new(self.table.take_storage());
         Drain {
-            table: TableBorrow::new(&mut self.table),
+            table: &mut self.table,
+            storage,
             scan,
             remaining,
-            _marker: PhantomData,
         }
     }
 
@@ -1573,12 +1653,11 @@ pub struct IntoIter<K, V, P: TableBackend<K, V>> {
 impl<K, V, P: TableBackend<K, V>> Iterator for IntoIter<K, V, P> {
     type Item = (K, V);
     fn next(&mut self) -> Option<(K, V)> {
-        let (ptr, loc) = self.table.scan_next(&mut self.scan)?;
+        // SAFETY: `scan` was made from `table` when this iterator took
+        // ownership of it, and nothing else steps the scan or touches the
+        // table.
+        let entry = unsafe { self.table.take_next(&mut self.scan) }?;
         self.remaining -= 1;
-        // SAFETY: `ptr` is a live slot; read the entry out, then tombstone so
-        // the consumed table's `Drop` won't re-drop the moved-out slot.
-        let entry = unsafe { core::ptr::read(ptr) };
-        self.table.tombstone_slot(loc);
         Some((entry.key, entry.value))
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -1607,40 +1686,76 @@ where
     }
 }
 
-/// Draining iterator; empties the map on consumption or drop.
+/// Draining iterator over owned `(K, V)`. Owns the storage it took from the
+/// map, which stays empty until the iterator is dropped and hands the
+/// allocation back.
 pub struct Drain<'a, K, V, P: TableBackend<K, V>> {
-    table: TableBorrow<'a, P>,
+    table: &'a mut P,
+    /// Taken back only by [`Drop`], which runs once.
+    storage: ManuallyDrop<P::Storage>,
     scan: P::Scan,
     remaining: usize,
-    _marker: PhantomData<(K, V)>,
 }
 
 impl<K, V, P: TableBackend<K, V>> Iterator for Drain<'_, K, V, P> {
     type Item = (K, V);
     fn next(&mut self) -> Option<(K, V)> {
-        // SAFETY: `table` points to the borrowed map for the drain's lifetime.
-        let (ptr, loc) = unsafe { (*self.table.as_ptr()).scan_next(&mut self.scan) }?;
+        // SAFETY: `drain` made `scan` just before detaching `storage`, and
+        // both are private to this iterator.
+        let entry = unsafe { P::storage_take_next(&mut self.storage, &mut self.scan) }?;
         self.remaining -= 1;
-        // SAFETY: live slot; read the entry out and mark a tombstone (counters
-        // are reset wholesale by `wipe_all` on drop).
-        let entry = unsafe { core::ptr::read(ptr) };
-        // SAFETY: `table` is exclusively borrowed; `loc` is still valid since no
-        // structural mutation ran after `scan_next`.
-        unsafe { (*self.table.as_ptr()).tombstone_slot(loc) };
         Some((entry.key, entry.value))
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
         (self.remaining, Some(self.remaining))
     }
+    fn fold<B, F>(mut self, init: B, f: F) -> B
+    where
+        F: FnMut(B, (K, V)) -> B,
+    {
+        // SAFETY: as in `next`.
+        let acc = unsafe { P::storage_take_fold(&mut self.storage, &mut self.scan, init, f) };
+        // Reached only when `f` did not unwind, so no value is left to drop.
+        self.remaining = 0;
+        acc
+    }
 }
 
 impl<K, V, P: TableBackend<K, V>> Drop for Drain<'_, K, V, P> {
     fn drop(&mut self) {
-        // Drain any unyielded entries so values run their `Drop`, then wipe.
-        for _ in &mut *self {}
-        // SAFETY: `table` points to the exclusively borrowed map for the drain's
-        // lifetime.
-        unsafe { (*self.table.as_ptr()).wipe_all() };
+        /// Puts the storage back when dropped, so the map regains its
+        /// allocation even if a value's `Drop` unwinds.
+        struct Restore<'a, K, V, P: TableBackend<K, V>> {
+            table: &'a mut P,
+            storage: &'a mut ManuallyDrop<P::Storage>,
+        }
+
+        impl<K, V, P: TableBackend<K, V>> Drop for Restore<'_, K, V, P> {
+            fn drop(&mut self) {
+                // Moved out by value first: a pointer into the `Drain` would
+                // expose every field to the call and keep the scan state in
+                // memory throughout the caller's loop.
+                // SAFETY: this runs once, from `Drain::drop`, and nothing
+                // reads the storage after it.
+                let storage = unsafe { ManuallyDrop::take(self.storage) };
+                restore(self.table, storage);
+            }
+        }
+
+        /// Out of line so the drop glue stays small enough to inline into
+        /// the caller's loop.
+        #[inline(never)]
+        fn restore<K, V, P: TableBackend<K, V>>(table: &mut P, storage: P::Storage) {
+            table.restore_storage(storage);
+        }
+
+        let restore = Restore {
+            table: &mut *self.table,
+            storage: &mut self.storage,
+        };
+        if self.remaining != 0 {
+            P::drop_storage_values(restore.storage);
+        }
     }
 }
 
@@ -1660,11 +1775,15 @@ where
     P::Scan: Clone,
 {
     /// Shared view of the entries not yet moved out.
-    pub(crate) fn view(&self) -> Iter<'_, K, V, P> {
-        // SAFETY: `table` points to the exclusively borrowed map; the cloned
-        // scan visits only slots not yet moved out.
-        let table = unsafe { &*self.table.as_ptr() };
-        Iter::remaining(table, &self.scan, self.remaining)
+    pub(crate) fn view(&self) -> impl Iterator<Item = (&K, &V)> {
+        let mut scan = self.scan.clone();
+        core::iter::from_fn(move || {
+            let (ptr, _loc) = P::storage_scan_next(&self.storage, &mut scan)?;
+            // SAFETY: `ptr` is a live slot of the storage `&self` borrows; the
+            // cloned scan visits only slots not yet moved out.
+            let slot = unsafe { &*ptr };
+            Some((&slot.key, &slot.value))
+        })
     }
 }
 
@@ -1693,11 +1812,29 @@ where
 
 /// Removal scan behind map and set `ExtractIf`. Holds the map's exclusive
 /// borrow and finishes deferred cleanup once exhausted or dropped.
+///
+/// Every removal is counted as it happens; the deferred cleanup only reclaims
+/// tombstones, so the map is consistent without it. Cleanup may hash keys and
+/// allocate, so a scan the predicate is unwinding out of skips it rather than
+/// risk a second panic.
 pub(crate) struct ExtractScan<'a, K, V, P: TableBackend<K, V>> {
     table: TableBorrow<'a, P>,
     scan: P::Scan,
-    finished: bool,
+    state: ExtractState,
     _marker: PhantomData<&'a mut HashMap<K, V, P>>,
+}
+
+/// Where an [`ExtractScan`] stands. One field, so dropping the scan decides
+/// on cleanup with a single comparison.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ExtractState {
+    /// Between predicate calls, with cleanup still owed.
+    Scanning,
+    /// Inside a predicate call. A scan dropped in this state is being
+    /// unwound by the predicate; the next call that returns leaves it.
+    InPredicate,
+    /// Exhausted; cleanup has run.
+    Finished,
 }
 
 impl<'a, K, V, P: TableBackend<K, V>> ExtractScan<'a, K, V, P> {
@@ -1706,7 +1843,7 @@ impl<'a, K, V, P: TableBackend<K, V>> ExtractScan<'a, K, V, P> {
         Self {
             table: TableBorrow::new(&mut map.table),
             scan,
-            finished: false,
+            state: ExtractState::Scanning,
             _marker: PhantomData,
         }
     }
@@ -1717,14 +1854,14 @@ impl<'a, K, V, P: TableBackend<K, V>> ExtractScan<'a, K, V, P> {
         &mut self,
         mut pred: impl FnMut(&K, &mut V) -> bool,
     ) -> Option<(K, V)> {
-        if self.finished {
+        if self.state == ExtractState::Finished {
             return None;
         }
         loop {
             // SAFETY: `table` points to the borrowed map for the iterator's life.
             let Some((ptr, loc)) = (unsafe { (*self.table.as_ptr()).scan_next(&mut self.scan) })
             else {
-                self.finished = true;
+                self.state = ExtractState::Finished;
                 // SAFETY: the scan is exhausted and the iterator still owns the
                 // map's exclusive borrow, so a same-size cleanup is now safe.
                 unsafe { (*self.table.as_ptr()).finish_deferred_removals() };
@@ -1732,7 +1869,10 @@ impl<'a, K, V, P: TableBackend<K, V>> ExtractScan<'a, K, V, P> {
             };
             // SAFETY: live slot; exclusive via the `&mut` map borrow.
             let slot = unsafe { &mut *ptr };
-            if pred(&slot.key, &mut slot.value) {
+            self.state = ExtractState::InPredicate;
+            let matched = pred(&slot.key, &mut slot.value);
+            self.state = ExtractState::Scanning;
+            if matched {
                 // SAFETY: matched — read the entry out, then finalize removal
                 // (tombstone + counters; the map keeps being used).
                 let entry = unsafe { core::ptr::read(ptr) };
@@ -1760,7 +1900,7 @@ where
 
 impl<K, V, P: TableBackend<K, V>> Drop for ExtractScan<'_, K, V, P> {
     fn drop(&mut self) {
-        if !self.finished {
+        if self.state == ExtractState::Scanning {
             // SAFETY: the iterator still owns the map's exclusive borrow.
             unsafe { (*self.table.as_ptr()).finish_deferred_removals() };
         }

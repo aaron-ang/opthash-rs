@@ -1701,10 +1701,11 @@ fn head_table(
     FunnelTable::try_from_shape(shape, reserve, IdentityBuildHasher, Global).unwrap()
 }
 
-/// The head is the one [`head_levels`] derives from the table's own shape
-/// and storage.
+/// The head is the one [`write_head_levels`] derives from the table's own
+/// shape and storage.
 fn assert_head_addresses_storage<K, V, S>(table: &FunnelTable<K, V, S>) {
-    let derived = head_levels(&table.shape, &table.storage);
+    let mut derived = [HeadLevel::UNWRITTEN; HEAD_ENTRIES];
+    write_head_levels(&mut derived, &table.shape, &table.storage);
     for (index, (head, derived)) in table.head.iter().zip(&derived).enumerate() {
         assert_eq!(head.multiplier, derived.multiplier, "entry {index}");
         assert_eq!(head.buckets, derived.buckets, "entry {index}");
@@ -3561,4 +3562,31 @@ fn keyed_operations_answer_as_the_ordered_walk_for_every_bucket_width() {
         check_lookups(&table, refilled);
         assert!(!table.exceptional_placement, "d {d}");
     }
+}
+
+#[test]
+fn table_keeps_its_prf_while_its_storage_is_detached() {
+    let mut table = raw_table(512, 3);
+    for key in 0..200_u64 {
+        assert_eq!(map::TableBackend::insert(&mut table, key, key, key), None);
+    }
+    table.resize_with_transition(512, EpochTransition::PlacementRecovery);
+    let prf = table.prf;
+    assert_ne!(
+        prf,
+        FunnelPrf::new(FUNNEL_PROBE_SEED),
+        "fixture must have reseeded"
+    );
+
+    let storage = map::TableBackend::take_storage(&mut table);
+    assert_eq!(table.prf, prf);
+    map::TableBackend::restore_storage(&mut table, storage);
+    assert_eq!(table.prf, prf);
+}
+
+#[test]
+fn table_is_usable_while_its_storage_is_detached() {
+    test_support::assert_usable_while_storage_detached::<
+        FunnelTable<u64, String, test_support::FixedHashBuilder>,
+    >();
 }

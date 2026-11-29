@@ -188,11 +188,11 @@ const RUN_STEP_WORD: usize = core::mem::offset_of!(PhiRoute, sequence_index);
 const _: () = assert!(RUN_STEP_WORD.is_power_of_two() && RUN_STEP_WORD < align_of::<PhiRoute>());
 
 impl WalkStart {
-    fn at_list(ahead: *const PhiRoute) -> Self {
+    const fn at_list(ahead: *const PhiRoute) -> Self {
         Self(ahead.cast())
     }
 
-    fn at_run(lead: *const PhiRoute) -> Self {
+    const fn at_run(lead: *const PhiRoute) -> Self {
         Self(lead.cast::<u8>().wrapping_add(RUN_STEP_WORD))
     }
 
@@ -308,12 +308,13 @@ pub(super) struct ProbeScheduleRoom {
 impl ProbeScheduleRoom {
     /// Room for the full schedule of `levels` levels.
     pub(super) fn try_for_levels(levels: usize) -> Result<Self, TryReserveError> {
+        let (slot_room, book_room) = Self::room(levels);
         let mut slots = Vec::new();
         slots
-            .try_reserve_exact(slot_count(levels))
+            .try_reserve_exact(slot_room)
             .map_err(|_| TryReserveError::AllocError)?;
         let mut book = Vec::new();
-        book.try_reserve_exact(1)
+        book.try_reserve_exact(book_room)
             .map_err(|_| TryReserveError::AllocError)?;
         Ok(Self {
             slots,
@@ -322,11 +323,23 @@ impl ProbeScheduleRoom {
         })
     }
 
-    fn for_levels(levels: usize) -> Self {
+    pub(super) fn for_levels(levels: usize) -> Self {
+        let (slot_room, book_room) = Self::room(levels);
         Self {
-            slots: Vec::with_capacity(slot_count(levels)),
-            book: Vec::with_capacity(1),
+            slots: Vec::with_capacity(slot_room),
+            book: Vec::with_capacity(book_room),
             levels,
+        }
+    }
+
+    /// Slots and books the schedule of `levels` levels owns: none for no
+    /// levels, whose schedule shares [`LEVELLESS_SLOTS`] and
+    /// [`LEVELLESS_BOOK`].
+    const fn room(levels: usize) -> (usize, usize) {
+        if levels == 0 {
+            (0, 0)
+        } else {
+            (slot_count(levels), 1)
         }
     }
 
@@ -338,6 +351,9 @@ impl ProbeScheduleRoom {
             mut book,
             levels: level_count,
         } = self;
+        if level_count == 0 {
+            return ProbeSchedule::levelless();
+        }
         let direct = PhiRoute::direct(levels);
         slots.resize_with(slot_count(level_count), MaybeUninit::uninit);
         slots[0].write(direct);
@@ -424,8 +440,61 @@ struct ScheduleBook {
     /// [`FITTED_GROUPS`] once the grouped levels are all pushed, and none
     /// before.
     whole_groups: u8,
-    /// Books the allocation has room for, which freeing it takes.
+    /// Books the allocation has room for, which freeing it takes, or zero
+    /// for [`LEVELLESS_BOOK`].
     allocated: usize,
+}
+
+/// A value in a static that nothing writes, without interior mutability,
+/// whose pointers address only such statics.
+struct Shared<T>(T);
+
+// SAFETY: the two statics below hold the only values of this type. Neither
+// has interior mutability, and nothing writes them or what their pointers
+// address.
+unsafe impl<T> Sync for Shared<T> {}
+
+/// The slots of every schedule of no levels: the direct route, which is the
+/// sentinel, the sentinel after it and the last slot.
+static LEVELLESS_SLOTS: Shared<[MaybeUninit<PhiRoute>; slot_count(0)]> =
+    Shared([MaybeUninit::new(SENTINEL); slot_count(0)]);
+
+/// The book of every schedule of no levels: no route pushed, and every walk
+/// start at the direct route but the one for no open level, which is at the
+/// slot ahead of the last. It is in no allocation.
+static LEVELLESS_BOOK: Shared<ScheduleBook> = Shared({
+    let first = (&raw const LEVELLESS_SLOTS.0).cast::<PhiRoute>();
+    let mut starts = [WalkStart::at_list(first); WALK_STARTS];
+    starts[start_entry(NO_LEVELS_OCCUPIED)] =
+        WalkStart::at_run(first.wrapping_add(slot_count(0) - 2));
+    ScheduleBook {
+        starts,
+        run_len: [0; MAX_LEVELS],
+        group_next: [0; GROUPS],
+        pushed: 0,
+        reach: PROBE_SCHEDULE_CAPACITY[0] + 1,
+        levels: 0,
+        whole_runs: named_levels(0),
+        open_groups: 0,
+        whole_groups: 0,
+        allocated: 0,
+    }
+});
+
+/// The entry of a book's walk starts that `summary` has.
+const fn start_entry(summary: SummaryBin) -> usize {
+    (WALK_STARTS / 2 + summary as usize) % WALK_STARTS
+}
+
+/// `reduction` with its top bits ([`SPECULATED_SHIFT`]) set for a schedule
+/// that holds routes of the first `after` levels.
+const fn speculating(reduction: u64, after: usize) -> u64 {
+    let speculated = if after <= SPECULATED_LEVELS {
+        LEVEL_ZERO_ALONE.cast_signed() as i64
+    } else {
+        NO_SPECULATION
+    };
+    reduction & !(u64::MAX << SPECULATED_SHIFT) | speculated.cast_unsigned() << SPECULATED_SHIFT
 }
 
 #[cfg(test)]
@@ -716,12 +785,16 @@ pub(super) struct ProbeSchedule {
     /// its level pushed and the sentinel after them; after the lead
     /// ([`group_run`]) of each whole group's run, the routes its levels
     /// pushed and the sentinel after them; and the last slot, a sentinel.
+    ///
+    /// A schedule of no levels owns none: its slots are
+    /// [`LEVELLESS_SLOTS`].
     slots: Vec<MaybeUninit<PhiRoute>>,
 }
 
 /// A [`ScheduleBook`] owned through the address of its walk start for
 /// summary zero, so a walk indexes the starts by the signed summary from
-/// the one word the schedule holds.
+/// the one word the schedule holds. A schedule of no levels holds
+/// [`LEVELLESS_BOOK`] this way instead, which it neither writes nor frees.
 struct OwnedBook {
     zero_start: NonNull<WalkStart>,
 }
@@ -737,7 +810,15 @@ impl OwnedBook {
         Self { zero_start }
     }
 
-    /// The book, with the provenance of the vector it came in.
+    /// [`LEVELLESS_BOOK`].
+    fn levelless() -> Self {
+        let starts = (&raw const LEVELLESS_BOOK.0).cast::<WalkStart>().cast_mut();
+        // SAFETY: as in `new`, of a static.
+        let zero_start = unsafe { NonNull::new_unchecked(starts.add(WALK_STARTS / 2)) };
+        Self { zero_start }
+    }
+
+    /// The book, with the provenance of the vector or static it came in.
     fn as_ptr(&self) -> *mut ScheduleBook {
         // SAFETY: `new` stepped this far into the book.
         unsafe { self.zero_start.as_ptr().sub(WALK_STARTS / 2).cast() }
@@ -755,7 +836,11 @@ impl core::ops::Deref for OwnedBook {
 
 impl core::ops::DerefMut for OwnedBook {
     fn deref_mut(&mut self) -> &mut ScheduleBook {
-        // SAFETY: as in `deref`, and `&mut self` borrows the book alone.
+        debug_assert_ne!(self.allocated, 0, "a schedule of no levels writes no book");
+        // SAFETY: as in `deref`, and `&mut self` borrows the book alone: it
+        // is not the shared one. `ProbeSchedule::rewind` returns before it
+        // writes a schedule of no levels, and every other writer takes a
+        // route of a level, which such a schedule has none of.
         unsafe { &mut *self.as_ptr() }
     }
 }
@@ -763,9 +848,11 @@ impl core::ops::DerefMut for OwnedBook {
 impl Drop for OwnedBook {
     fn drop(&mut self) {
         let allocated = self.allocated;
-        // SAFETY: `new` took the book out of a vector of this length and
-        // capacity, and nothing else frees it.
-        drop(unsafe { Vec::from_raw_parts(self.as_ptr(), 1, allocated) });
+        if allocated != 0 {
+            // SAFETY: `new` took the book out of a vector of this length
+            // and capacity, and nothing else frees it.
+            drop(unsafe { Vec::from_raw_parts(self.as_ptr(), 1, allocated) });
+        }
     }
 }
 
@@ -786,6 +873,19 @@ fn entry_origin<T>(levels: &[Level<T>]) -> *mut u8 {
 }
 
 impl ProbeSchedule {
+    /// The schedule of no levels: every walk reads the sentinel's control
+    /// bytes and steps onto a sentinel.
+    fn levelless() -> Self {
+        Self {
+            direct_reduction: speculating(SENTINEL.reduction, 0),
+            direct_control: SENTINEL.control,
+            direct_entries: ptr::null_mut(),
+            entry_origin: ptr::null_mut(),
+            book: OwnedBook::levelless(),
+            slots: Vec::new(),
+        }
+    }
+
     /// [`PhiRoute::index_shift`] and [`PhiRoute::control`] of the direct
     /// route, without reading the route, and the entries of its level as
     /// [`Self::direct_entry`] takes them.
@@ -873,6 +973,16 @@ impl ProbeSchedule {
         copy
     }
 
+    /// Every slot of the schedule.
+    #[cfg(test)]
+    fn slots(&self) -> &[MaybeUninit<PhiRoute>] {
+        if self.book.levels == 0 {
+            &LEVELLESS_SLOTS.0
+        } else {
+            &self.slots
+        }
+    }
+
     /// The pushed routes, in query-position order.
     #[inline]
     pub(super) fn routes(&self) -> &[PhiRoute] {
@@ -888,7 +998,8 @@ impl ProbeSchedule {
     /// route.
     #[inline]
     unsafe fn routes_from(&self, first: usize) -> &[PhiRoute] {
-        let pushed = &self.slots[first..=self.book.pushed];
+        // A schedule of no levels owns no slot and has pushed no route.
+        let pushed = self.slots.get(first..=self.book.pushed).unwrap_or_default();
         // SAFETY: the caller's contract, and a slot that holds a route is
         // laid out as one.
         unsafe { &*(ptr::from_ref(pushed) as *const [PhiRoute]) }
@@ -921,22 +1032,22 @@ impl ProbeSchedule {
         let first = self.slots.as_ptr().cast::<PhiRoute>();
         let slots = self.slots.len();
         let book = &mut *self.book;
-        let entry = |summary: SummaryBin| (WALK_STARTS / 2 + usize::from(summary)) % WALK_STARTS;
         book.starts = [WalkStart::at_list(first); WALK_STARTS];
         // SAFETY: a schedule has the direct route's slot and two more.
-        book.starts[entry(NO_LEVELS_OCCUPIED)] = WalkStart::at_run(unsafe { first.add(slots - 2) });
+        book.starts[start_entry(NO_LEVELS_OCCUPIED)] =
+            WalkStart::at_run(unsafe { first.add(slots - 2) });
         for level in 0..book.whole_runs {
             if let Some(summary) = lone_level_summary(book.levels, level) {
                 // SAFETY: a run's lead is a slot of the schedule.
                 let lead = unsafe { first.add(run_lead(book.levels, level)) };
-                book.starts[entry(summary)] = WalkStart::at_run(lead);
+                book.starts[start_entry(summary)] = WalkStart::at_run(lead);
             }
         }
         for (group, run) in GROUP_RUNS[book.levels].iter().enumerate() {
             if book.whole_groups >> group & 1 != 0 {
                 // SAFETY: a fitted group's lead is a slot of the schedule.
                 let lead = unsafe { first.add(run.lead()) };
-                book.starts[entry(group_summary(group))] = WalkStart::at_list(lead);
+                book.starts[start_entry(group_summary(group))] = WalkStart::at_list(lead);
             }
         }
     }
@@ -944,6 +1055,10 @@ impl ProbeSchedule {
     /// Drops the pushed routes ahead of pushing those of the first `after`
     /// levels, as [`Self::admit`] reads them.
     pub(super) fn rewind(&mut self, after: usize) {
+        if self.book.levels == 0 {
+            // No route to drop, and the book and slots are shared.
+            return;
+        }
         let book = &mut *self.book;
         book.run_len = [0; MAX_LEVELS];
         book.pushed = 0;
@@ -1005,13 +1120,7 @@ impl ProbeSchedule {
                 }
             }
         }
-        let speculated = if after <= SPECULATED_LEVELS {
-            i64::from(LEVEL_ZERO_ALONE.cast_signed())
-        } else {
-            NO_SPECULATION
-        };
-        self.direct_reduction = self.direct_reduction & !(u64::MAX << SPECULATED_SHIFT)
-            | speculated.cast_unsigned() << SPECULATED_SHIFT;
+        self.direct_reduction = speculating(self.direct_reduction, after);
     }
 
     /// Makes the first `runs` levels' runs and the runs of `groups` the
@@ -1164,7 +1273,7 @@ impl ProbeSchedule {
     /// steps on from.
     #[cfg(test)]
     pub(super) fn direct(&self) -> *const PhiRoute {
-        self.slots.as_ptr().cast()
+        self.slots().as_ptr().cast()
     }
 
     /// The routes a walk under `summary` steps over before its sentinel.
@@ -1216,9 +1325,9 @@ impl ProbeSchedule {
                 .filter(move |route| usize::from(route.level()) == level)
         };
         // SAFETY: only called on slots the schedule's invariant initializes.
-        let slot = |slot: usize| unsafe { self.slots[slot].assume_init() };
+        let slot = |slot: usize| unsafe { self.slots()[slot].assume_init() };
         book.levels == levels.len()
-            && self.slots.len() == slot_count(book.levels)
+            && self.slots().len() == slot_count(book.levels)
             && slot(0) == PhiRoute::direct(levels)
             && self.direct_reach().0 == slot(0).index_shift()
             && self.direct_reach().1 == slot(0).control()
@@ -1234,7 +1343,7 @@ impl ProbeSchedule {
                 *route == PhiRoute::new(level, &levels[level], logical_probe_index)
             })
             && self.ends_with_sentinel()
-            && slot(self.slots.len() - 1) == SENTINEL
+            && slot(self.slots().len() - 1) == SENTINEL
             && book.whole_runs == whole_runs(book.levels, book.pushed, named_levels(book.levels))
             && book.whole_groups & !FITTED_GROUPS[book.levels] == 0
             && (0..GROUPS)
@@ -1266,7 +1375,7 @@ impl ProbeSchedule {
                     && slot(first + len) == SENTINEL
             })
             && (SummaryBin::MIN..=SummaryBin::MAX).all(|summary| {
-                let slot = |slot: usize| self.slots[slot].as_ptr().cast::<PhiRoute>();
+                let slot = |slot: usize| self.slots()[slot].as_ptr().cast::<PhiRoute>();
                 let group = (0..GROUPS).find(|&group| {
                     book.whole_groups >> group & 1 != 0 && summary == group_summary(group)
                 });
@@ -1277,7 +1386,7 @@ impl ProbeSchedule {
                 } else if let Some(level) = level {
                     WalkStart::at_run(slot(run_lead(book.levels, level)))
                 } else if summary == NO_LEVELS_OCCUPIED {
-                    WalkStart::at_run(slot(self.slots.len() - 2))
+                    WalkStart::at_run(slot(self.slots().len() - 2))
                 } else {
                     WalkStart::at_list(self.direct())
                 };
@@ -1291,7 +1400,7 @@ impl ProbeSchedule {
     pub(super) fn state(&self) -> impl Eq + core::fmt::Debug + use<> {
         let book = &*self.book;
         let mut read: Vec<usize> = (0..=book.pushed + 1)
-            .chain([self.slots.len() - 1])
+            .chain([self.slots().len() - 1])
             .collect();
         for level in 0..book.whole_runs {
             let first = run_lead(book.levels, level) + 1;
@@ -1308,7 +1417,7 @@ impl ProbeSchedule {
         // SAFETY: a walk reads only slots that hold routes.
         let slots = read
             .into_iter()
-            .map(|slot| (slot, unsafe { self.slots[slot].assume_init() }));
+            .map(|slot| (slot, unsafe { self.slots()[slot].assume_init() }));
         (
             slots.collect::<Vec<_>>(),
             book.starts,
@@ -1362,6 +1471,6 @@ impl ProbeSchedule {
     #[cfg(test)]
     pub(super) fn ends_with_sentinel(&self) -> bool {
         // SAFETY: a sentinel follows the pushed routes.
-        unsafe { self.slots[self.book.pushed + 1].assume_init() == SENTINEL }
+        unsafe { self.slots()[self.book.pushed + 1].assume_init() == SENTINEL }
     }
 }

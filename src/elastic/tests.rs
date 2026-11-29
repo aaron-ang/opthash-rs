@@ -1798,6 +1798,46 @@ fn schedule_addresses_the_levels_of_every_table_it_serves() {
     assert!(general_tables > 0 && shifted_tables > 0);
 }
 
+/// A table without levels walks the schedule every such table shares:
+/// through a clear, a clone and a drain it stays the schedule of no levels,
+/// every lookup misses, and the first insert leaves it for one of its own.
+#[test]
+fn a_table_without_levels_walks_the_shared_schedule() {
+    type Table = ElasticTable<u64, u64, FixedHashBuilder>;
+    fn assert_levelless(table: &Table) {
+        assert!(table.levels.is_empty());
+        assert!(table.probe_schedule.addresses(&table.levels));
+        assert_eq!(table.probe_schedule.routes(), []);
+        for summary in SummaryBin::MIN..=SummaryBin::MAX {
+            assert_eq!(table.probe_schedule.walk_routes(summary), []);
+        }
+        for key in 0..64 {
+            let hash = table.hash_builder.hash_one(key);
+            assert_eq!(table.find_value(&key, hash), None);
+        }
+    }
+    let mut table = table_with_slots(0, fixed_hasher());
+    let shared = table.probe_schedule.direct();
+    assert_levelless(&table);
+    map::TableBackend::clear(&mut table);
+    assert_levelless(&table);
+    assert_eq!(table.probe_schedule.direct(), shared);
+    let cloned = map::TableBackend::clone_table(&table);
+    assert_levelless(&cloned);
+    assert_eq!(cloned.probe_schedule.direct(), shared);
+
+    let hash = table.hash_builder.hash_one(7);
+    assert_eq!(table.insert(7, 7, hash), None);
+    assert_ne!(table.probe_schedule.direct(), shared);
+    let storage = map::TableBackend::take_storage(&mut table);
+    assert_levelless(&table);
+    assert_eq!(table.probe_schedule.direct(), shared);
+    map::TableBackend::restore_storage(&mut table, storage);
+    assert_ne!(table.probe_schedule.direct(), shared);
+    assert!(table.probe_schedule.addresses(&table.levels));
+    assert_eq!(table.find_value(&7, hash), None);
+}
+
 /// Small enough to run under Miri, and reaches the lookup's direct route,
 /// the sentinel's control bytes, the static empty filter word and the
 /// settled insert on every table shape.
@@ -2946,23 +2986,25 @@ fn settled_plan_stays_readable_past_a_replaced_value() {
 }
 
 #[test]
-fn settled_plan_stays_readable_past_a_leaked_drain() {
+#[cfg_attr(miri, ignore = "leaks the drained levels by design")]
+fn settled_plan_is_not_read_past_a_leaked_drain() {
     let mut map: FixedElasticHashMap<u64, u64> = FixedElasticHashMap::with_capacity(256);
     for key in 0..20 {
         map.insert(key, key);
     }
     assert!(map.table().scheduler.settles(map.table().placed));
-    // A drain tombstones the slot of each key it yields through a borrow of
-    // the levels, and only its drop closes the gate.
+    // A drain takes the levels the settled plan addresses, and the table it
+    // leaves behind closes the gate on them, so leaking the drain leaves no
+    // plan to read.
     let mut drain = map.drain();
-    let (taken, _) = drain.next().unwrap();
+    drain.next().unwrap();
     mem::forget(drain);
-    assert!(map.table().scheduler.settles(map.table().placed));
+    assert!(!map.table().scheduler.settles(map.table().placed));
     for key in 100..110 {
         assert_eq!(map.insert(key, key), None);
     }
     for key in (0..20).chain(100..110) {
-        assert_eq!(map.get(&key).is_some(), key != taken, "{key}");
+        assert_eq!(map.get(&key).is_some(), key >= 100, "{key}");
     }
 }
 
@@ -4252,4 +4294,37 @@ fn a_live_count_at_or_past_the_last_batch_end_stays_in_the_last_batch() {
         assert_eq!(scheduler.target(len), BatchTarget::LevelPair(1), "{len}");
     }
     assert_eq!(scheduler.target(4), BatchTarget::LevelPair(0));
+}
+
+#[test]
+fn drain_zeroes_the_level_counters_of_the_restored_storage() {
+    let mut map: FixedElasticHashMap<i32, i32> = FixedElasticHashMap::with_capacity(512);
+    let max = i32::try_from(map.capacity()).expect("test capacity fits i32");
+    for i in 0..max {
+        map.insert(i, i);
+    }
+    for i in 0..8 {
+        assert_eq!(map.remove(&i), Some(i));
+    }
+    assert!(
+        map.table()
+            .levels
+            .iter()
+            .any(|level| level.tombstones() > 0),
+        "fixture must leave tombstones"
+    );
+
+    drop(map.drain());
+    let table = map.table();
+    for level in &table.levels {
+        assert_eq!(table.live_in(level), 0);
+        assert_eq!(level.tombstones(), 0);
+    }
+}
+
+#[test]
+fn table_is_usable_while_its_storage_is_detached() {
+    test_support::assert_usable_while_storage_detached::<
+        ElasticTable<u64, String, test_support::FixedHashBuilder>,
+    >();
 }
