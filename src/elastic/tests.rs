@@ -604,6 +604,8 @@ fn caught_hash_panic_during_a_rebuild_keeps_uncounted_settled_inserts() {
     }
     assert_ne!(map.table().uncounted.pending(map.table().placed), 0);
     assert_counters_match_controls(map.table());
+    // The rebuild copies in scan order, and its first key does not unwind.
+    assert!(map.keys().next().unwrap().id.is_multiple_of(2));
 
     panic.store(true, Ordering::SeqCst);
     let result = catch_unwind(AssertUnwindSafe(|| map.try_reserve(4_096)));
@@ -4177,8 +4179,7 @@ fn a_general_insert_on_the_open_plan_keeps_the_gate_end_past_removals() {
         if on_case && same_plan && table.placed < end && table.scheduler.covers(table.live()) {
             assert_eq!(table.scheduler.settled_end, end, "step {step}");
             // The placed count alone is past the batch the live count is in.
-            let removals = table.stale_membership();
-            kept_past_removals += usize::from(!table.scheduler.covers(table.placed + removals));
+            kept_past_removals += usize::from(!table.scheduler.covers(table.placed));
         }
     }
     for (key, value) in &model {

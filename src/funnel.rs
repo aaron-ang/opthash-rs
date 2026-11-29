@@ -2671,6 +2671,8 @@ where
             if rebuilt {
                 self.epoch.note_placement_recovery();
             } else {
+                // The deletes not yet counted belong to the epoch that ends.
+                self.settle_counts();
                 self.epoch
                     .start_with_placement_recovery(EpochTransition::PlacementRecovery);
             }

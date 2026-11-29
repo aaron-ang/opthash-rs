@@ -257,6 +257,34 @@ fn exhausted_vacant_entry_rebuilds_and_walks_again_before_exceptional_placement(
     assert_eq!(table.find(&absent, hash), Some(inserted));
 }
 
+/// A table already placing outside its funnels starts a new epoch on its
+/// next exhausted walk without a rebuild, and a delete not yet counted
+/// belongs to the epoch that ends there.
+#[test]
+fn epoch_started_without_a_rebuild_leaves_earlier_deletes_behind() {
+    let mut table = raw_table(512, 3);
+    let (hash, other) = (42, 7);
+    let (absent, gone) = (u64::MAX, u64::MAX - 1);
+    table.insert_for_vacant_by_walk(gone, gone, other);
+    while let Walked::Vacant(_) = ordered_walk(&table, &absent, hash) {
+        let key = table.entries() as u64;
+        table.insert_for_vacant_by_walk(key, key, hash);
+    }
+    table.set_exceptional_placement(true);
+    assert!(map::TableBackend::take(&mut table, &gone, other).is_some());
+    assert_ne!(table.uncounted_deletes(), 0);
+    assert_eq!(ordered_walk(&table, &absent, hash), Walked::Full);
+    let generation = table.epoch_snapshot().generation;
+
+    let vacant = table.find_for_entry(&absent, hash).err().unwrap();
+    table.insert_for_vacant(absent, 99, vacant);
+
+    let snapshot = table.epoch_snapshot();
+    assert_eq!(snapshot.generation, generation + 1);
+    assert!(!snapshot.had_delete);
+    assert_eq!(snapshot.distinct_insertions, table.entries());
+}
+
 /// The slots of bucket `bucket` of `level` in lane order: those of its head
 /// group, then those of its tail.
 fn bucket_slots(
@@ -331,7 +359,7 @@ fn is_padding<V>(table: &FunnelTable<u64, V, IdentityBuildHasher>, slot: usize) 
 #[test]
 fn dense_scan_preserves_order_while_removals_make_the_table_sparse() {
     let mut table = raw_table(344, 4);
-    let slots = (0..320)
+    let slots = (0..table.shape.slots)
         .filter(|&slot| slot % 11 != 0 && !is_padding(&table, slot))
         .collect::<Vec<_>>();
     for &slot in &slots {
@@ -347,6 +375,7 @@ fn dense_scan_preserves_order_while_removals_make_the_table_sparse() {
         table.set_exceptional_placement(true);
     }
     let mut scan = map::TableBackend::scan(&table);
+    assert!(matches!(scan.mode, FunnelScanMode::Dense(_)));
     for slot in slots {
         let (ptr, found) = map::TableBackend::scan_next(&table, &mut scan).unwrap();
         assert_eq!(found, slot);
@@ -402,9 +431,16 @@ fn dense_scan_steps_over_bucket_padding_into_the_special_arrays() {
     assert_ne!(planted, [] as [usize; 0]);
     let occupied_control = control::control_fingerprint_low(0);
     for &slot in &planted {
-        // SAFETY: `slot < slots`, the storage capacity; the scan below reads
-        // only the control, and the padding is restored after it.
-        unsafe { table.storage.set_control(slot, occupied_control) };
+        // SAFETY: `slot < slots`, the storage capacity, and the slot holds
+        // an entry under its occupied control; the padding is restored after
+        // the scan.
+        unsafe {
+            table.storage.write_with_control(
+                slot,
+                SlotEntry { key: 0, value: 0 },
+                occupied_control,
+            );
+        }
     }
     assert_eq!(occupied.len(), table.entries());
     let mut scan = map::TableBackend::scan(&table);
@@ -2337,6 +2373,15 @@ fn funnel_search_reaches_primary_and_alternating_fallback_in_order() {
         .index
     }
 
+    /// The slot the placement walk gives a key hashing to `identity`.
+    fn placement_walk(
+        table: &FunnelTable<u64, u64, IdentityBuildHasher>,
+        identity: u64,
+    ) -> Option<usize> {
+        table
+            .search_vacancy(table.prf.prepare(identity))
+            .map(|vacancy| vacancy.slot)
+    }
     fn occupy(
         table: &mut FunnelTable<u64, u64, IdentityBuildHasher>,
         slot: usize,
@@ -2402,6 +2447,10 @@ fn funnel_search_reaches_primary_and_alternating_fallback_in_order() {
         ordered_walk(&table, &identity, identity),
         Walked::Vacant(table.shape.primary_offset + first_primary)
     );
+    assert_eq!(
+        placement_walk(&table, identity),
+        Some(table.shape.primary_offset + first_primary)
+    );
     for logical in 0..table.shape.loglog_ceiling {
         let local = sample(
             identity,
@@ -2433,6 +2482,10 @@ fn funnel_search_reaches_primary_and_alternating_fallback_in_order() {
         ordered_walk(&table, &identity, identity),
         Walked::Vacant(first_bucket_slot_zero)
     );
+    assert_eq!(
+        placement_walk(&table, identity),
+        Some(first_bucket_slot_zero)
+    );
 
     occupy(
         &mut table,
@@ -2452,6 +2505,10 @@ fn funnel_search_reaches_primary_and_alternating_fallback_in_order() {
         ordered_walk(&table, &identity, identity),
         Walked::Vacant(first_bucket_slot_one)
     );
+    assert_eq!(
+        placement_walk(&table, identity),
+        Some(first_bucket_slot_one)
+    );
     occupy(
         &mut table,
         first_bucket_slot_one,
@@ -2461,6 +2518,10 @@ fn funnel_search_reaches_primary_and_alternating_fallback_in_order() {
     assert_eq!(
         ordered_walk(&table, &identity, identity),
         Walked::Vacant(second_bucket_slot_one)
+    );
+    assert_eq!(
+        placement_walk(&table, identity),
+        Some(second_bucket_slot_one)
     );
 
     occupy(&mut table, second_bucket_slot_one, identity, fingerprint);
@@ -2995,8 +3056,8 @@ fn assert_bucket_scans_match_scalar(
 #[test]
 #[cfg_attr(miri, ignore)]
 fn vector_bucket_scans_match_scalar_order_for_every_default_pattern() {
-    const FP: u8 = 7;
-    const OTHER: u8 = 1;
+    const FP: u8 = control::control_fingerprint_low(7);
+    const OTHER: u8 = control::control_fingerprint_low(1);
     const WIDTH: usize = 6;
     const PATTERN_COUNT: usize = 4_usize.pow(6);
     let states = [CTRL_EMPTY, CTRL_TOMBSTONE, OTHER, FP];
@@ -3026,8 +3087,8 @@ fn vector_bucket_scans_match_scalar_order_for_every_default_pattern() {
 
 #[test]
 fn vector_bucket_scans_preserve_order_across_group_boundaries_and_padding() {
-    const FP: u8 = 7;
-    const OTHER: u8 = 1;
+    const FP: u8 = control::control_fingerprint_low(7);
+    const OTHER: u8 = control::control_fingerprint_low(1);
 
     let start = 3;
     for width in [10, 15, 16, 18, 32, 34] {
