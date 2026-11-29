@@ -1798,6 +1798,46 @@ fn schedule_addresses_the_levels_of_every_table_it_serves() {
     assert!(general_tables > 0 && shifted_tables > 0);
 }
 
+/// A table without levels walks the schedule every such table shares:
+/// through a clear, a clone and a drain it stays the schedule of no levels,
+/// every lookup misses, and the first insert leaves it for one of its own.
+#[test]
+fn a_table_without_levels_walks_the_shared_schedule() {
+    type Table = ElasticTable<u64, u64, FixedHashBuilder>;
+    fn assert_levelless(table: &Table) {
+        assert!(table.levels.is_empty());
+        assert!(table.probe_schedule.addresses(&table.levels));
+        assert_eq!(table.probe_schedule.routes(), []);
+        for summary in SummaryBin::MIN..=SummaryBin::MAX {
+            assert_eq!(table.probe_schedule.walk_routes(summary), []);
+        }
+        for key in 0..64 {
+            let hash = table.hash_builder.hash_one(key);
+            assert_eq!(table.find_value(&key, hash), None);
+        }
+    }
+    let mut table = table_with_slots(0, fixed_hasher());
+    let shared = table.probe_schedule.direct();
+    assert_levelless(&table);
+    map::TableBackend::clear(&mut table);
+    assert_levelless(&table);
+    assert_eq!(table.probe_schedule.direct(), shared);
+    let cloned = map::TableBackend::clone_table(&table);
+    assert_levelless(&cloned);
+    assert_eq!(cloned.probe_schedule.direct(), shared);
+
+    let hash = table.hash_builder.hash_one(7);
+    assert_eq!(table.insert(7, 7, hash), None);
+    assert_ne!(table.probe_schedule.direct(), shared);
+    let storage = map::TableBackend::take_storage(&mut table);
+    assert_levelless(&table);
+    assert_eq!(table.probe_schedule.direct(), shared);
+    map::TableBackend::restore_storage(&mut table, storage);
+    assert_ne!(table.probe_schedule.direct(), shared);
+    assert!(table.probe_schedule.addresses(&table.levels));
+    assert_eq!(table.find_value(&7, hash), None);
+}
+
 /// Small enough to run under Miri, and reaches the lookup's direct route,
 /// the sentinel's control bytes, the static empty filter word and the
 /// settled insert on every table shape.

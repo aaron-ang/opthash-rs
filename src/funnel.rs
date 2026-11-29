@@ -209,6 +209,16 @@ struct HeadLevel<T> {
     lead_origin: *mut MaybeUninit<T>,
 }
 
+impl<T> HeadLevel<T> {
+    /// What a head holds until [`write_head_levels`] writes it.
+    const UNWRITTEN: Self = Self {
+        multiplier: 0,
+        buckets: 0,
+        ctrl: ptr::null_mut(),
+        lead_origin: ptr::null_mut(),
+    };
+}
+
 impl<T> Clone for HeadLevel<T> {
     fn clone(&self) -> Self {
         *self
@@ -269,23 +279,27 @@ impl<T> HeadLevel<T> {
     }
 }
 
-/// The head of a table with `shape` over `storage`: an entry for each level
-/// that owns a level-bin bit, addressing the head groups of its buckets,
-/// then one for the overflow bit, and absent ones for the counts no bin
-/// leads with. A shape without slots has no level, so all its level entries
-/// are absent. Every entry that is no level draws bucket zero at the group
-/// of [`CTRL_PADDING`] that ends the control array: a scan of it finds no
-/// entry and no EMPTY lane, so its data address is never read through.
-fn head_levels<T>(shape: &FunnelShape, storage: &FlatStorage<T>) -> [HeadLevel<T>; HEAD_ENTRIES] {
+/// Writes `head` as the head of a table with `shape` over `storage`: an
+/// entry for each level that owns a level-bin bit, addressing the head
+/// groups of its buckets, then one for the overflow bit, and absent ones for
+/// the counts no bin leads with. A shape without slots has no level, so all
+/// its level entries are absent. Every entry that is no level draws bucket
+/// zero at the group of [`CTRL_PADDING`] that ends the control array: a scan
+/// of it finds no entry and no EMPTY lane, so its data address is never read
+/// through.
+fn write_head_levels<T>(
+    head: &mut [HeadLevel<T>; HEAD_ENTRIES],
+    shape: &FunnelShape,
+    storage: &FlatStorage<T>,
+) {
     // In bounds for a shape with slots: the control array holds a group
     // past them. A shape without slots is never scanned.
-    let absent = HeadLevel {
+    head.fill(HeadLevel {
         multiplier: 0,
         buckets: 0,
         ctrl: storage.ctrl_ptr().wrapping_add(shape.slots),
         lead_origin: storage.data_ptr().wrapping_add(shape.slots),
-    };
-    let mut head = [absent; HEAD_ENTRIES];
+    });
     if shape.n != 0 {
         for (entry, level) in head
             .iter_mut()
@@ -303,7 +317,6 @@ fn head_levels<T>(shape: &FunnelShape, storage: &FlatStorage<T>) -> [HeadLevel<T
             };
         }
     }
-    head
 }
 
 impl FunnelShape {
@@ -760,15 +773,8 @@ impl FilterTail {
     }
 }
 
-/// An arena with the storage laid out in it, the head levels addressed into
-/// that storage, and the filter tail. Built together, so no storage exists
-/// without the head that points into it.
-type FunnelStorageBuild<K, V> = (
-    Arena,
-    FlatStorage<SlotEntry<K, V>>,
-    [HeadLevel<SlotEntry<K, V>>; HEAD_ENTRIES],
-    FilterTail,
-);
+/// An arena with the storage laid out in it and the filter tail.
+type FunnelStorageBuild<K, V> = (Arena, FlatStorage<SlotEntry<K, V>>, FilterTail);
 
 fn try_allocate_storage<K, V, A: Allocator>(
     geometry: &FunnelShape,
@@ -808,8 +814,7 @@ fn try_allocate_storage<K, V, A: Allocator>(
     };
     // SAFETY: as above.
     let membership = unsafe { FilterTail::new(shape.membership, arena.as_ptr()) };
-    let head = head_levels(geometry, &storage);
-    Ok((arena, storage, head, membership))
+    Ok((arena, storage, membership))
 }
 
 /// Layout of an arena with `slots` slots, `n` of which hold entries.
@@ -1161,8 +1166,8 @@ pub struct FunnelTable<K, V, S = DefaultHashBuilder, A: Allocator + Clone = Glob
     /// that placement tests and counts with one word.
     head_left: usize,
     /// The levels the first-match lookup and the head placement walk, with
-    /// their addresses in [`Self::storage`]; see [`head_levels`]. Replaced
-    /// with the storage it points into.
+    /// their addresses in [`Self::storage`]; see [`write_head_levels`].
+    /// Rewritten whenever the shape or the storage is replaced.
     head: [HeadLevel<SlotEntry<K, V>>; HEAD_ENTRIES],
     /// The entry count plus [`Self::head_left`]; see [`Self::entries`].
     entries_base: usize,
@@ -1325,9 +1330,9 @@ where
         hash_builder: S,
         alloc: A,
     ) -> Result<Self, TryReserveError> {
-        let (arena, storage, head, membership) = try_allocate_storage(&shape, &alloc)?;
+        let (arena, storage, membership) = try_allocate_storage(&shape, &alloc)?;
         let mut table = Self {
-            head,
+            head: [HeadLevel::UNWRITTEN; HEAD_ENTRIES],
             entries_base: 0,
             head_left: 0,
             head_lanes: shape.head_lanes(),
@@ -1347,6 +1352,7 @@ where
             settle_left: 1,
             settle_armed: 1,
         };
+        write_head_levels(&mut table.head, &table.shape, &table.storage);
         table.set_entries(0);
         table.set_exceptional_placement(false);
         Ok(table)
@@ -2813,7 +2819,7 @@ where
         shape: FunnelShape,
         transition: EpochTransition,
     ) -> Result<(), TryReserveError> {
-        let (arena, storage, head, membership) = try_allocate_storage(&shape, &self.alloc)?;
+        let (arena, storage, membership) = try_allocate_storage(&shape, &self.alloc)?;
         let prf = if matches!(transition, EpochTransition::PlacementRecovery) {
             self.prf.reseeded(FUNNEL_RESEED_STEP)
         } else {
@@ -2824,7 +2830,6 @@ where
             FunnelGeneration {
                 shape,
                 storage,
-                head,
                 len: 0,
                 arena,
                 exceptional_placement: false,
@@ -2845,8 +2850,6 @@ where
 pub struct FunnelGeneration<K, V> {
     shape: FunnelShape,
     storage: FlatStorage<SlotEntry<K, V>>,
-    /// Addresses into `storage`; the two move together.
-    head: [HeadLevel<SlotEntry<K, V>>; HEAD_ENTRIES],
     len: usize,
     arena: Arena,
     exceptional_placement: bool,
@@ -2881,7 +2884,7 @@ where
     fn swap_generation(&mut self, other: &mut FunnelGeneration<K, V>) {
         mem::swap(&mut self.shape, &mut other.shape);
         mem::swap(&mut self.storage, &mut other.storage);
-        mem::swap(&mut self.head, &mut other.head);
+        write_head_levels(&mut self.head, &self.shape, &self.storage);
         self.head_lanes = self.shape.head_lanes();
         // The deletes this generation has yet to count are its own.
         self.settle_counts();
@@ -3232,14 +3235,12 @@ where
         let shape = FunnelShape::empty();
         // A shape without slots lays out a zero-size arena, which allocates
         // nothing and so cannot fail.
-        let Ok((arena, storage, head, membership)) = try_allocate_storage(&shape, &self.alloc)
-        else {
+        let Ok((arena, storage, membership)) = try_allocate_storage(&shape, &self.alloc) else {
             unreachable!("an empty Funnel shape allocates nothing");
         };
         let mut detached = FunnelGeneration {
             shape,
             storage,
-            head,
             len: 0,
             arena,
             exceptional_placement: false,

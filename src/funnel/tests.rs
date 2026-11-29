@@ -1701,10 +1701,11 @@ fn head_table(
     FunnelTable::try_from_shape(shape, reserve, IdentityBuildHasher, Global).unwrap()
 }
 
-/// The head is the one [`head_levels`] derives from the table's own shape
-/// and storage.
+/// The head is the one [`write_head_levels`] derives from the table's own
+/// shape and storage.
 fn assert_head_addresses_storage<K, V, S>(table: &FunnelTable<K, V, S>) {
-    let derived = head_levels(&table.shape, &table.storage);
+    let mut derived = [HeadLevel::UNWRITTEN; HEAD_ENTRIES];
+    write_head_levels(&mut derived, &table.shape, &table.storage);
     for (index, (head, derived)) in table.head.iter().zip(&derived).enumerate() {
         assert_eq!(head.multiplier, derived.multiplier, "entry {index}");
         assert_eq!(head.buckets, derived.buckets, "entry {index}");
