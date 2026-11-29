@@ -2946,23 +2946,25 @@ fn settled_plan_stays_readable_past_a_replaced_value() {
 }
 
 #[test]
-fn settled_plan_stays_readable_past_a_leaked_drain() {
+#[cfg_attr(miri, ignore = "leaks the drained levels by design")]
+fn settled_plan_is_not_read_past_a_leaked_drain() {
     let mut map: FixedElasticHashMap<u64, u64> = FixedElasticHashMap::with_capacity(256);
     for key in 0..20 {
         map.insert(key, key);
     }
     assert!(map.table().scheduler.settles(map.table().placed));
-    // A drain tombstones the slot of each key it yields through a borrow of
-    // the levels, and only its drop closes the gate.
+    // A drain takes the levels the settled plan addresses, and the table it
+    // leaves behind closes the gate on them, so leaking the drain leaves no
+    // plan to read.
     let mut drain = map.drain();
-    let (taken, _) = drain.next().unwrap();
+    drain.next().unwrap();
     mem::forget(drain);
-    assert!(map.table().scheduler.settles(map.table().placed));
+    assert!(!map.table().scheduler.settles(map.table().placed));
     for key in 100..110 {
         assert_eq!(map.insert(key, key), None);
     }
     for key in (0..20).chain(100..110) {
-        assert_eq!(map.get(&key).is_some(), key != taken, "{key}");
+        assert_eq!(map.get(&key).is_some(), key >= 100, "{key}");
     }
 }
 
@@ -4252,4 +4254,37 @@ fn a_live_count_at_or_past_the_last_batch_end_stays_in_the_last_batch() {
         assert_eq!(scheduler.target(len), BatchTarget::LevelPair(1), "{len}");
     }
     assert_eq!(scheduler.target(4), BatchTarget::LevelPair(0));
+}
+
+#[test]
+fn drain_zeroes_the_level_counters_of_the_restored_storage() {
+    let mut map: FixedElasticHashMap<i32, i32> = FixedElasticHashMap::with_capacity(512);
+    let max = i32::try_from(map.capacity()).expect("test capacity fits i32");
+    for i in 0..max {
+        map.insert(i, i);
+    }
+    for i in 0..8 {
+        assert_eq!(map.remove(&i), Some(i));
+    }
+    assert!(
+        map.table()
+            .levels
+            .iter()
+            .any(|level| level.tombstones() > 0),
+        "fixture must leave tombstones"
+    );
+
+    drop(map.drain());
+    let table = map.table();
+    for level in &table.levels {
+        assert_eq!(table.live_in(level), 0);
+        assert_eq!(level.tombstones(), 0);
+    }
+}
+
+#[test]
+fn table_is_usable_while_its_storage_is_detached() {
+    test_support::assert_usable_while_storage_detached::<
+        ElasticTable<u64, String, test_support::FixedHashBuilder>,
+    >();
 }

@@ -1835,7 +1835,6 @@ where
         }
         self.probe_schedule.rewind(0);
         self.clear_membership();
-        self.epoch.start(EpochTransition::Clear);
     }
 
     /// Post-lookup insert for a key known to be absent. Returns the chosen
@@ -2787,9 +2786,9 @@ where
     }
 
     #[inline]
-    fn tombstone_slot(&mut self, (level_idx, slot_idx): (usize, usize)) {
-        // SAFETY: a live location names an in-bounds slot.
-        unsafe { self.levels[level_idx].mark_tombstone(slot_idx) };
+    unsafe fn take_next(&mut self, scan: &mut ElasticScan) -> Option<SlotEntry<K, V>> {
+        // SAFETY: the caller's scan belongs to these levels.
+        unsafe { take_next_in_levels(&mut self.levels, scan) }
     }
 
     #[inline]
@@ -2826,16 +2825,48 @@ where
 
     #[inline]
     fn scan_next(&self, scan: &mut ElasticScan) -> Option<ElasticScanItem<K, V>> {
-        while let Some(level) = self.levels.get(scan.level_idx) {
-            if let Some(slot_idx) = scan.slots.step(level) {
-                // SAFETY: `step` yields in-bounds slots.
-                let slot = unsafe { level.slot_ptr(slot_idx) };
-                return Some((slot, (scan.level_idx, slot_idx)));
-            }
-            scan.level_idx += 1;
-            scan.slots = OccupiedIndices::new();
+        scan_levels(&self.levels, scan)
+    }
+
+    type Storage = ElasticGeneration<K, V>;
+
+    fn take_storage(&mut self) -> ElasticGeneration<K, V> {
+        let mut storage = ElasticGeneration::empty();
+        self.swap_generation(&mut storage);
+        self.epoch.start(EpochTransition::Clear);
+        storage
+    }
+
+    #[inline]
+    fn storage_scan_next(
+        storage: &ElasticGeneration<K, V>,
+        scan: &mut ElasticScan,
+    ) -> Option<ElasticScanItem<K, V>> {
+        scan_levels(&storage.levels, scan)
+    }
+
+    #[inline]
+    unsafe fn storage_take_next(
+        storage: &mut ElasticGeneration<K, V>,
+        scan: &mut ElasticScan,
+    ) -> Option<SlotEntry<K, V>> {
+        // SAFETY: the caller's scan belongs to these levels.
+        unsafe { take_next_in_levels(&mut storage.levels, scan) }
+    }
+
+    fn drop_storage_values(storage: &mut ElasticGeneration<K, V>) {
+        arena::RegionSet::drop_all_values(&mut storage.levels);
+    }
+
+    fn restore_storage(&mut self, mut storage: ElasticGeneration<K, V>) {
+        self.swap_generation(&mut storage);
+        for level in &mut self.levels {
+            level.clear_all_controls();
+            *level.counters_mut() = LevelCounters::default();
         }
-        None
+        self.placed = self.stale_membership();
+        self.uncounted = Uncounted::none_at(self.placed);
+        self.reset_after_clear();
     }
 
     #[inline]
@@ -2892,16 +2923,7 @@ where
         }
         debug_assert_eq!(self.live(), 0);
         self.reset_after_clear();
-    }
-
-    fn wipe_all(&mut self) {
-        for level in &mut self.levels {
-            level.clear_all_controls();
-            *level.counters_mut() = LevelCounters::default();
-        }
-        self.placed = self.stale_membership();
-        self.uncounted = Uncounted::none_at(self.placed);
-        self.reset_after_clear();
+        self.epoch.start(EpochTransition::Clear);
     }
 
     fn clone_table(&self) -> Self
@@ -2981,6 +3003,46 @@ where
 pub struct ElasticScan {
     level_idx: usize,
     slots: OccupiedIndices,
+}
+
+/// Advances `scan` to the next occupied slot of `levels`.
+#[inline]
+fn scan_levels<K, V>(
+    levels: &LevelSlice<K, V>,
+    scan: &mut ElasticScan,
+) -> Option<ElasticScanItem<K, V>> {
+    while let Some(level) = levels.get(scan.level_idx) {
+        if let Some(slot_idx) = scan.slots.step(level) {
+            // SAFETY: `step` yields in-bounds slots.
+            let slot = unsafe { level.slot_ptr(slot_idx) };
+            return Some((slot, (scan.level_idx, slot_idx)));
+        }
+        scan.level_idx += 1;
+        scan.slots = OccupiedIndices::new();
+    }
+    None
+}
+
+/// Moves the next occupied entry of `levels` out and marks its slot a
+/// tombstone. Level counters are left alone.
+///
+/// # Safety
+///
+/// `scan` was made for `levels` and has stepped only them, with no insertion
+/// or resize since.
+#[inline]
+unsafe fn take_next_in_levels<K, V>(
+    levels: &mut LevelSlice<K, V>,
+    scan: &mut ElasticScan,
+) -> Option<SlotEntry<K, V>> {
+    let (slot, (level_idx, slot_idx)) = scan_levels(levels, scan)?;
+    // SAFETY: a scan of these levels yields an occupied slot; the entry is
+    // read out once and the tombstone keeps the slot from being read or
+    // dropped again.
+    let entry = unsafe { slot.read() };
+    // SAFETY: a scan of these levels yields in-bounds slots.
+    unsafe { levels[level_idx].mark_tombstone(slot_idx) };
+    Some(entry)
 }
 
 impl<K, V, S, A> ElasticTable<K, V, S, A>
@@ -3854,8 +3916,10 @@ where
     }
 }
 
-/// The fields a resize replaces as a unit.
-pub(crate) struct ElasticGeneration<K, V> {
+/// The fields a resize replaces, and a drain detaches, as a unit. Dropping
+/// one frees its level descriptors and schedule but not its arena: whoever
+/// holds one hands the arena back to a table or frees it.
+pub struct ElasticGeneration<K, V> {
     levels: LevelSlice<K, V>,
     placed: usize,
     uncounted: Uncounted,
@@ -3869,6 +3933,45 @@ pub(crate) struct ElasticGeneration<K, V> {
     membership: MembershipRegion,
     metadata_scale: u64,
     metadata_words: *mut TailWord,
+}
+
+// SAFETY: a generation holds the fields of a table that the table's `Send`
+// and `Sync` reasoning covers, and owns its arena and entries the same way.
+unsafe impl<K: Send, V: Send> Send for ElasticGeneration<K, V> {}
+// SAFETY: as above; `&ElasticGeneration` only reads.
+unsafe impl<K: Sync, V: Sync> Sync for ElasticGeneration<K, V> {}
+
+impl<K, V> fmt::Debug for ElasticGeneration<K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ElasticGeneration").finish_non_exhaustive()
+    }
+}
+
+impl<K, V> ElasticGeneration<K, V> {
+    /// The generation of a zero-capacity table: no levels and an arena that
+    /// owns no allocation.
+    fn empty() -> Self {
+        let levels = LevelSlice::from(Box::<[Level<SlotEntry<K, V>>]>::default());
+        let probe_schedule = ProbeScheduleRoom::for_levels(0).schedule(&levels);
+        let membership = MembershipRegion::EMPTY;
+        let arena = Arena::empty();
+        let settled_limit = settled_limit(&levels, 0, membership, 0);
+        Self {
+            levels,
+            placed: 0,
+            uncounted: Uncounted::default(),
+            total_slots: 0,
+            max_insertions: 0,
+            scheduler: BatchScheduler::new(&[], settled_limit, membership::refresh_deletes(0)),
+            metadata_scale: MetadataPlace::scale(membership.words),
+            metadata_words: metadata_words(&arena, membership),
+            arena,
+            probe_high_water: empty_high_water(settled_limit),
+            scheduled_levels: 0,
+            probe_schedule,
+            membership,
+        }
+    }
 }
 
 impl<K, V, S, A> Rebuildable for ElasticTable<K, V, S, A>

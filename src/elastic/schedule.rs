@@ -322,7 +322,7 @@ impl ProbeScheduleRoom {
         })
     }
 
-    fn for_levels(levels: usize) -> Self {
+    pub(super) fn for_levels(levels: usize) -> Self {
         Self {
             slots: Vec::with_capacity(slot_count(levels)),
             book: Vec::with_capacity(1),
