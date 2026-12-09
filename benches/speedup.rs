@@ -1,10 +1,10 @@
 use std::hint::black_box;
 
-use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{BatchSize, Throughput, criterion_group, criterion_main};
 
 use harness::{
-    MAP_SIZE, MISS_KEY_OFFSET, OP_COUNT, RESIZE_INSERT_COUNT, TINY_MAP_SIZE, TINY_OP_COUNT,
-    bench_insert_reuse, bench_populated, bench_with_cap,
+    Criterion, MAP_SIZE, MISS_KEY_OFFSET, OP_COUNT, RESIZE_INSERT_COUNT, TINY_MAP_SIZE,
+    TINY_OP_COUNT, bench_insert_reuse, bench_populated, bench_with_cap,
 };
 
 /// Steady-state insert into a reused map (cap = `2 * OP_COUNT`).
@@ -117,7 +117,7 @@ fn bench_resize_heavy(c: &mut Criterion) {
 
 criterion_group!(
     name = benches;
-    config = Criterion::default();
+    config = harness::criterion();
     targets =
         bench_insert,
         bench_lookups,

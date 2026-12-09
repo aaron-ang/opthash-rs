@@ -7,8 +7,8 @@
 
 use std::hint::black_box;
 
-use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
-use harness::{HIGH_LOAD_EXPONENTS, HIGH_LOAD_SLOTS, LoadPoint, OP_COUNT};
+use criterion::{BatchSize, Throughput, criterion_group, criterion_main};
+use harness::{Criterion, HIGH_LOAD_EXPONENTS, HIGH_LOAD_SLOTS, LoadPoint, OP_COUNT};
 
 /// Invokes `$arm!(impl_name, empty_map)` once per arm at `$point`. Each arm
 /// builds and drops its map inside its own `$arm!` block, so no arm's map stays
@@ -120,7 +120,7 @@ fn bench_lookup(
 
 criterion_group!(
     name = benches;
-    config = Criterion::default();
+    config = harness::criterion();
     targets = bench_high_load
 );
 criterion_main!(benches);

@@ -1,6 +1,6 @@
-use criterion::{Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{Throughput, criterion_group, criterion_main};
 
-use harness::bench_insert_reuse;
+use harness::{Criterion, bench_insert_reuse};
 
 const DEFAULT_SIZES: &[usize] = &[100_000, 1_000_000, 10_000_000];
 
@@ -19,7 +19,7 @@ fn bench_scaled_insert(c: &mut Criterion) {
 
 criterion_group!(
     name = benches;
-    config = Criterion::default();
+    config = harness::criterion();
     targets = bench_scaled_insert
 );
 criterion_main!(benches);

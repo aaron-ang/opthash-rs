@@ -6,7 +6,9 @@
 
 use std::hint::black_box;
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{criterion_group, criterion_main};
+
+use harness::Criterion;
 
 fn bench_get_hit_latency(c: &mut Criterion) {
     for &size in harness::LATENCY_SIZES {
@@ -51,7 +53,7 @@ fn bench_latency_group(
 
 criterion_group!(
     name = benches;
-    config = Criterion::default();
+    config = harness::criterion();
     targets = bench_get_hit_latency
 );
 criterion_main!(benches);

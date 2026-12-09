@@ -6,6 +6,12 @@ large allocations; non-Linux keeps the plain-Cargo fallback. Raw `cargo bench`
 is for smoke iteration only. The pin does not keep other processes off the core,
 so run evidence on an otherwise idle machine.
 
+Criterion targets report CPU cycles of the bench thread (`harness::Cycles`),
+not wall time. Keep the thread on one core, as `scripts/bench.sh` does: on a
+hybrid CPU a sample panics if the thread moved. Linux needs
+`perf_event_paranoid <= 1`; other targets fall back to nanoseconds.
+CodSpeed ignores the measurement and counts its own simulated instructions.
+
 ## Named runs
 
 ```bash
@@ -90,7 +96,7 @@ every surviving key/value pair.
 
 `mean_latency` covers 1K, 10K, 100K, 1M, and 10M entries. Maps are built once
 per size outside Criterion's sampled callback. Results are batch mean
-nanoseconds per lookup, not single-operation tail percentiles.
+cycles per lookup, not single-operation tail percentiles.
 
 ## Scaled insert
 

@@ -1,7 +1,7 @@
 use std::hint::black_box;
 
-use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
-use harness::{MAP_SIZE, OP_COUNT, bench_insert_reuse, bench_populated};
+use criterion::{BatchSize, Throughput, criterion_group, criterion_main};
+use harness::{Criterion, MAP_SIZE, OP_COUNT, bench_insert_reuse, bench_populated};
 
 /// Steady-state reused-map insert with a 32-byte `BigVal` payload.
 fn bench_insert_big(c: &mut Criterion) {
@@ -42,7 +42,7 @@ fn bench_drain_big(c: &mut Criterion) {
 
 criterion_group!(
     name = benches;
-    config = Criterion::default();
+    config = harness::criterion();
     targets = bench_insert_big, bench_get_hit_big, bench_drain_big
 );
 criterion_main!(benches);

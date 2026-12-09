@@ -80,7 +80,7 @@ differential test against that walk shows it.
 
 Criterion suite comparing `ElasticHashMap`, `FunnelHashMap`, `std::HashMap`, `hashbrown::HashMap` (SwissTable + foldhash — absolute ceiling).
 
-Use `scripts/bench.sh` for benchmark results you will act on. Raw `cargo bench` is unpinned; wall-clock noise can swing and flip the sign of real changes. Use raw cargo only for smoke runs or single-filter iteration.
+Use `scripts/bench.sh` for benchmark results you will act on. Raw `cargo bench` is unpinned; contention noise can flip the sign of real changes, and on a hybrid CPU an unpinned run panics. Use raw cargo only for smoke runs or single-filter iteration.
 
 For A/B comparisons, save a known anchor, save each changed tree as a named
 variant, then compare stored runs offline with `LOAD` and `BASELINE`. Refresh
@@ -97,7 +97,7 @@ LOAD=opt1 BASELINE=anchor scripts/bench.sh  # opt1 vs anchor (no rerun)
 SAVE=ref scripts/bench.sh                   # intentionally refresh the default anchor
 ```
 
-- `target/criterion/<group>/<variant>/<baseline>/estimates.json` — absolute ns (`mean.point_estimate`)
+- `target/criterion/<group>/<variant>/<baseline>/estimates.json` — absolute CPU cycles (`mean.point_estimate`)
 - `target/criterion/<group>/<variant>/change/estimates.json` — fractional change vs the selected baseline (`+0.05` = 5% slower)
 - Example (id convention in [benches/README.md](benches/README.md)): `target/criterion/get_hit/get_hit_funnel/change/estimates.json`.
 
@@ -131,7 +131,7 @@ Run shape and options:
 
 ### Methodology
 
-- Re-save the anchor whenever a fixture constant changes (`OP_COUNT`, `MAP_SIZE`, `LATENCY_SIZES`). Comparing across different workloads makes `change/` deltas meaningless.
+- Re-save the anchor whenever a fixture constant (`OP_COUNT`, `MAP_SIZE`, `LATENCY_SIZES`) or the measurement (`harness::Cycles`) changes. Comparing across different workloads makes `change/` deltas meaningless.
 - Treat unchanged controls (`std`, `hashbrown`) as the run's noise floor. Large movement in controls weakens any conclusion about `elastic` or `funnel`.
 - Rebuild before reading `callgrind`/CodSpeed output — stale binaries silently report pre-change asm. Check binary mtime against the commit you intend to measure.
 

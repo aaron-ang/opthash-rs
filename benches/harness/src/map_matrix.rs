@@ -1,4 +1,6 @@
-use criterion::{Criterion, Throughput};
+use criterion::Throughput;
+
+use crate::Criterion;
 
 use crate::MapQuad;
 
@@ -173,7 +175,7 @@ macro_rules! bench_insert_reuse_one {
             let expected_capacity = $crate::preflight_insert_reuse_map!(map, pairs);
             $group.bench_function($name, move |b| {
                 b.iter_custom(|iters| {
-                    let mut total = std::time::Duration::ZERO;
+                    let mut total = 0;
                     for _ in 0..iters {
                         map.clear();
                         assert_eq!(map.len(), 0, "timed-fill clear length");
@@ -182,18 +184,18 @@ macro_rules! bench_insert_reuse_one {
                             expected_capacity,
                             "timed-fill clear changed capacity"
                         );
-                        let t0 = std::time::Instant::now();
+                        let start = $crate::cycles::now();
                         for &(key, value) in pairs {
                             map.insert(std::hint::black_box(key), std::hint::black_box(value));
                         }
-                        let elapsed = t0.elapsed();
+                        let cycles = $crate::cycles::now() - start;
                         assert_eq!(map.len(), pairs.len(), "timed-fill inserted length");
                         assert_eq!(
                             map.capacity(),
                             expected_capacity,
                             "preallocated map grew during timed fill"
                         );
-                        total += elapsed;
+                        total += cycles;
                     }
                     total
                 });

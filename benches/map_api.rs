@@ -1,7 +1,7 @@
 use std::hint::black_box;
 
-use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
-use harness::{MAP_SIZE, bench_all_impls, bench_populated, bench_with_cap};
+use criterion::{BatchSize, Throughput, criterion_group, criterion_main};
+use harness::{Criterion, MAP_SIZE, bench_all_impls, bench_populated, bench_with_cap};
 
 fn bench_iter(c: &mut Criterion) {
     let pairs = harness::make_pairs(MAP_SIZE);
@@ -328,7 +328,7 @@ fn bench_post_delete_insert(c: &mut Criterion) {
 
 criterion_group!(
     name = benches;
-    config = Criterion::default();
+    config = harness::criterion();
     targets =
         bench_iter,
         bench_iter_mut,

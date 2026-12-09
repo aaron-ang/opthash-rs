@@ -1,7 +1,9 @@
 use std::collections::HashSet as StdHashSet;
 use std::hint::black_box;
 
-use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{BatchSize, Throughput, criterion_group, criterion_main};
+
+use harness::Criterion;
 use hashbrown::HashSet as HashbrownHashSet;
 use opthash::{ElasticHashSet, FunnelHashSet};
 
@@ -95,7 +97,7 @@ fn bench_set_algebra(c: &mut Criterion) {
 
 criterion_group!(
     name = benches;
-    config = Criterion::default();
+    config = harness::criterion();
     targets = bench_set_extract_if, bench_set_algebra
 );
 criterion_main!(benches);

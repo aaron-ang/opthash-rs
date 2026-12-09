@@ -408,6 +408,7 @@ dependencies = [
  "codspeed-criterion-compat",
  "foldhash",
  "hashbrown",
+ "libc",
  "opthash",
 ]
 

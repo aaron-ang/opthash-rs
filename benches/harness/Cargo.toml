@@ -11,5 +11,8 @@ foldhash = "0.2"
 hashbrown = "0.17"
 opthash = { path = "../.." }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [lints]
 workspace = true

@@ -9,6 +9,7 @@
     clippy::missing_panics_doc
 )]
 
+pub mod cycles;
 mod fixtures;
 mod group_probe;
 mod high_load;
@@ -16,6 +17,7 @@ mod map_matrix;
 pub mod memory;
 mod queries;
 
+pub use cycles::Cycles;
 pub use fixtures::*;
 pub use group_probe::GroupProbeMap;
 pub use high_load::{HIGH_LOAD_EXPONENTS, HIGH_LOAD_SLOTS, LoadPoint};
@@ -26,6 +28,14 @@ pub use queries::*;
 pub use criterion as __criterion;
 
 use opthash::ReserveFraction;
+
+/// Criterion configured with the [`Cycles`] measurement.
+pub type Criterion = criterion::Criterion<Cycles>;
+
+/// The `config` of every bench target's `criterion_group!`.
+pub fn criterion() -> Criterion {
+    criterion::Criterion::default().with_measurement(Cycles)
+}
 
 /// Slot count of the throughput maps. A power of two, so Elastic and hashbrown
 /// allocate exactly this many slots for `MAP_SIZE` entries.

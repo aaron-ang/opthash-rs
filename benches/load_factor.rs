@@ -1,6 +1,8 @@
 use std::hint::black_box;
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{criterion_group, criterion_main};
+
+use harness::Criterion;
 
 /// `with_capacity` request shared by every arm.
 const CAP_HINT: usize = 100_000;
@@ -53,7 +55,7 @@ fn bench_load_factor(c: &mut Criterion) {
 
 criterion_group!(
     name = benches;
-    config = Criterion::default();
+    config = harness::criterion();
     targets = bench_load_factor
 );
 criterion_main!(benches);
