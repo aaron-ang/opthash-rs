@@ -88,6 +88,125 @@ def test_keys_view_eq_with_set(m):
     assert m.keys() != {"k0", "k1"}
 
 
+def test_views_equal_only_set_likes(m):
+    """Like `dict` views, keys and items views equal only set-likes."""
+    _populate(m, 2)
+    expected = {"k0": 0, "k1": 1}
+    assert m.keys() == expected.keys()
+    assert m.items() == expected.items()
+    assert m.keys() == frozenset(expected)
+    assert m.keys() != ["k0", "k1"]
+    assert m.keys() != ("k0", "k1")
+    assert m.items() != [("k0", 0), ("k1", 1)]
+
+
+class _EqualsAnything:
+    def __eq__(self, other):
+        return True
+
+    __hash__ = None
+
+
+def test_views_defer_eq_with_non_set_likes(m):
+    """A view returns `NotImplemented` to a non-set-like, so Python tries the
+    other operand's reflected `__eq__`, as for `dict` views."""
+    _populate(m, 2)
+    assert {"k0": 0}.keys() == _EqualsAnything()
+    assert m.keys() == _EqualsAnything()
+    assert m.items() == _EqualsAnything()
+
+
+@abc.Set.register
+class _Mutating:
+    """A set-like whose callbacks insert `key` into `target`."""
+
+    def __init__(self, target, key):
+        self.target = target
+        self.key = key
+
+    def _mutate(self):
+        self.target[self.key] = None
+
+    def __repr__(self):
+        self._mutate()
+        return "mutating"
+
+    def __contains__(self, item):
+        self._mutate()
+        return False
+
+    def __iter__(self):
+        self._mutate()
+        yield self.key
+
+    def __eq__(self, other):
+        self._mutate()
+        return False
+
+    __hash__ = object.__hash__
+
+    def __len__(self):
+        return len(self.target)
+
+
+def _view_outcomes(target):
+    """Each view operation on `target`, with its result or the type of the
+    error it raised, and `target`'s keys after it."""
+
+    def attempt(op):
+        try:
+            result = op()
+        except Exception as e:  # noqa: BLE001 - the error type is the outcome
+            result = type(e)
+        return result, sorted(target)
+
+    target["a"] = _Mutating(target, "from_repr")
+    return [
+        attempt(lambda: "mutating" in repr(target.values())),
+        attempt(lambda: target.keys() != _Mutating(target, "from_ne")),
+        attempt(lambda: target.keys() & _Mutating(target, "from_and")),
+        attempt(lambda: target.keys() ^ _Mutating(target, "from_xor")),
+        attempt(lambda: target.keys() - _Mutating(target, "from_sub")),
+        attempt(lambda: target.keys() | _Mutating(target, "from_or")),
+        attempt(lambda: _Mutating(target, "from_rsub") - target.keys()),
+        attempt(lambda: target.keys().isdisjoint(_Mutating(target, "from_disjoint"))),
+        attempt(lambda: ("a", 0) in target.items()),
+        attempt(lambda: 0 in target.values()),
+        attempt(lambda: _Mutating(target, "from_values") in target.values()),
+        attempt(lambda: {"a", 1} & target.keys()),
+        attempt(lambda: {"a", 1} - target.keys()),
+        attempt(lambda: target.keys() < set(target) | {1}),
+        attempt(lambda: target.keys() >= {"a"}),
+        attempt(lambda: target.items().isdisjoint([("a", 0)])),
+        attempt(lambda: target.keys() & [1, "a"]),
+        attempt(lambda: [1, "a"] & target.keys()),
+        attempt(lambda: {k for k, _ in target.items() | {(1, 2)}}),
+        attempt(lambda: {k for k, _ in target.items() ^ {("a", 1)}}),
+        attempt(lambda: 5 in target.items()),
+        attempt(lambda: ([], 1) in target.items()),
+        attempt(lambda: target.keys() == ["a"]),
+        attempt(lambda: target.keys() - [[]]),
+    ]
+
+
+def test_values_compare_identity_first(m):
+    """Like `dict`, a value matches itself even when `==` says otherwise."""
+    nan = float("nan")
+    m["a"] = nan
+    assert nan in m.values()
+    assert ("a", nan) in m.items()
+    assert m == {"a": nan}
+    assert {"a": nan} == m
+    assert m == type(m)(a=nan)
+
+
+def test_views_match_dict_views_when_callbacks_mutate_the_map(m):
+    """Every outcome matches `dict`'s. Comparing with a set-like that is not a
+    `set`, which `dict` views refuse, is left out: these views accept any
+    `collections.abc.Set`."""
+    assert _view_outcomes(m) == _view_outcomes({})
+
+
 def test_items_view_set_ops(m):
     _populate(m, 3)  # k0=0, k1=1, k2=2
     other = {("k0", 0), ("k1", 999), ("extra", 7)}
@@ -111,6 +230,81 @@ def test_iter_during_mutation_raises(m, view):
     m["new"] = 99
     with pytest.raises(RuntimeError, match="changed size"):
         next(it)
+
+
+def test_replacing_values_during_iteration_keeps_iterators(m):
+    """Like `dict`, only a change to the key set invalidates an iterator."""
+    _populate(m, 3)
+    for k in m:
+        m[k] = 0
+    for k, v in m.items():
+        m.update({k: v + 1})
+    m.setdefault("k0", 5)
+    assert dict(m.items()) == {"k0": 1, "k1": 1, "k2": 1}
+
+
+def test_value_iterators_yield_values_replaced_mid_iteration(m):
+    """Like `dict` iterators, they yield a later entry's current value."""
+    m.update(a=1, b=2, c=3)
+    values, items = iter(m.values()), iter(m.items())
+    first_key, first_value = next(items)
+    assert next(values) == first_value
+    for k in m:
+        if k != first_key:
+            m[k] = -m[k]
+    later = sorted(-v for k, v in {"a": 1, "b": 2, "c": 3}.items() if k != first_key)
+    assert sorted(values) == later
+    assert sorted(v for _, v in items) == later
+
+
+def test_value_iterators_reread_values_without_hashing_keys(m):
+    """A later value is read from the map by the key's cached hash, so
+    iteration never calls a key's `__hash__`, as `dict` iteration does not."""
+
+    class HashOnce:
+        hashed = False
+
+        def __hash__(self):
+            assert not self.hashed, "hashed twice"
+            self.hashed = True
+            return 7
+
+    key = HashOnce()
+    m[key] = 1
+    m["b"] = 2
+    values, items = iter(m.values()), iter(m.items())
+    m.update()
+    m["b"] = 3
+    assert sorted(values) == [1, 3]
+    assert sorted(v for _, v in items) == [1, 3]
+
+
+def test_values_contains_compares_current_values(m):
+    """Like `dict`, `in` compares a value replaced by an earlier comparison."""
+
+    class Replaces:
+        def __init__(self, target):
+            self.target = target
+
+        def __eq__(self, other):
+            self.target["b"] = 2
+            return False
+
+        __hash__ = object.__hash__
+
+    d = {}
+    for target in (m, d):
+        target["a"] = Replaces(target)
+        target["b"] = 1
+    assert 2 in d.values()
+    assert (2 in m.values()) == (next(iter(m)) == "a")
+
+
+def test_view_repr_of_a_view_inside_its_map(m):
+    m["a"] = 1
+    m["v"] = m.values()
+    assert "[...]" not in repr(m.values())
+    assert repr(m.values()).count("...") == 1
 
 
 def test_update_with_operand_reading_self(m):
@@ -233,7 +427,8 @@ def test_views_register_with_collections_abc(m):
 
 def test_helper_classes_are_not_module_attributes():
     exported = {name for name in dir(opthash) if not name.startswith("__")}
-    assert exported == set(opthash.__all__) | {"opthash"}  # extension submodule
+    # The extension submodule and the module completing its views.
+    assert exported == set(opthash.__all__) | {"opthash", "_views"}
     ext = {name for name in dir(opthash.opthash) if not name.startswith("__")}
     assert ext == set(opthash.__all__)
 

@@ -4,6 +4,7 @@
 #![allow(clippy::ptr_as_ptr, clippy::borrow_as_ptr, clippy::ref_as_ptr)]
 
 use std::hash::{Hash, Hasher};
+use std::iter;
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 use std::ptr::{self, NonNull};
@@ -13,6 +14,7 @@ use pyo3::Borrowed;
 use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyFrozenSet, PyList, PySet, PyString, PyTuple, PyType};
 
 use crate::map::{HashMap, TableBackend};
@@ -120,6 +122,14 @@ impl HashedAny {
             tagged: self.tagged,
             hash: self.hash,
         }
+    }
+
+    /// The key object, taking over this wrapper's strong ref.
+    fn into_obj(self, py: Python) -> Py<PyAny> {
+        let this = ManuallyDrop::new(self);
+        // SAFETY: we own one strong ref, which `ManuallyDrop` keeps `Drop`
+        // from releasing, so the new `Py` takes it over.
+        unsafe { Bound::from_owned_ptr(py, this.obj_ptr()) }.unbind()
     }
 
     /// Object pointer with tag bits stripped.
@@ -447,19 +457,16 @@ fn map_copy_into<P: TableBackend<HashedAny, Py<PyAny>>>(
 
 /// Apply `dict.update` semantics to `inner`: same-type peer (`same_inner`,
 /// honored regardless of `other`), then `PyDict`, `keys()` mapping, `(k, v)`
-/// iterable, and `kwargs`. Return whether anything was inserted (the caller
-/// bumps its generation only on a real change).
+/// iterable, and `kwargs`.
 fn map_update<P: TableBackend<HashedAny, Py<PyAny>>>(
     inner: &mut HashMap<HashedAny, Py<PyAny>, P>,
     other: Option<&Bound<PyAny>>,
     kwargs: Option<&Bound<PyDict>>,
     py: Python,
     same_inner: Option<&HashMap<HashedAny, Py<PyAny>, P>>,
-) -> PyResult<bool> {
-    let mut touched = false;
+) -> PyResult<()> {
     if let Some(peer) = same_inner {
         inner.reserve(peer.len());
-        touched = !peer.is_empty();
         if inner.is_empty() {
             map_copy_into(inner, peer, py);
         } else {
@@ -468,7 +475,6 @@ fn map_update<P: TableBackend<HashedAny, Py<PyAny>>>(
     } else if let Some(other) = other {
         if let Ok(dict) = other.cast::<PyDict>() {
             inner.reserve(dict.len());
-            touched = !dict.is_empty();
             if inner.is_empty() {
                 // A dict's keys are already distinct.
                 for (k, v) in dict.iter() {
@@ -491,7 +497,6 @@ fn map_update<P: TableBackend<HashedAny, Py<PyAny>>>(
                 let v = other.get_item(&k)?;
                 let key = ProbeKey::from_bound(&k)?;
                 map_insert(inner, key.as_key(), v.unbind(), py)?;
-                touched = true;
             }
         } else {
             if let Ok(hint) = other.len() {
@@ -511,7 +516,6 @@ fn map_update<P: TableBackend<HashedAny, Py<PyAny>>>(
                 let v = item.get_item(1)?;
                 let key = ProbeKey::from_bound(&k)?;
                 map_insert(inner, key.as_key(), v.unbind(), py)?;
-                touched = true;
             }
         }
     }
@@ -520,10 +524,9 @@ fn map_update<P: TableBackend<HashedAny, Py<PyAny>>>(
         for (k, v) in kwargs.iter() {
             let key = ProbeKey::from_bound(&k)?;
             map_insert(inner, key.as_key(), v.unbind(), py)?;
-            touched = true;
         }
     }
-    Ok(touched)
+    Ok(())
 }
 
 /// Compare `inner` to `other` (same-type, `PyDict`, or any `keys()` mapping)
@@ -541,7 +544,7 @@ fn map_eq<P: TableBackend<HashedAny, Py<PyAny>>>(
         for (k, v) in inner {
             match checked(py, || peer.get(k))? {
                 Some(ov) => {
-                    if !v.bind(py).eq(ov.bind(py))? {
+                    if !same_or_equal(v.bind(py), ov.bind(py))? {
                         return Ok(false);
                     }
                 }
@@ -557,7 +560,7 @@ fn map_eq<P: TableBackend<HashedAny, Py<PyAny>>>(
         for (k, v) in inner {
             match d.get_item(k.obj_borrowed(py))? {
                 Some(other_v) => {
-                    if !v.bind(py).eq(&other_v)? {
+                    if !same_or_equal(v.bind(py), &other_v)? {
                         return Ok(false);
                     }
                 }
@@ -581,117 +584,31 @@ fn map_eq<P: TableBackend<HashedAny, Py<PyAny>>>(
             Err(err) if err.is_instance_of::<PyKeyError>(py) => return Ok(false),
             Err(err) => return Err(err),
         };
-        if !v.bind(py).eq(&other_v)? {
+        if !same_or_equal(v.bind(py), &other_v)? {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
-/// `dict.keys()` view element: the key itself.
-#[expect(clippy::unnecessary_wraps, reason = "matches `item_elem`'s signature")]
-fn key_elem<'py>(k: &HashedAny, _v: &Py<PyAny>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-    Ok(k.obj_borrowed(py).to_owned())
-}
-
-/// `dict.values()` view element: the value itself.
-#[expect(clippy::unnecessary_wraps, reason = "matches `item_elem`'s signature")]
-fn value_elem<'py>(_k: &HashedAny, v: &Py<PyAny>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-    Ok(v.bind(py).clone())
-}
-
-/// `dict.items()` view element: a fresh `(k, v)` tuple.
-fn item_elem<'py>(k: &HashedAny, v: &Py<PyAny>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-    Ok(PyTuple::new(py, [k.obj_clone_ref(py), v.clone_ref(py)])?.into_any())
-}
-
-/// A view's `repr`: `name([...])` over the repr of each entry's `elem`.
-fn view_repr<'py, P: TableBackend<HashedAny, Py<PyAny>>>(
-    inner: &HashMap<HashedAny, Py<PyAny>, P>,
-    py: Python<'py>,
-    name: &str,
-    elem: fn(&HashedAny, &Py<PyAny>, Python<'py>) -> PyResult<Bound<'py, PyAny>>,
-) -> PyResult<String> {
-    let parts = inner
-        .iter()
-        .map(|(k, v)| Ok(elem(k, v, py)?.repr()?.to_string()))
-        .collect::<PyResult<Vec<_>>>()?;
-    Ok(format!("{name}([{}])", parts.join(", ")))
-}
-
-/// View `==`: `other` has the view's length and contains each entry's
-/// `elem`. An `other` without a length is unequal.
-fn view_eq<'py, P: TableBackend<HashedAny, Py<PyAny>>>(
-    inner: &HashMap<HashedAny, Py<PyAny>, P>,
-    other: &Bound<'py, PyAny>,
-    py: Python<'py>,
-    elem: fn(&HashedAny, &Py<PyAny>, Python<'py>) -> PyResult<Bound<'py, PyAny>>,
-) -> PyResult<bool> {
-    let Ok(other_len) = other.len() else {
-        return Ok(false);
-    };
-    if other_len != inner.len() {
-        return Ok(false);
-    }
-    for (k, v) in inner {
-        if !other.contains(elem(k, v, py)?)? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-/// View `&` (`keep_present`) or `-` (`!keep_present`): the `elem` of each
-/// entry whose membership in `other` equals `keep_present`, as a fresh `set`.
-fn view_select<'py, P: TableBackend<HashedAny, Py<PyAny>>>(
-    inner: &HashMap<HashedAny, Py<PyAny>, P>,
-    other: &Bound<'py, PyAny>,
-    py: Python<'py>,
-    keep_present: bool,
-    elem: fn(&HashedAny, &Py<PyAny>, Python<'py>) -> PyResult<Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PySet>> {
-    let result = PySet::empty(py)?;
-    for (k, v) in inner {
-        let e = elem(k, v, py)?;
-        if other.contains(&e)? == keep_present {
-            result.add(e)?;
-        }
-    }
-    Ok(result)
-}
-
-/// View `|`: every entry's `elem` plus every item of `other`, as a fresh `set`.
-fn view_union<'py, P: TableBackend<HashedAny, Py<PyAny>>>(
-    inner: &HashMap<HashedAny, Py<PyAny>, P>,
-    other: &Bound<'py, PyAny>,
-    py: Python<'py>,
-    elem: fn(&HashedAny, &Py<PyAny>, Python<'py>) -> PyResult<Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PySet>> {
-    let result = PySet::empty(py)?;
-    for (k, v) in inner {
-        result.add(elem(k, v, py)?)?;
-    }
-    for item in other.try_iter()? {
-        result.add(item?)?;
-    }
-    Ok(result)
-}
-
-/// `dict.keys() ^ other`: keys in exactly one side, as a fresh `set`.
-fn keys_view_symmetric_difference<'py, P: TableBackend<HashedAny, Py<PyAny>>>(
-    inner: &HashMap<HashedAny, Py<PyAny>, P>,
-    other: &Bound<'py, PyAny>,
-    py: Python<'py>,
-) -> PyResult<Bound<'py, PySet>> {
-    let result = view_select(inner, other, py, false, key_elem)?;
-    for item in other.try_iter()? {
-        let item = item?;
-        let probe = ProbeKey::from_bound(&item)?;
-        if !checked(py, || inner.contains_key(probe.as_key()))? {
-            result.add(item)?;
-        }
-    }
-    Ok(result)
+/// A `kind` view of `map`: `opthash._views` subclasses the Rust view type `V`
+/// once, caching the subclass in `class`.
+fn map_view<'py, V: pyo3::PyTypeInfo>(
+    map: &Bound<'py, PyAny>,
+    class: &PyOnceLock<Py<PyType>>,
+    kind: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let py = map.py();
+    class
+        .get_or_try_init(py, || {
+            let class = py
+                .import("opthash._views")?
+                .getattr("view_class")?
+                .call1((py.get_type::<V>(), kind))?;
+            Ok::<_, PyErr>(class.cast_into::<PyType>()?.unbind())
+        })?
+        .bind(py)
+        .call1((map,))
 }
 
 /// An in-place operand that is safe to read while the receiver is mutably
@@ -792,33 +709,43 @@ macro_rules! define_pyclass_state {
         py = $Py:ident,
         py_name = $py_name:literal,
         inner = $Inner:ty,
+        $(extra = { $($(#[$field_doc:meta])* $field:ident: $field_ty:ty),* },)?
     ) => {
         /// `PyO3` wrapper around the Rust collection.
         #[pyclass(name = $py_name, module = "opthash")]
         struct $Py {
             inner: $Inner,
-            /// Mutation counter snapshotted by iterators; mismatch on
-            /// `__next__` raises `RuntimeError`.
+            /// Key-set change counter snapshotted by iterators; mismatch on
+            /// `__next__` raises `RuntimeError`. Replacing a value keeps it,
+            /// as replacing a value keeps a `dict` iterator valid.
             generation: u64,
+            $($($(#[$field_doc])* $field: $field_ty,)*)?
         }
 
         impl $Py {
-            /// Invalidate active iterator snapshots. Call after every mutation.
+            fn from_inner(inner: $Inner) -> Self {
+                Self {
+                    inner,
+                    generation: 0,
+                    $($($field: Default::default(),)*)?
+                }
+            }
+
+            /// Invalidate active iterator snapshots. Call after every change to
+            /// the key set.
             #[inline]
             fn bump(&mut self) {
                 self.generation = self.generation.wrapping_add(1);
             }
 
-            /// Run an in-place op and bump once if it changed the collection.
-            /// Length and capacity are compared too: an op may resize before
-            /// inserting anything, or insert some entries and then raise.
+            /// Run an in-place op and bump once if it changed the key set:
+            /// if it reports a change, or if the length moved, as it does when
+            /// an op inserts some entries and then raises.
             #[inline]
             fn mutate(&mut self, op: impl FnOnce(&mut Self) -> PyResult<bool>) -> PyResult<()> {
-                let before = (self.inner.len(), self.inner.capacity());
+                let before = self.inner.len();
                 let changed = op(self);
-                if matches!(changed, Ok(true))
-                    || before != (self.inner.len(), self.inner.capacity())
-                {
+                if matches!(changed, Ok(true)) || before != self.inner.len() {
                     self.bump();
                 }
                 changed.map(drop)
@@ -853,6 +780,12 @@ macro_rules! define_map_classes {
             py = $PyMap,
             py_name = $py_map_name,
             inner = $Inner<HashedAny, Py<PyAny>>,
+            extra = {
+                /// Value-replacement counter: value and item iterators that
+                /// see it move read each later value from the map, as a
+                /// `dict` iterator reads the live value.
+                value_writes: u64
+            },
         }
 
         impl $PyMap {
@@ -865,10 +798,7 @@ macro_rules! define_map_classes {
                 py: Python,
             ) -> PyResult<Self> {
                 let cap = self.inner.len().saturating_add(other.len().unwrap_or(0));
-                let mut new = Self {
-                    inner: $Inner::with_capacity(cap),
-                    generation: 0,
-                };
+                let mut new = Self::from_inner($Inner::with_capacity(cap));
                 if other_first {
                     new.update_from(Some(other), None, py)?;
                     map_extend_cloned(&mut new.inner, &self.inner, py)?;
@@ -877,6 +807,23 @@ macro_rules! define_map_classes {
                     new.update_from(Some(other), None, py)?;
                 }
                 Ok(new)
+            }
+
+            /// `value`, a snapshot of `key`'s value, or the map's current
+            /// value for `key` once a value has been replaced since the
+            /// snapshot read `writes`. `key` carries its cached hash, so no
+            /// `__hash__` runs.
+            fn current_value(
+                &self,
+                key: &HashedAny,
+                value: Py<PyAny>,
+                writes: u64,
+                py: Python,
+            ) -> PyResult<Py<PyAny>> {
+                if self.value_writes == writes {
+                    return Ok(value);
+                }
+                Ok(checked(py, || self.inner.get(key))?.map_or(value, |live| live.clone_ref(py)))
             }
 
             /// [`map_update`] from `other`, which must not be `self`.
@@ -891,7 +838,11 @@ macro_rules! define_map_classes {
                     .map(Bound::try_borrow)
                     .transpose()?;
                 let same_inner = peer.as_ref().map(|p| &p.inner);
-                self.mutate(|s| map_update(&mut s.inner, other, kwargs, py, same_inner))
+                // `update` only adds keys, so a new key moves the length.
+                self.value_writes = self.value_writes.wrapping_add(1);
+                self.mutate(|s| {
+                    map_update(&mut s.inner, other, kwargs, py, same_inner).map(|()| false)
+                })
             }
         }
 
@@ -905,10 +856,7 @@ macro_rules! define_map_classes {
                 kwargs: Option<&Bound<PyDict>>,
                 py: Python,
             ) -> PyResult<Self> {
-                let mut me = Self {
-                    inner: $Inner::with_capacity(capacity),
-                    generation: 0,
-                };
+                let mut me = Self::from_inner($Inner::with_capacity(capacity));
                 if other.is_some() || kwargs.is_some() {
                     me.update_from(other, kwargs, py)?;
                 }
@@ -923,10 +871,9 @@ macro_rules! define_map_classes {
                 reserve_exponent: Option<u32>,
             ) -> PyResult<Self> {
                 let reserve = $validate_rf(reserve_exponent)?;
-                Ok(Self {
-                    inner: $Inner::with_capacity_and_reserve(capacity, reserve),
-                    generation: 0,
-                })
+                Ok(Self::from_inner($Inner::with_capacity_and_reserve(
+                    capacity, reserve,
+                )))
             }
 
             #[classmethod]
@@ -938,10 +885,7 @@ macro_rules! define_map_classes {
                 py: Python,
             ) -> PyResult<Self> {
                 let cap = iterable.len().unwrap_or(0);
-                let mut me = Self {
-                    inner: $Inner::with_capacity(cap),
-                    generation: 0,
-                };
+                let mut me = Self::from_inner($Inner::with_capacity(cap));
                 let val = value.unwrap_or_else(|| py.None());
                 for k in iterable.try_iter()? {
                     let k = k?;
@@ -985,13 +929,18 @@ macro_rules! define_map_classes {
 
             fn __setitem__(&mut self, key: &Bound<PyAny>, value: &Bound<PyAny>) -> PyResult<()> {
                 let probe = ProbeKey::from_bound(key)?;
+                let before = self.inner.len();
                 map_insert(
                     &mut self.inner,
                     probe.as_key(),
                     value.clone().unbind(),
                     key.py(),
                 )?;
-                self.bump();
+                if self.inner.len() == before {
+                    self.value_writes = self.value_writes.wrapping_add(1);
+                } else {
+                    self.bump();
+                }
                 Ok(())
             }
 
@@ -1046,21 +995,24 @@ macro_rules! define_map_classes {
                 $KeyIter::new(slf, snapshot)
             }
 
-            fn keys(slf: Bound<Self>) -> $KeysView {
-                $KeysView { map: slf.unbind() }
+            fn keys<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+                static CLASS: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+                map_view::<$KeysView>(slf.as_any(), &CLASS, "keys")
             }
 
-            fn values(slf: Bound<Self>) -> $ValuesView {
-                $ValuesView { map: slf.unbind() }
+            fn values<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+                static CLASS: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+                map_view::<$ValuesView>(slf.as_any(), &CLASS, "values")
             }
 
-            fn items(slf: Bound<Self>) -> $ItemsView {
-                $ItemsView { map: slf.unbind() }
+            fn items<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+                static CLASS: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+                map_view::<$ItemsView>(slf.as_any(), &CLASS, "items")
             }
 
             /// Mirror of `dict.update`; see [`map_update`] for the branch logic.
-            /// Bumps only on an insert or a resize, so an empty `update()`
-            /// keeps iterators valid.
+            /// Bumps only on a new key, so an `update()` that only replaces
+            /// values keeps iterators valid.
             #[pyo3(signature = (other = None, **kwargs))]
             fn update(
                 slf: &Bound<Self>,
@@ -1129,10 +1081,7 @@ macro_rules! define_map_classes {
             fn copy(&self, py: Python) -> Self {
                 let mut new = $Inner::with_capacity(self.inner.len());
                 map_copy_into(&mut new, &self.inner, py);
-                Self {
-                    inner: new,
-                    generation: 0,
-                }
+                Self::from_inner(new)
             }
 
             fn __eq__(&self, other: &Bound<PyAny>, py: Python) -> PyResult<bool> {
@@ -1153,18 +1102,24 @@ macro_rules! define_map_classes {
         }
 
         define_iter!($KeyIter, $key_iter_name, $PyMap);
-        define_iter!($ValueIter, $value_iter_name, $PyMap);
-        define_iter!($ItemIter, $item_iter_name, $PyMap);
+        define_entry_iter!($ValueIter, $value_iter_name, $PyMap, |_py, _k, v| Ok(v));
+        define_entry_iter!($ItemIter, $item_iter_name, $PyMap, |py, k, v| {
+            Ok(PyTuple::new(py, [k, v])?.into_any().unbind())
+        });
 
-        /// Live view over keys (mirrors `dict.keys()`). Holds `Py<map>` so
-        /// each op sees current state — no snapshot at view construction.
-        #[pyclass(name = $keys_view_name, module = "opthash")]
+        /// Live view over keys (mirrors `dict.keys()`): the length,
+        /// membership, and iteration of a view `opthash._views` completes.
+        #[pyclass(name = $keys_view_name, module = "opthash", subclass)]
         struct $KeysView {
             map: Py<$PyMap>,
         }
 
         #[pymethods]
         impl $KeysView {
+            #[new]
+            fn new(map: Py<$PyMap>) -> Self {
+                Self { map }
+            }
             fn __iter__(&self, py: Python) -> PyResult<$KeyIter> {
                 $PyMap::__iter__(self.map.bind(py))
             }
@@ -1172,99 +1127,92 @@ macro_rules! define_map_classes {
                 Ok(self.map.try_borrow(py)?.inner.len())
             }
             fn __contains__(&self, key: &Bound<PyAny>, py: Python) -> PyResult<bool> {
-                let m = self.map.try_borrow(py)?;
                 let probe = ProbeKey::from_bound(key)?;
+                let m = self.map.try_borrow(py)?;
                 checked(py, || m.inner.contains_key(probe.as_key()))
-            }
-            fn __repr__(&self, py: Python) -> PyResult<String> {
-                view_repr(
-                    &self.map.try_borrow(py)?.inner,
-                    py,
-                    $keys_view_name,
-                    key_elem,
-                )
-            }
-            fn __eq__(&self, other: &Bound<PyAny>, py: Python) -> PyResult<bool> {
-                view_eq(&self.map.try_borrow(py)?.inner, other, py, key_elem)
-            }
-            fn __and__(&self, other: &Bound<PyAny>, py: Python) -> PyResult<Py<PySet>> {
-                view_select(&self.map.try_borrow(py)?.inner, other, py, true, key_elem)
-                    .map(Bound::unbind)
-            }
-            fn __or__(&self, other: &Bound<PyAny>, py: Python) -> PyResult<Py<PySet>> {
-                view_union(&self.map.try_borrow(py)?.inner, other, py, key_elem).map(Bound::unbind)
-            }
-            fn __sub__(&self, other: &Bound<PyAny>, py: Python) -> PyResult<Py<PySet>> {
-                view_select(&self.map.try_borrow(py)?.inner, other, py, false, key_elem)
-                    .map(Bound::unbind)
-            }
-            fn __xor__(&self, other: &Bound<PyAny>, py: Python) -> PyResult<Py<PySet>> {
-                keys_view_symmetric_difference(&self.map.try_borrow(py)?.inner, other, py)
-                    .map(Bound::unbind)
             }
         }
 
-        /// Live view over values (mirrors `dict.values()`).
-        #[pyclass(name = $values_view_name, module = "opthash")]
+        /// Live view over values (mirrors `dict.values()`), completed like
+        /// the keys view.
+        #[pyclass(name = $values_view_name, module = "opthash", subclass)]
         struct $ValuesView {
             map: Py<$PyMap>,
         }
 
         #[pymethods]
         impl $ValuesView {
+            #[new]
+            fn new(map: Py<$PyMap>) -> Self {
+                Self { map }
+            }
             fn __iter__(&self, py: Python) -> PyResult<$ValueIter> {
-                let owner = self.map.bind(py);
-                let snapshot = owner
-                    .try_borrow()?
-                    .inner
-                    .iter()
-                    .map(|(_, v)| Some(v.clone_ref(py)))
-                    .collect();
-                $ValueIter::new(owner, snapshot)
+                $ValueIter::new(self.map.bind(py))
             }
             fn __len__(&self, py: Python) -> PyResult<usize> {
                 Ok(self.map.try_borrow(py)?.inner.len())
             }
+            /// Searches as `dict` does, comparing each current value in turn.
+            /// A comparison that may run Python code runs after the borrow is
+            /// released, over the entries not yet compared, and like `dict`
+            /// iteration it raises if the keys change before the next one.
             fn __contains__(&self, value: &Bound<PyAny>, py: Python) -> PyResult<bool> {
-                let m = self.map.try_borrow(py)?;
-                for (_, v) in &m.inner {
-                    if v.bind(py).eq(value)? {
+                let map = self.map.bind(py);
+                let plain_value = is_plain_scalar(value);
+                let (rest, generation, writes) = {
+                    let m = map.try_borrow()?;
+                    let mut entries = m.inner.iter();
+                    loop {
+                        let Some((k, v)) = entries.next() else {
+                            return Ok(false);
+                        };
+                        if !(plain_value && is_plain_scalar(v.bind(py))) {
+                            let rest: Vec<(HashedAny, Py<PyAny>)> = iter::once((k, v))
+                                .chain(entries)
+                                .map(|(k, v)| (k.clone_with_py(py), v.clone_ref(py)))
+                                .collect();
+                            break (rest, m.generation, m.value_writes);
+                        }
+                        if same_or_equal(v.bind(py), value)? {
+                            return Ok(true);
+                        }
+                    }
+                };
+                let unchanged = || -> PyResult<()> {
+                    if map.try_borrow()?.generation == generation {
+                        Ok(())
+                    } else {
+                        Err(PyRuntimeError::new_err(
+                            "dictionary changed size during iteration",
+                        ))
+                    }
+                };
+                for (k, v) in rest {
+                    let v = map.try_borrow()?.current_value(&k, v, writes, py)?;
+                    if same_or_equal(v.bind(py), value)? {
                         return Ok(true);
                     }
+                    unchanged()?;
                 }
                 Ok(false)
             }
-            fn __repr__(&self, py: Python) -> PyResult<String> {
-                view_repr(
-                    &self.map.try_borrow(py)?.inner,
-                    py,
-                    $values_view_name,
-                    value_elem,
-                )
-            }
         }
 
-        /// Live view over `(key, value)` pairs (mirrors `dict.items()`).
-        /// Set ops build fresh `(k, v)` `PyTuple`s.
-        #[pyclass(name = $items_view_name, module = "opthash")]
+        /// Live view over `(key, value)` pairs (mirrors `dict.items()`),
+        /// completed like the keys view.
+        #[pyclass(name = $items_view_name, module = "opthash", subclass)]
         struct $ItemsView {
             map: Py<$PyMap>,
         }
 
         #[pymethods]
         impl $ItemsView {
+            #[new]
+            fn new(map: Py<$PyMap>) -> Self {
+                Self { map }
+            }
             fn __iter__(&self, py: Python) -> PyResult<$ItemIter> {
-                let owner = self.map.bind(py);
-                let snapshot: PyResult<Vec<Option<Py<PyAny>>>> = owner
-                    .try_borrow()?
-                    .inner
-                    .iter()
-                    .map(|(k, v)| {
-                        let tup = PyTuple::new(py, [k.obj_clone_ref(py), v.clone_ref(py)])?;
-                        Ok(Some(tup.into_any().unbind()))
-                    })
-                    .collect();
-                $ItemIter::new(owner, snapshot?)
+                $ItemIter::new(self.map.bind(py))
             }
             fn __len__(&self, py: Python) -> PyResult<usize> {
                 Ok(self.map.try_borrow(py)?.inner.len())
@@ -1278,34 +1226,15 @@ macro_rules! define_map_classes {
                 }
                 let k = tup.get_item(0)?;
                 let v = tup.get_item(1)?;
-                let m = self.map.try_borrow(py)?;
                 let probe = ProbeKey::from_bound(&k)?;
-                match checked(py, || m.inner.get(probe.as_key()))? {
-                    Some(stored_v) => stored_v.bind(py).eq(&v),
+                let stored = {
+                    let m = self.map.try_borrow(py)?;
+                    checked(py, || m.inner.get(probe.as_key()))?.map(|v| v.clone_ref(py))
+                };
+                match stored {
+                    Some(stored_v) => same_or_equal(stored_v.bind(py), &v),
                     None => Ok(false),
                 }
-            }
-            fn __repr__(&self, py: Python) -> PyResult<String> {
-                view_repr(
-                    &self.map.try_borrow(py)?.inner,
-                    py,
-                    $items_view_name,
-                    item_elem,
-                )
-            }
-            fn __eq__(&self, other: &Bound<PyAny>, py: Python) -> PyResult<bool> {
-                view_eq(&self.map.try_borrow(py)?.inner, other, py, item_elem)
-            }
-            fn __and__(&self, other: &Bound<PyAny>, py: Python) -> PyResult<Py<PySet>> {
-                view_select(&self.map.try_borrow(py)?.inner, other, py, true, item_elem)
-                    .map(Bound::unbind)
-            }
-            fn __or__(&self, other: &Bound<PyAny>, py: Python) -> PyResult<Py<PySet>> {
-                view_union(&self.map.try_borrow(py)?.inner, other, py, item_elem).map(Bound::unbind)
-            }
-            fn __sub__(&self, other: &Bound<PyAny>, py: Python) -> PyResult<Py<PySet>> {
-                view_select(&self.map.try_borrow(py)?.inner, other, py, false, item_elem)
-                    .map(Bound::unbind)
             }
         }
     };
@@ -1359,6 +1288,92 @@ macro_rules! define_iter {
             }
         }
     };
+}
+
+/// `a is b or a == b`, as `dict` compares a value in a search.
+#[inline]
+fn same_or_equal(a: &Bound<PyAny>, b: &Bound<PyAny>) -> PyResult<bool> {
+    // SAFETY: both pointers come from live `Bound`s, and the GIL is held.
+    match unsafe { ffi::PyObject_RichCompareBool(a.as_ptr(), b.as_ptr(), ffi::Py_EQ) } {
+        -1 => Err(PyErr::fetch(a.py())),
+        found => Ok(found == 1),
+    }
+}
+
+/// A map iterator yielding `yield_entry(py, key, value)` per entry. Like
+/// [`define_iter!`] it walks a snapshot taken at `__iter__` and raises once
+/// the map's keys change. Once a value is replaced, it reads each later
+/// value from the map by its key, so it yields current values as a `dict`
+/// iterator does.
+macro_rules! define_entry_iter {
+    ($Iter:ident, $iter_name:literal, $PyMap:ident, |$py:ident, $k:ident, $v:ident| $yield_entry:expr) => {
+        #[pyclass(name = $iter_name, module = "opthash")]
+        struct $Iter {
+            map: Py<$PyMap>,
+            snapshot: Vec<Option<(HashedAny, Py<PyAny>)>>,
+            expected_gen: u64,
+            expected_writes: u64,
+            pos: usize,
+        }
+
+        impl $Iter {
+            fn new(owner: &Bound<$PyMap>) -> PyResult<Self> {
+                let py = owner.py();
+                let map = owner.try_borrow()?;
+                Ok(Self {
+                    map: owner.clone().unbind(),
+                    snapshot: map
+                        .inner
+                        .iter()
+                        .map(|(k, v)| Some((k.clone_with_py(py), v.clone_ref(py))))
+                        .collect(),
+                    expected_gen: map.generation,
+                    expected_writes: map.value_writes,
+                    pos: 0,
+                })
+            }
+        }
+
+        #[pymethods]
+        impl $Iter {
+            fn __iter__(slf: PyRef<Self>) -> PyRef<Self> {
+                slf
+            }
+            fn __next__(&mut self, py: Python) -> PyResult<Option<Py<PyAny>>> {
+                let map = self.map.try_borrow(py)?;
+                if map.generation != self.expected_gen {
+                    return Err(PyRuntimeError::new_err(
+                        "dictionary changed size during iteration",
+                    ));
+                }
+                let Some((key, value)) = self.snapshot.get_mut(self.pos).and_then(Option::take)
+                else {
+                    return Ok(None);
+                };
+                self.pos += 1;
+                let value = map.current_value(&key, value, self.expected_writes, py)?;
+                drop(map);
+                let ($py, $k, $v) = (py, key.into_obj(py), value);
+                $yield_entry.map(Some)
+            }
+        }
+    };
+}
+
+/// `true` if `ob` is an exact `int`, `str`, `float`, `bool`, `None`, or bare
+/// `object`, whose comparison with another such object runs no Python code.
+fn is_plain_scalar(ob: &Bound<PyAny>) -> bool {
+    // SAFETY: `Bound` always holds a valid `PyObject*`.
+    let ty = unsafe { ffi::Py_TYPE(ob.as_ptr()) };
+    [
+        &raw mut ffi::PyLong_Type,
+        &raw mut ffi::PyUnicode_Type,
+        &raw mut ffi::PyFloat_Type,
+        &raw mut ffi::PyBool_Type,
+        &raw mut ffi::PyBaseObject_Type,
+    ]
+    .contains(&ty)
+        || ob.is_none()
 }
 
 /// `true` if `other` is set-like (builtin `set`/`frozenset`, an opthash set,
@@ -1751,10 +1766,7 @@ macro_rules! define_set_classes {
             #[new]
             #[pyo3(signature = (iterable = None, *, capacity = 0))]
             fn new(iterable: Option<&Bound<PyAny>>, capacity: usize) -> PyResult<Self> {
-                let mut me = Self {
-                    inner: $Inner::with_capacity(capacity),
-                    generation: 0,
-                };
+                let mut me = Self::from_inner($Inner::with_capacity(capacity));
                 if let Some(iterable) = iterable {
                     me.add_all(iterable)?;
                 }
@@ -1769,10 +1781,9 @@ macro_rules! define_set_classes {
                 reserve_exponent: Option<u32>,
             ) -> PyResult<Self> {
                 let reserve = $validate_rf(reserve_exponent)?;
-                Ok(Self {
-                    inner: $Inner::with_capacity_and_reserve(capacity, reserve),
-                    generation: 0,
-                })
+                Ok(Self::from_inner($Inner::with_capacity_and_reserve(
+                    capacity, reserve,
+                )))
             }
 
             /// Runtime support for `Cls[T]` via `types.GenericAlias`.
@@ -1820,10 +1831,7 @@ macro_rules! define_set_classes {
             fn copy(&self, py: Python) -> Self {
                 let mut new = $Inner::with_capacity(self.inner.len());
                 set_copy_into(&mut new, &self.inner, py);
-                Self {
-                    inner: new,
-                    generation: 0,
-                }
+                Self::from_inner(new)
             }
 
             fn add(&mut self, value: &Bound<PyAny>) -> PyResult<()> {
@@ -1968,10 +1976,7 @@ macro_rules! define_set_classes {
             /// `other - self`: fill a fresh set of this backend from `other`,
             /// then drop every element of `self`.
             fn __rsub__(&self, other: &Bound<PyAny>) -> PyResult<Self> {
-                let mut new = Self {
-                    inner: $Inner::new(),
-                    generation: 0,
-                };
+                let mut new = Self::from_inner($Inner::new());
                 set_add_all(&mut new.inner, other, None)?;
                 for value in &self.inner {
                     set_remove(&mut new.inner, value, other.py())?;
@@ -2065,10 +2070,8 @@ define_map_classes! {
 }
 
 /// Register the four public collections and their `collections.abc`
-/// membership. Iterator and view pyclasses are implementation types:
-/// instances flow out of `__iter__`/`keys()`/… without being module
-/// attributes, and the views are registered as ABC virtual subclasses here
-/// so `isinstance(m.keys(), KeysView)` holds.
+/// membership. Iterator pyclasses are implementation types: instances flow
+/// out of `__iter__` without being module attributes.
 #[pymodule]
 fn opthash(m: &Bound<PyModule>) -> PyResult<()> {
     let py = m.py();
@@ -2078,17 +2081,11 @@ fn opthash(m: &Bound<PyModule>) -> PyResult<()> {
     m.add_class::<PyFunnelHashSet>()?;
 
     let abc = py.import("collections.abc")?;
-    let registrations: [(&str, Bound<PyType>); 10] = [
+    let registrations: [(&str, Bound<PyType>); 4] = [
         ("MutableMapping", py.get_type::<PyElasticHashMap>()),
         ("MutableMapping", py.get_type::<PyFunnelHashMap>()),
         ("MutableSet", py.get_type::<PyElasticHashSet>()),
         ("MutableSet", py.get_type::<PyFunnelHashSet>()),
-        ("KeysView", py.get_type::<PyElasticKeysView>()),
-        ("KeysView", py.get_type::<PyFunnelKeysView>()),
-        ("ValuesView", py.get_type::<PyElasticValuesView>()),
-        ("ValuesView", py.get_type::<PyFunnelValuesView>()),
-        ("ItemsView", py.get_type::<PyElasticItemsView>()),
-        ("ItemsView", py.get_type::<PyFunnelItemsView>()),
     ];
     for (abc_name, ty) in registrations {
         abc.getattr(abc_name)?.call_method1("register", (ty,))?;

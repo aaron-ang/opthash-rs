@@ -270,14 +270,15 @@ def test_failed_update_after_mutation_invalidates_iterators(set_cls):
         next(it)
 
 
-def test_update_that_only_resizes_invalidates_iterators(set_cls):
+def test_update_that_only_resizes_keeps_iterators(set_cls):
+    """Like `set`, an update that adds no element leaves iterators valid,
+    even if it grew the table."""
     s = set_cls([1, 2])
     cap = s.capacity
     it = iter(s)
     s.update([1, 2] * cap)
     assert len(s) == 2 and s.capacity > cap
-    with pytest.raises(RuntimeError):
-        next(it)
+    assert sorted(it) == [1, 2]
 
 
 def test_failed_update_before_mutation_keeps_iterators(set_cls):
