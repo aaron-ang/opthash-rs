@@ -193,11 +193,6 @@ impl ExactTrace {
     }
 }
 
-/// An insert-only trace ends each batch as its current level turns low, so
-/// it never places with that level low. Filling a batch and then removing
-/// a key of the next level leaves the table inside the batch with the
-/// current level exactly at its threshold and the next level above its
-/// own.
 /// An empty table of `slots` slots at the default reserve.
 fn table_with_slots<S: BuildHasher>(slots: usize, hash_builder: S) -> ElasticTable<u64, u64, S> {
     ElasticTable::try_with_slots_and_reserve_fraction_and_hasher_in(
@@ -207,6 +202,29 @@ fn table_with_slots<S: BuildHasher>(slots: usize, hash_builder: S) -> ElasticTab
         Global,
     )
     .unwrap()
+}
+
+/// Advances a 64-bit linear congruential generator and returns its new state.
+fn lcg_next(state: &mut u64) -> u64 {
+    *state = state
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    *state
+}
+
+/// A fixed `(step, key, insert)` trace over keys in `0..universe`, in four
+/// phases of `phase` steps: fill, thin out, refill, then churn.
+fn churn(universe: u64, phase: u64) -> impl Iterator<Item = (u64, u64, bool)> {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    (0..phase * 4).map(move |step| {
+        let draw = lcg_next(&mut state);
+        let insert = match step / phase {
+            0 | 2 => draw >> 60 != 0,
+            1 => draw >> 62 == 0,
+            _ => draw >> 63 == 0,
+        };
+        (step, (draw >> 33) % universe, insert)
+    })
 }
 
 #[test]
@@ -2375,15 +2393,13 @@ fn take_agrees_with_find_then_remove() {
         let mut state = 0x9e37_79b9_7f4a_7c15_u64;
         let mut maintained = false;
         for step in 0..capacity * 12 {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            let key = (state >> 33) % universe;
+            let draw = lcg_next(&mut state);
+            let key = (draw >> 33) % universe;
             let hash = fused.hash_builder.hash_one(key);
             // Fill first, then remove more often than insert, then refill.
             let insert = match step / (capacity * 2) {
-                0 | 3 => state >> 60 != 0,
-                _ => state >> 62 == 0,
+                0 | 3 => draw >> 60 != 0,
+                _ => draw >> 62 == 0,
             };
             if insert {
                 if fused.live() < fused.max_insertions && fused.find(&key, hash).is_none() {
@@ -2644,20 +2660,9 @@ fn settled_plan_places_every_key_where_the_general_insert_does() {
         let capacity = settled.max_insertions as u64;
         let universe = capacity + capacity / 2;
 
-        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
         let (mut through_gate, mut inserts) = (0_u64, 0_u64);
-        for step in 0..capacity * 8 {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            let key = (state >> 33) % universe;
+        for (step, key, insert) in churn(universe, capacity * 2) {
             let hash = settled.hash_builder.hash_one(key);
-            // Fill, thin out, refill, then churn.
-            let insert = match step / (capacity * 2) {
-                0 | 2 => state >> 60 != 0,
-                1 => state >> 62 == 0,
-                _ => state >> 63 == 0,
-            };
             if insert {
                 if settled.live() == settled.max_insertions && !model.contains_key(&key) {
                     continue;
@@ -3450,21 +3455,10 @@ fn walks_from_their_starts_probe_what_walks_from_the_direct_route_do() {
         let mut model = alloc::collections::BTreeMap::new();
         let universe = started.capacity() as u64;
 
-        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
         let (mut from_runs, mut from_groups, mut from_direct) = (0_u64, 0_u64, 0_u64);
         let mut tombstones = 0_u64;
-        for step in 0..universe * 8 {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            let key = (state >> 33) % universe;
+        for (step, key, insert) in churn(universe, universe * 2) {
             let counted = ComparesCounted::new(key, started.hasher());
-            // Fill, thin out, refill, then churn.
-            let insert = match step / (universe * 2) {
-                0 | 2 => state >> 60 != 0,
-                1 => state >> 62 == 0,
-                _ => state >> 63 == 0,
-            };
             let generation = started.epoch().generation;
             take_key_compares();
             let ours = if insert {
@@ -3836,10 +3830,7 @@ fn assert_churn_places_where_the_walk_does(live: u64, pairs: u64) -> (u64, u64) 
     let (mut full, mut settled, mut rebuilt) = (0, 0, 0);
     let mut draw = 1_u64;
     for _ in 0..pairs {
-        draw = draw
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        let key = (draw >> 33) % live;
+        let key = (lcg_next(&mut draw) >> 33) % live;
         assert_eq!(map.remove(&key), Some(key));
         let table = map.table();
         let hash = table.hash_builder.hash_one(key);
@@ -4128,10 +4119,7 @@ fn a_removal_forgets_only_a_bit_no_live_key_holds() {
     let mut kept = 0_usize;
     let mut state = 1_u64;
     for _ in 0..6_000 {
-        state = state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        let id = (state >> 33) % KEYS as u64;
+        let id = (lcg_next(&mut state) >> 33) % KEYS as u64;
         let key = key_of(id);
         let slot = usize::try_from(id).unwrap();
         if live[slot] {
@@ -4169,20 +4157,9 @@ fn a_general_insert_on_the_open_plan_keeps_the_gate_end_past_removals() {
     let capacity = table.max_insertions as u64;
     let universe = capacity + capacity / 2;
     let mut model = alloc::collections::BTreeMap::<u64, u64>::new();
-    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
     let mut kept_past_removals = 0;
-    for step in 0..capacity * 8 {
-        state = state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        let key = (state >> 33) % universe;
+    for (step, key, insert) in churn(universe, capacity * 2) {
         let hash = table.hash_builder.hash_one(key);
-        // Fill, thin out, refill, then churn.
-        let insert = match step / (capacity * 2) {
-            0 | 2 => state >> 60 != 0,
-            1 => state >> 62 == 0,
-            _ => state >> 63 == 0,
-        };
         if !insert {
             let removed = table.take(&key, hash).map(|(_, value)| value);
             assert_eq!(removed, model.remove(&key));

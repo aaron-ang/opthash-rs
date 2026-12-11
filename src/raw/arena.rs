@@ -484,23 +484,6 @@ pub(crate) unsafe trait ArenaSlots<T> {
         }
     }
 
-    /// `&mut self` is a type-level proof of exclusive access — without it,
-    /// two calls with the same `idx` could hand out aliasing `&mut T` (UB).
-    ///
-    /// # Safety
-    ///
-    /// `idx < self.capacity()` and the slot is initialized.
-    #[inline]
-    unsafe fn get_mut(&mut self, idx: usize) -> &mut T {
-        debug_assert!(idx < self.capacity());
-        // SAFETY: caller guarantees `idx` is in bounds and initialized;
-        // `&mut self` rules out an aliasing borrow.
-        unsafe {
-            debug_assert!(control::is_occupied(self.control_at(idx)));
-            &mut *self.slot_ptr(idx)
-        }
-    }
-
     /// # Safety
     ///
     /// `idx < self.capacity()` and the slot is initialized. The slot must not

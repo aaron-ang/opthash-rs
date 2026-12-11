@@ -829,53 +829,27 @@ where
     }
 }
 
-impl<T, P> BitOr<&HashSet<T, P>> for &HashSet<T, P>
-where
-    T: Eq + Hash + Clone,
-    P: TableBackend<T, (), Alloc = Global>,
-    P::Hasher: Default,
-{
-    type Output = HashSet<T, P>;
-    fn bitor(self, rhs: &HashSet<T, P>) -> HashSet<T, P> {
-        self.union(rhs).cloned().collect()
-    }
+macro_rules! set_operator {
+    ($trait:ident, $method:ident, $operation:ident) => {
+        impl<T, P> $trait<&HashSet<T, P>> for &HashSet<T, P>
+        where
+            T: Eq + Hash + Clone,
+            P: TableBackend<T, (), Alloc = Global>,
+            P::Hasher: Default,
+        {
+            type Output = HashSet<T, P>;
+
+            fn $method(self, rhs: &HashSet<T, P>) -> Self::Output {
+                self.$operation(rhs).cloned().collect()
+            }
+        }
+    };
 }
 
-impl<T, P> BitAnd<&HashSet<T, P>> for &HashSet<T, P>
-where
-    T: Eq + Hash + Clone,
-    P: TableBackend<T, (), Alloc = Global>,
-    P::Hasher: Default,
-{
-    type Output = HashSet<T, P>;
-    fn bitand(self, rhs: &HashSet<T, P>) -> HashSet<T, P> {
-        self.intersection(rhs).cloned().collect()
-    }
-}
-
-impl<T, P> BitXor<&HashSet<T, P>> for &HashSet<T, P>
-where
-    T: Eq + Hash + Clone,
-    P: TableBackend<T, (), Alloc = Global>,
-    P::Hasher: Default,
-{
-    type Output = HashSet<T, P>;
-    fn bitxor(self, rhs: &HashSet<T, P>) -> HashSet<T, P> {
-        self.symmetric_difference(rhs).cloned().collect()
-    }
-}
-
-impl<T, P> Sub<&HashSet<T, P>> for &HashSet<T, P>
-where
-    T: Eq + Hash + Clone,
-    P: TableBackend<T, (), Alloc = Global>,
-    P::Hasher: Default,
-{
-    type Output = HashSet<T, P>;
-    fn sub(self, rhs: &HashSet<T, P>) -> HashSet<T, P> {
-        self.difference(rhs).cloned().collect()
-    }
-}
+set_operator!(BitOr, bitor, union);
+set_operator!(BitAnd, bitand, intersection);
+set_operator!(BitXor, bitxor, symmetric_difference);
+set_operator!(Sub, sub, difference);
 
 impl<T, P> BitOrAssign<&HashSet<T, P>> for HashSet<T, P>
 where

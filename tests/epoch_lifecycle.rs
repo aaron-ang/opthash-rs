@@ -27,6 +27,19 @@ impl BuildHasher for ConstantBuildHasher {
     }
 }
 
+macro_rules! for_each_map {
+    ($map:ident, $body:block) => {{
+        {
+            type $map = ElasticHashMap<usize, usize>;
+            $body
+        }
+        {
+            type $map = FunnelHashMap<usize, usize>;
+            $body
+        }
+    }};
+}
+
 /// Inserts `key => key` for every key in `range`, asserting each is new.
 macro_rules! fill_identity {
     ($map:expr, $range:expr) => {
@@ -70,22 +83,17 @@ fn compact_observability_exposes_epoch_and_reserve() {
 
 #[test]
 fn duplicate_at_capacity_does_not_start_a_new_epoch() {
-    macro_rules! check {
-        ($map:expr) => {{
-            let mut map = $map;
-            let capacity = fill_to_capacity!(map);
-            let before = map.epoch();
+    for_each_map!(Map, {
+        let mut map = Map::with_capacity(64);
+        let capacity = fill_to_capacity!(map);
+        let before = map.epoch();
 
-            let duplicate = capacity / 2;
-            assert_eq!(map.insert(duplicate, usize::MAX), Some(duplicate));
-            assert_eq!(map.len(), capacity);
-            assert_eq!(map.capacity(), capacity);
-            assert_eq!(map.epoch(), before);
-        }};
-    }
-
-    check!(ElasticHashMap::<usize, usize>::with_capacity(64));
-    check!(FunnelHashMap::<usize, usize>::with_capacity(64));
+        let duplicate = capacity / 2;
+        assert_eq!(map.insert(duplicate, usize::MAX), Some(duplicate));
+        assert_eq!(map.len(), capacity);
+        assert_eq!(map.capacity(), capacity);
+        assert_eq!(map.epoch(), before);
+    });
 }
 
 #[test]
@@ -132,26 +140,21 @@ fn ordinary_delete_marks_the_epoch_without_moving_to_a_new_one() {
 
 #[test]
 fn insert_after_a_full_epoch_reuses_space_without_an_eager_rebuild() {
-    macro_rules! check {
-        ($map:expr) => {{
-            let mut map = $map;
-            let capacity = fill_to_capacity!(map);
-            assert_eq!(map.remove(&0), Some(0));
-            let before = map.epoch();
+    for_each_map!(Map, {
+        let mut map = Map::with_capacity(64);
+        let capacity = fill_to_capacity!(map);
+        assert_eq!(map.remove(&0), Some(0));
+        let before = map.epoch();
 
-            map.insert(capacity, capacity);
-            let after = map.epoch();
-            assert_eq!(map.capacity(), capacity);
-            assert_eq!(after.generation, before.generation);
-            assert!(after.had_delete);
-            assert_eq!(after.distinct_insertions, before.distinct_insertions + 1);
-            assert!(after.distinct_insertions > capacity);
-            assert_identity_present!(map, 1..=capacity);
-        }};
-    }
-
-    check!(ElasticHashMap::<usize, usize>::with_capacity(64));
-    check!(FunnelHashMap::<usize, usize>::with_capacity(64));
+        map.insert(capacity, capacity);
+        let after = map.epoch();
+        assert_eq!(map.capacity(), capacity);
+        assert_eq!(after.generation, before.generation);
+        assert!(after.had_delete);
+        assert_eq!(after.distinct_insertions, before.distinct_insertions + 1);
+        assert!(after.distinct_insertions > capacity);
+        assert_identity_present!(map, 1..=capacity);
+    });
 }
 
 #[test]
@@ -301,117 +304,95 @@ fn funnel_absent_insert_reuses_a_tombstone_on_every_insert_path() {
 /// clone reports the epoch its source does.
 #[test]
 fn removed_keys_stay_distinct_insertions_and_a_clone_agrees() {
-    macro_rules! check {
-        ($map:ty) => {{
-            let mut map = <$map>::with_capacity(512);
-            fill_identity!(map, 0..200);
-            for key in 0..10 {
-                assert_eq!(map.remove(&key), Some(key));
-            }
-            let epoch = map.epoch();
-            assert_eq!(epoch.distinct_insertions, 200);
-            assert!(epoch.had_delete);
-            assert_eq!(map.clone().epoch(), epoch);
+    for_each_map!(Map, {
+        let mut map = Map::with_capacity(512);
+        fill_identity!(map, 0..200);
+        for key in 0..10 {
+            assert_eq!(map.remove(&key), Some(key));
+        }
+        let epoch = map.epoch();
+        assert_eq!(epoch.distinct_insertions, 200);
+        assert!(epoch.had_delete);
+        assert_eq!(map.clone().epoch(), epoch);
 
-            fill_identity!(map, 200..210);
-            let epoch = map.epoch();
-            assert_eq!(epoch.distinct_insertions, 210);
-            assert_eq!(map.clone().epoch(), epoch);
-        }};
-    }
-    check!(FunnelHashMap<usize, usize>);
-    check!(ElasticHashMap<usize, usize>);
+        fill_identity!(map, 200..210);
+        let epoch = map.epoch();
+        assert_eq!(epoch.distinct_insertions, 210);
+        assert_eq!(map.clone().epoch(), epoch);
+    });
 }
 
 #[test]
 #[cfg_attr(miri, ignore)]
 fn bulk_removal_cleans_tombstones_after_iteration_finishes() {
-    macro_rules! check {
-        ($map:expr) => {{
-            let mut map = $map;
-            let capacity = fill_to_capacity!(map);
-            let before = map.epoch();
+    for_each_map!(Map, {
+        let mut map = Map::with_capacity(512);
+        let capacity = fill_to_capacity!(map);
+        let before = map.epoch();
 
-            map.retain(|key, _| *key == capacity - 1);
+        map.retain(|key, _| *key == capacity - 1);
 
-            let after = map.epoch();
-            assert_eq!(map.len(), 1);
-            assert_eq!(map.get(&(capacity - 1)), Some(&(capacity - 1)));
-            assert_eq!(map.capacity(), capacity);
-            assert_eq!(after.generation, before.generation + 1);
-            assert_eq!(after.transition, EpochTransition::TombstoneCleanup);
-        }};
-    }
-
-    check!(ElasticHashMap::<usize, usize>::with_capacity(512));
-    check!(FunnelHashMap::<usize, usize>::with_capacity(512));
+        let after = map.epoch();
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.get(&(capacity - 1)), Some(&(capacity - 1)));
+        assert_eq!(map.capacity(), capacity);
+        assert_eq!(after.generation, before.generation + 1);
+        assert_eq!(after.transition, EpochTransition::TombstoneCleanup);
+    });
 }
 
 #[test]
 #[cfg_attr(miri, ignore)]
 fn partial_extract_drop_finishes_deferred_tombstone_cleanup() {
-    macro_rules! check {
-        ($map:expr) => {{
-            let mut map = $map;
-            let capacity = fill_to_capacity!(map);
-            let before = map.epoch();
+    for_each_map!(Map, {
+        let mut map = Map::with_capacity(512);
+        let capacity = fill_to_capacity!(map);
+        let before = map.epoch();
 
-            {
-                let mut extracted = map.extract_if(|_, _| true);
-                for _ in 0..capacity - 1 {
-                    assert!(extracted.next().is_some());
-                }
+        {
+            let mut extracted = map.extract_if(|_, _| true);
+            for _ in 0..capacity - 1 {
+                assert!(extracted.next().is_some());
             }
+        }
 
-            let after = map.epoch();
-            assert_eq!(map.len(), 1);
-            assert_eq!(map.capacity(), capacity);
-            assert_eq!(after.generation, before.generation + 1);
-            assert_eq!(after.transition, EpochTransition::TombstoneCleanup);
-        }};
-    }
-
-    check!(ElasticHashMap::<usize, usize>::with_capacity(512));
-    check!(FunnelHashMap::<usize, usize>::with_capacity(512));
+        let after = map.epoch();
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.capacity(), capacity);
+        assert_eq!(after.generation, before.generation + 1);
+        assert_eq!(after.transition, EpochTransition::TombstoneCleanup);
+    });
 }
 
 /// A shrink that reaches no smaller table is not a resize: the entries stay
 /// in the allocation and the epoch they were placed in.
 #[test]
 fn shrink_that_reaches_no_smaller_table_keeps_the_epoch() {
-    macro_rules! check {
-        ($Map:ident) => {{
-            let mut map = $Map::<usize, usize>::with_capacity(64);
-            let capacity = fill_to_capacity!(map);
-            let before = map.epoch();
+    for_each_map!(Map, {
+        let mut map = Map::with_capacity(64);
+        let capacity = fill_to_capacity!(map);
+        let before = map.epoch();
 
-            map.shrink_to_fit();
-            map.shrink_to(capacity);
-            assert_eq!(map.epoch(), before);
-            assert_eq!(map.capacity(), capacity);
-            assert_identity_present!(map, 0..capacity);
-        }};
-    }
-    check!(ElasticHashMap);
-    check!(FunnelHashMap);
+        map.shrink_to_fit();
+        map.shrink_to(capacity);
+        assert_eq!(map.epoch(), before);
+        assert_eq!(map.capacity(), capacity);
+        assert_identity_present!(map, 0..capacity);
+    });
 }
 
 /// A map that never allocated has nothing to shrink.
 #[test]
 fn shrink_of_an_unallocated_map_keeps_the_epoch() {
-    macro_rules! check {
-        ($Map:ident) => {{
-            let mut map = $Map::<usize, usize>::new();
-            let before = map.epoch();
+    for_each_map!(Map, {
+        let mut map = Map::new();
+        let before = map.epoch();
 
-            map.shrink_to_fit();
-            map.shrink_to(0);
-            assert_eq!(map.epoch(), before);
-            assert_eq!(map.capacity(), 0);
-        }};
-    }
-    check!(ElasticHashMap);
-    check!(FunnelHashMap);
+        map.shrink_to_fit();
+        map.shrink_to(0);
+        assert_eq!(map.epoch(), before);
+        assert_eq!(map.capacity(), 0);
+    });
 }
 
 /// A bulk removal cleans up the tombstones single removals left, even when
@@ -473,60 +454,50 @@ fn funnel_bulk_removal_cleans_only_the_tombstones_still_in_place() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn extract_drop_after_a_caught_predicate_panic_finishes_cleanup() {
-    macro_rules! check {
-        ($map:expr) => {{
-            let mut map = $map;
-            let capacity = fill_to_capacity!(map);
-            let before = map.epoch();
+    for_each_map!(Map, {
+        let mut map = Map::with_capacity(512);
+        let capacity = fill_to_capacity!(map);
+        let before = map.epoch();
 
-            {
-                let mut visited = 0;
-                let mut extracted = map.extract_if(|_, _| {
-                    visited += 1;
-                    assert!(visited != 2, "predicate");
-                    true
-                });
+        {
+            let mut visited = 0;
+            let mut extracted = map.extract_if(|_, _| {
+                visited += 1;
+                assert!(visited != 2, "predicate");
+                true
+            });
+            assert!(extracted.next().is_some());
+            assert!(catch_unwind(AssertUnwindSafe(|| extracted.next())).is_err());
+            for _ in 0..capacity - 3 {
                 assert!(extracted.next().is_some());
-                assert!(catch_unwind(AssertUnwindSafe(|| extracted.next())).is_err());
-                for _ in 0..capacity - 3 {
-                    assert!(extracted.next().is_some());
-                }
             }
+        }
 
-            let after = map.epoch();
-            assert_eq!(map.len(), 2);
-            assert_eq!(map.capacity(), capacity);
-            assert_eq!(after.generation, before.generation + 1);
-            assert_eq!(after.transition, EpochTransition::TombstoneCleanup);
-        }};
-    }
-
-    check!(ElasticHashMap::<usize, usize>::with_capacity(512));
-    check!(FunnelHashMap::<usize, usize>::with_capacity(512));
+        let after = map.epoch();
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.capacity(), capacity);
+        assert_eq!(after.generation, before.generation + 1);
+        assert_eq!(after.transition, EpochTransition::TombstoneCleanup);
+    });
 }
 
 #[test]
 fn drain_starts_one_clear_epoch_and_returns_the_allocation() {
-    macro_rules! check {
-        ($map:expr) => {{
-            let mut map = $map;
-            fill_identity!(map, 0..32);
-            assert_eq!(map.remove(&0), Some(0));
-            let capacity = map.capacity();
-            let before = map.epoch();
+    for_each_map!(Map, {
+        let mut map = Map::with_capacity(64);
+        fill_identity!(map, 0..32);
+        assert_eq!(map.remove(&0), Some(0));
+        let capacity = map.capacity();
+        let before = map.epoch();
 
-            assert_eq!(map.drain().take(4).count(), 4);
-            let after = map.epoch();
-            assert_eq!(map.capacity(), capacity);
-            assert_eq!(after.generation, before.generation + 1);
-            assert_eq!(after.transition, EpochTransition::Clear);
-            assert_eq!(after.distinct_insertions, 0);
-            assert!(!after.had_delete);
-        }};
-    }
-
-    check!(ElasticHashMap::<usize, usize>::with_capacity(64));
-    check!(FunnelHashMap::<usize, usize>::with_capacity(64));
+        assert_eq!(map.drain().take(4).count(), 4);
+        let after = map.epoch();
+        assert_eq!(map.capacity(), capacity);
+        assert_eq!(after.generation, before.generation + 1);
+        assert_eq!(after.transition, EpochTransition::Clear);
+        assert_eq!(after.distinct_insertions, 0);
+        assert!(!after.had_delete);
+    });
 }
 
 #[test]

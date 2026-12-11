@@ -82,7 +82,13 @@ pub trait TableBackend<K, V>: Sized {
 
     /// Replace the value at `loc` (valid per [`Location`](TableBackend::Location))
     /// and return the previous.
-    fn replace_value(&mut self, loc: Self::Location, value: V) -> V;
+    #[inline]
+    fn replace_value(&mut self, loc: Self::Location, value: V) -> V {
+        // SAFETY: a live location names an initialized slot and `&mut self`
+        // gives exclusive access to its value.
+        let stored = unsafe { &mut (*self.slot_ptr(loc)).value };
+        core::mem::replace(stored, value)
+    }
 
     // -- Lookup --
 

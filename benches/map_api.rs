@@ -159,6 +159,21 @@ macro_rules! sparse_setup {
     };
 }
 
+macro_rules! bench_sparse {
+    ($group:expr, $op:literal, $batch:expr, $pairs:expr, $keep:expr, $body:expr $(,)?) => {
+        bench_all_impls!(
+            $group,
+            $op,
+            $batch,
+            sparse_setup!(harness::build_std_map, $pairs, $keep),
+            sparse_setup!(harness::build_hashbrown_map, $pairs, $keep),
+            sparse_setup!(harness::build_elastic_map, $pairs, $keep),
+            sparse_setup!(harness::build_funnel_map, $pairs, $keep),
+            $body,
+        )
+    };
+}
+
 // Setup includes delete-triggered maintenance, but never shrinks the map.
 fn bench_iter_sparse(c: &mut Criterion) {
     let pairs = harness::make_pairs(MAP_SIZE);
@@ -166,14 +181,12 @@ fn bench_iter_sparse(c: &mut Criterion) {
     let mut group = c.benchmark_group("iter_sparse");
     group.throughput(Throughput::Elements(keep as u64));
 
-    bench_all_impls!(
+    bench_sparse!(
         group,
         "iter_sparse",
         BatchSize::LargeInput,
-        sparse_setup!(harness::build_std_map, &pairs, keep),
-        sparse_setup!(harness::build_hashbrown_map, &pairs, keep),
-        sparse_setup!(harness::build_elastic_map, &pairs, keep),
-        sparse_setup!(harness::build_funnel_map, &pairs, keep),
+        &pairs,
+        keep,
         |map| black_box(map.iter().fold(0u64, |a, (k, v)| a ^ k ^ v)),
     );
 
@@ -186,14 +199,12 @@ fn bench_drain_sparse(c: &mut Criterion) {
     let mut group = c.benchmark_group("drain_sparse");
     group.throughput(Throughput::Elements(keep as u64));
 
-    bench_all_impls!(
+    bench_sparse!(
         group,
         "drain_sparse",
         BatchSize::PerIteration,
-        sparse_setup!(harness::build_std_map, &pairs, keep),
-        sparse_setup!(harness::build_hashbrown_map, &pairs, keep),
-        sparse_setup!(harness::build_elastic_map, &pairs, keep),
-        sparse_setup!(harness::build_funnel_map, &pairs, keep),
+        &pairs,
+        keep,
         |map| black_box(map.drain().fold(0u64, |a, (k, v)| a ^ k ^ v)),
     );
 
@@ -206,14 +217,12 @@ fn bench_shrink_to_fit(c: &mut Criterion) {
     let mut group = c.benchmark_group("shrink_to_fit");
     group.throughput(Throughput::Elements(keep as u64));
 
-    bench_all_impls!(
+    bench_sparse!(
         group,
         "shrink_to_fit",
         BatchSize::PerIteration,
-        sparse_setup!(harness::build_std_map, &pairs, keep),
-        sparse_setup!(harness::build_hashbrown_map, &pairs, keep),
-        sparse_setup!(harness::build_elastic_map, &pairs, keep),
-        sparse_setup!(harness::build_funnel_map, &pairs, keep),
+        &pairs,
+        keep,
         |map| {
             map.shrink_to_fit();
             black_box(map.capacity())
@@ -283,14 +292,12 @@ fn bench_post_delete_lookup(c: &mut Criterion) {
     let mut group = c.benchmark_group("post_delete_lookup");
     group.throughput(Throughput::Elements(MAP_SIZE as u64));
 
-    bench_all_impls!(
+    bench_sparse!(
         group,
         "post_delete_lookup",
         BatchSize::LargeInput,
-        sparse_setup!(harness::build_std_map, &pairs, keep),
-        sparse_setup!(harness::build_hashbrown_map, &pairs, keep),
-        sparse_setup!(harness::build_elastic_map, &pairs, keep),
-        sparse_setup!(harness::build_funnel_map, &pairs, keep),
+        &pairs,
+        keep,
         |map| {
             for key in &query_keys {
                 black_box(map.get(black_box(key)));
@@ -307,14 +314,12 @@ fn bench_post_delete_insert(c: &mut Criterion) {
     let mut group = c.benchmark_group("post_delete_insert");
     group.throughput(Throughput::Elements((MAP_SIZE - keep) as u64));
 
-    bench_all_impls!(
+    bench_sparse!(
         group,
         "post_delete_insert",
         BatchSize::PerIteration,
-        sparse_setup!(harness::build_std_map, &pairs, keep),
-        sparse_setup!(harness::build_hashbrown_map, &pairs, keep),
-        sparse_setup!(harness::build_elastic_map, &pairs, keep),
-        sparse_setup!(harness::build_funnel_map, &pairs, keep),
+        &pairs,
+        keep,
         |map| {
             for &(key, value) in pairs.iter().skip(keep) {
                 black_box(map.insert(black_box(key), black_box(value)));

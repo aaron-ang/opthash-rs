@@ -66,13 +66,13 @@ where
         let primary = probe.prepare_counter_base(FUNNEL_SPECIAL_PRIMARY_BASE);
         for logical in 0..shape.loglog_ceiling {
             let code = shape.encode_logical_probe(logical);
-            let local = Table::<K, V, S>::sample(&primary, code, shape.primary_range)?;
+            let local = FunnelShape::sample(&primary, code, shape.primary_range)?;
             slots.push(shape.primary_offset + local);
         }
         let first = probe.prepare_counter_base(FUNNEL_SPECIAL_FALLBACK_A_BASE);
-        let first = Table::<K, V, S>::sample(&first, 0, shape.fallback_bucket_range)?;
+        let first = FunnelShape::sample(&first, 0, shape.fallback_bucket_range)?;
         let second = probe.prepare_counter_base(FUNNEL_SPECIAL_FALLBACK_B_BASE);
-        let second = Table::<K, V, S>::sample(&second, 0, shape.fallback_bucket_range)?;
+        let second = FunnelShape::sample(&second, 0, shape.fallback_bucket_range)?;
         for lane in 0..shape.fallback_bucket_width {
             for bucket in [first, second] {
                 slots.push(shape.fallback_offset + bucket * shape.fallback_bucket_width + lane);
@@ -177,18 +177,10 @@ fn vacant_paths_place_without_a_walk_unless_the_table_grows() {
 fn entry_search_checks_exceptional_hits_before_reporting_a_key_absent() {
     let mut table = raw_table(512, 3);
     let key = 42;
-    let fingerprint = table.prf.prepare(key).fingerprint();
     let exact = ordered_walk(&table, &key, key);
     let slot = table.shape.slots - 1;
     assert_ne!(exact, Walked::Vacant(slot));
-    table.place_new_entry(
-        table.vacancy_at(slot),
-        key,
-        7,
-        table.membership_slot(key),
-        fingerprint,
-    );
-    table.set_exceptional_placement(true);
+    plant(&mut table, slot, key, 7);
     assert_eq!(table.find_for_entry(&key, key).ok(), Some(slot));
 
     // A different key with the same hash must complete the exceptional
@@ -314,6 +306,20 @@ fn raw_table(n: usize, d: u32) -> FunnelTable<u64, u64, IdentityBuildHasher> {
     raw_table_of(n, d)
 }
 
+/// Places `key => value` at `slot`, regardless of where the placement walk
+/// would put the key, and records the epoch as having placed a key outside
+/// its funnel.
+fn plant<V>(table: &mut FunnelTable<u64, V, IdentityBuildHasher>, slot: usize, key: u64, value: V) {
+    table.place_new_entry(
+        table.vacancy_at(slot),
+        key,
+        value,
+        table.membership_slot(key),
+        table.prf.prepare(key).fingerprint(),
+    );
+    table.set_exceptional_placement(true);
+}
+
 fn raw_table_of<V>(n: usize, d: u32) -> FunnelTable<u64, V, IdentityBuildHasher> {
     let reserve = ReserveFraction::from_exponent(d).unwrap();
     FunnelTable::try_from_shape(
@@ -363,16 +369,7 @@ fn dense_scan_preserves_order_while_removals_make_the_table_sparse() {
         .filter(|&slot| slot % 11 != 0 && !is_padding(&table, slot))
         .collect::<Vec<_>>();
     for &slot in &slots {
-        let key = slot as u64;
-        let hash = table.hash_builder.hash_one(key);
-        table.place_new_entry(
-            table.vacancy_at(slot),
-            key,
-            key + 100,
-            table.membership_slot(hash),
-            table.prf.prepare(hash).fingerprint(),
-        );
-        table.set_exceptional_placement(true);
+        plant(&mut table, slot, slot as u64, slot as u64 + 100);
     }
     let mut scan = map::TableBackend::scan(&table);
     assert!(matches!(scan.mode, FunnelScanMode::Dense(_)));
@@ -410,15 +407,7 @@ fn dense_scan_steps_over_bucket_padding_into_the_special_arrays() {
     for (key, slot) in (limit - 2..).zip(special) {
         // SAFETY: `slot < slots`, the storage capacity.
         assert!(control::is_free(unsafe { table.storage.control_at(slot) }));
-        let hash = table.hash_builder.hash_one(key);
-        table.place_new_entry(
-            table.vacancy_at(slot),
-            key,
-            key,
-            table.membership_slot(hash),
-            table.prf.prepare(hash).fingerprint(),
-        );
-        table.set_exceptional_placement(true);
+        plant(&mut table, slot, key, key);
     }
     // SAFETY: `slot < slots`, the storage capacity.
     let occupied = (0..table.shape.slots)
@@ -473,16 +462,7 @@ fn sparse_scan_visits_group_boundaries_and_tail_once_in_slot_order() {
     assert!(slots.is_sorted() && slots[3] < slots[4]);
     for slot in slots {
         assert!(!is_padding(&table, slot), "slot {slot}");
-        let key = slot as u64;
-        let hash = table.hash_builder.hash_one(key);
-        table.place_new_entry(
-            table.vacancy_at(slot),
-            key,
-            key + 100,
-            table.membership_slot(hash),
-            table.prf.prepare(hash).fingerprint(),
-        );
-        table.set_exceptional_placement(true);
+        plant(&mut table, slot, slot as u64, slot as u64 + 100);
     }
     // Include a deleted slot next to a live slot in a cached group.
     // SAFETY: the slot lies between two placed slots.
@@ -1020,16 +1000,8 @@ fn lookup_finds_a_key_placed_outside_its_funnel_in_a_recorded_level() {
                 own != bucket && control::is_free(unsafe { table.storage.control_at(slot) })
             })
             .unwrap();
-        let vacancy = table.vacancy_at(slot);
-        assert_eq!(vacancy.level_bit, level_bit_of(0));
-        table.place_new_entry(
-            vacancy,
-            key,
-            index,
-            table.membership_slot(key),
-            table.prf.prepare(key).fingerprint(),
-        );
-        table.set_exceptional_placement(true);
+        assert_eq!(table.vacancy_at(slot).level_bit, level_bit_of(0));
+        plant(&mut table, slot, key, index);
     }
     assert!(table.exceptional_placement);
     for index in 1..=32_u64 {

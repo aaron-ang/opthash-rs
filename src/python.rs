@@ -320,6 +320,13 @@ fn assume_distinct<R>(py: Python, op: impl FnOnce() -> R) -> R {
 // while the error stays parked, which keeps `__eq__` from running, so looking
 // the key up again lands on exactly the entry the operation touched.
 
+#[cold]
+fn rollback_eq_error(py: Python, err: PyErr, undo: impl FnOnce()) -> PyErr {
+    err.restore(py);
+    undo();
+    PyErr::fetch(py)
+}
+
 /// Insert or replace a clone of `key`, changing nothing if comparing it
 /// raised. `key` is borrowed so its object outlives the undo lookup.
 #[inline]
@@ -334,16 +341,14 @@ fn map_insert<P: TableBackend<HashedAny, Py<PyAny>>>(
     let Some(err) = parked_eq_error(py, before) else {
         return Ok(());
     };
-    err.restore(py);
-    match replaced {
+    Err(rollback_eq_error(py, err, || match replaced {
         None => drop(inner.remove(key)),
         Some(old) => {
             if let Some(value) = inner.get_mut(key) {
                 *value = old;
             }
         }
-    }
-    Err(PyErr::fetch(py))
+    }))
 }
 
 /// Remove `key`'s entry and return its value, changing nothing if comparing
@@ -360,9 +365,9 @@ fn map_remove<P: TableBackend<HashedAny, Py<PyAny>>>(
         return Ok(removed.map(|(_, value)| value));
     };
     if let Some((key, value)) = removed {
-        err.restore(py);
-        inner.insert(key, value);
-        return Err(PyErr::fetch(py));
+        return Err(rollback_eq_error(py, err, || {
+            inner.insert(key, value);
+        }));
     }
     Err(err)
 }
@@ -381,9 +386,9 @@ fn set_insert<P: TableBackend<HashedAny, ()>>(
         return Ok(inserted);
     };
     if inserted {
-        err.restore(py);
-        inner.remove(value);
-        return Err(PyErr::fetch(py));
+        return Err(rollback_eq_error(py, err, || {
+            inner.remove(value);
+        }));
     }
     Err(err)
 }
@@ -402,9 +407,9 @@ fn set_remove<P: TableBackend<HashedAny, ()>>(
         return Ok(removed.is_some());
     };
     if let Some(removed) = removed {
-        err.restore(py);
-        inner.insert(removed);
-        return Err(PyErr::fetch(py));
+        return Err(rollback_eq_error(py, err, || {
+            inner.insert(removed);
+        }));
     }
     Err(err)
 }
@@ -589,9 +594,51 @@ fn key_elem<'py>(k: &HashedAny, _v: &Py<PyAny>, py: Python<'py>) -> PyResult<Bou
     Ok(k.obj_borrowed(py).to_owned())
 }
 
+/// `dict.values()` view element: the value itself.
+#[expect(clippy::unnecessary_wraps, reason = "matches `item_elem`'s signature")]
+fn value_elem<'py>(_k: &HashedAny, v: &Py<PyAny>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    Ok(v.bind(py).clone())
+}
+
 /// `dict.items()` view element: a fresh `(k, v)` tuple.
 fn item_elem<'py>(k: &HashedAny, v: &Py<PyAny>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
     Ok(PyTuple::new(py, [k.obj_clone_ref(py), v.clone_ref(py)])?.into_any())
+}
+
+/// A view's `repr`: `name([...])` over the repr of each entry's `elem`.
+fn view_repr<'py, P: TableBackend<HashedAny, Py<PyAny>>>(
+    inner: &HashMap<HashedAny, Py<PyAny>, P>,
+    py: Python<'py>,
+    name: &str,
+    elem: fn(&HashedAny, &Py<PyAny>, Python<'py>) -> PyResult<Bound<'py, PyAny>>,
+) -> PyResult<String> {
+    let parts = inner
+        .iter()
+        .map(|(k, v)| Ok(elem(k, v, py)?.repr()?.to_string()))
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok(format!("{name}([{}])", parts.join(", ")))
+}
+
+/// View `==`: `other` has the view's length and contains each entry's
+/// `elem`. An `other` without a length is unequal.
+fn view_eq<'py, P: TableBackend<HashedAny, Py<PyAny>>>(
+    inner: &HashMap<HashedAny, Py<PyAny>, P>,
+    other: &Bound<'py, PyAny>,
+    py: Python<'py>,
+    elem: fn(&HashedAny, &Py<PyAny>, Python<'py>) -> PyResult<Bound<'py, PyAny>>,
+) -> PyResult<bool> {
+    let Ok(other_len) = other.len() else {
+        return Ok(false);
+    };
+    if other_len != inner.len() {
+        return Ok(false);
+    }
+    for (k, v) in inner {
+        if !other.contains(elem(k, v, py)?)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// View `&` (`keep_present`) or `-` (`!keep_present`): the `elem` of each
@@ -720,6 +767,17 @@ macro_rules! dispatch_same_type {
             Err(_) => $f($recv, $other $(, $arg)*, None),
         }
     };
+}
+
+/// `Cls[...]` at runtime: a `types.GenericAlias`, matching the generic stubs.
+fn generic_alias<'py>(
+    cls: &Bound<'py, PyType>,
+    item: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    cls.py()
+        .import("types")?
+        .getattr("GenericAlias")?
+        .call1((cls, item))
 }
 
 /// Emits the pyclass state struct and its generation-bump helpers, shared by
@@ -899,11 +957,8 @@ macro_rules! define_map_classes {
             fn __class_getitem__<'py>(
                 cls: &Bound<'py, PyType>,
                 item: &Bound<'py, PyAny>,
-                py: Python<'py>,
             ) -> PyResult<Bound<'py, PyAny>> {
-                py.import("types")?
-                    .getattr("GenericAlias")?
-                    .call1((cls, item))
+                generic_alias(cls, item)
             }
 
             fn __len__(&self) -> usize {
@@ -1111,14 +1166,7 @@ macro_rules! define_map_classes {
         #[pymethods]
         impl $KeysView {
             fn __iter__(&self, py: Python) -> PyResult<$KeyIter> {
-                let owner = self.map.bind(py);
-                let snapshot = owner
-                    .try_borrow()?
-                    .inner
-                    .iter()
-                    .map(|(k, _)| Some(k.obj_clone_ref(py)))
-                    .collect();
-                $KeyIter::new(owner, snapshot)
+                $PyMap::__iter__(self.map.bind(py))
             }
             fn __len__(&self, py: Python) -> PyResult<usize> {
                 Ok(self.map.try_borrow(py)?.inner.len())
@@ -1129,31 +1177,15 @@ macro_rules! define_map_classes {
                 checked(py, || m.inner.contains_key(probe.as_key()))
             }
             fn __repr__(&self, py: Python) -> PyResult<String> {
-                let m = self.map.try_borrow(py)?;
-                let parts: PyResult<Vec<String>> = m
-                    .inner
-                    .iter()
-                    .map(|(k, _)| Ok(k.obj_borrowed(py).repr()?.to_string()))
-                    .collect();
-                Ok(format!(
-                    concat!($keys_view_name, "([{}])"),
-                    parts?.join(", ")
-                ))
+                view_repr(
+                    &self.map.try_borrow(py)?.inner,
+                    py,
+                    $keys_view_name,
+                    key_elem,
+                )
             }
             fn __eq__(&self, other: &Bound<PyAny>, py: Python) -> PyResult<bool> {
-                let m = self.map.try_borrow(py)?;
-                let Ok(other_len) = other.len() else {
-                    return Ok(false);
-                };
-                if other_len != m.inner.len() {
-                    return Ok(false);
-                }
-                for (k, _) in &m.inner {
-                    if !other.contains(k.obj_borrowed(py))? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
+                view_eq(&self.map.try_borrow(py)?.inner, other, py, key_elem)
             }
             fn __and__(&self, other: &Bound<PyAny>, py: Python) -> PyResult<Py<PySet>> {
                 view_select(&self.map.try_borrow(py)?.inner, other, py, true, key_elem)
@@ -1203,16 +1235,12 @@ macro_rules! define_map_classes {
                 Ok(false)
             }
             fn __repr__(&self, py: Python) -> PyResult<String> {
-                let m = self.map.try_borrow(py)?;
-                let parts: PyResult<Vec<String>> = m
-                    .inner
-                    .iter()
-                    .map(|(_, v)| Ok(v.bind(py).repr()?.to_string()))
-                    .collect();
-                Ok(format!(
-                    concat!($values_view_name, "([{}])"),
-                    parts?.join(", ")
-                ))
+                view_repr(
+                    &self.map.try_borrow(py)?.inner,
+                    py,
+                    $values_view_name,
+                    value_elem,
+                )
             }
         }
 
@@ -1258,38 +1286,15 @@ macro_rules! define_map_classes {
                 }
             }
             fn __repr__(&self, py: Python) -> PyResult<String> {
-                let m = self.map.try_borrow(py)?;
-                let parts: PyResult<Vec<String>> = m
-                    .inner
-                    .iter()
-                    .map(|(k, v)| {
-                        let kr = k.obj_borrowed(py).repr()?.to_string();
-                        let vr = v.bind(py).repr()?.to_string();
-                        Ok(format!("({kr}, {vr})"))
-                    })
-                    .collect();
-                Ok(format!(
-                    concat!($items_view_name, "([{}])"),
-                    parts?.join(", ")
-                ))
+                view_repr(
+                    &self.map.try_borrow(py)?.inner,
+                    py,
+                    $items_view_name,
+                    item_elem,
+                )
             }
             fn __eq__(&self, other: &Bound<PyAny>, py: Python) -> PyResult<bool> {
-                let m = self.map.try_borrow(py)?;
-                let Ok(other_len) = other.len() else {
-                    return Ok(false);
-                };
-                if other_len != m.inner.len() {
-                    return Ok(false);
-                }
-                for (k, v) in &m.inner {
-                    let Ok(tup) = PyTuple::new(py, [k.obj_clone_ref(py), v.clone_ref(py)]) else {
-                        return Ok(false);
-                    };
-                    if !other.contains(&tup)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
+                view_eq(&self.map.try_borrow(py)?.inner, other, py, item_elem)
             }
             fn __and__(&self, other: &Bound<PyAny>, py: Python) -> PyResult<Py<PySet>> {
                 view_select(&self.map.try_borrow(py)?.inner, other, py, true, item_elem)
@@ -1531,14 +1536,23 @@ fn set_isdisjoint<P: TableBackend<HashedAny, ()>>(
     if let Some(peer) = same_inner {
         return checked(other.py(), || inner.is_disjoint(peer));
     }
+    Ok(!set_any_item(inner, other, true)?)
+}
+
+/// Report whether some item of `other` has membership `present` in `inner`.
+fn set_any_item<P: TableBackend<HashedAny, ()>>(
+    inner: &HashSet<HashedAny, P>,
+    other: &Bound<PyAny>,
+    present: bool,
+) -> PyResult<bool> {
     for item in other.try_iter()? {
         let item = item?;
         let probe = ProbeKey::from_bound(&item)?;
-        if checked(other.py(), || inner.contains(probe.as_key()))? {
-            return Ok(false);
+        if checked(other.py(), || inner.contains(probe.as_key()))? == present {
+            return Ok(true);
         }
     }
-    Ok(true)
+    Ok(false)
 }
 
 /// Report whether every element of `inner` is in `other`.
@@ -1573,14 +1587,7 @@ fn set_issuperset<P: TableBackend<HashedAny, ()>>(
     if let Some(peer) = same_inner {
         return checked(other.py(), || inner.is_superset(peer));
     }
-    for item in other.try_iter()? {
-        let item = item?;
-        let probe = ProbeKey::from_bound(&item)?;
-        if !checked(other.py(), || inner.contains(probe.as_key()))? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    Ok(!set_any_item(inner, other, false)?)
 }
 
 /// Report whether `inner` equals `other` (same length and membership); a
@@ -1602,14 +1609,7 @@ fn set_eq<P: TableBackend<HashedAny, ()>>(
     if other_len != inner.len() {
         return Ok(false);
     }
-    for item in other.try_iter()? {
-        let item = item?;
-        let probe = ProbeKey::from_bound(&item)?;
-        if !checked(other.py(), || inner.contains(probe.as_key()))? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    set_issuperset(inner, other, None)
 }
 
 /// Emits one Python-facing set surface (class + element iterator) per backend.
@@ -1780,11 +1780,8 @@ macro_rules! define_set_classes {
             fn __class_getitem__<'py>(
                 cls: &Bound<'py, PyType>,
                 item: &Bound<'py, PyAny>,
-                py: Python<'py>,
             ) -> PyResult<Bound<'py, PyAny>> {
-                py.import("types")?
-                    .getattr("GenericAlias")?
-                    .call1((cls, item))
+                generic_alias(cls, item)
             }
 
             fn __len__(&self) -> usize {

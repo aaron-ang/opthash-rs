@@ -2620,13 +2620,6 @@ where
     }
 
     #[inline]
-    fn replace_value(&mut self, (level_idx, slot_idx): (usize, usize), value: V) -> V {
-        // SAFETY: `Location` contract: a valid location is occupied and in bounds.
-        let slot = unsafe { self.levels[level_idx].get_mut(slot_idx) };
-        mem::replace(&mut slot.value, value)
-    }
-
-    #[inline]
     fn find<Q>(&self, key: &Q, hash: u64) -> Option<(usize, usize)>
     where
         Q: Hash + Equivalent<K> + ?Sized,
@@ -3698,32 +3691,23 @@ where
 
         let summary = filter.summary();
         let (entry_origin, start) = self.probe_schedule.walk_reach(summary);
-        match start.run() {
-            Ok(mut run) => loop {
-                // SAFETY: a sentinel closes the run, and the walk cannot
-                // pass it: its probe reads `EMPTY` and ends the walk below.
-                // So the walk is ahead of that sentinel here.
-                let sequence_index = unsafe { run.step() };
-                let route = run.route();
-                // SAFETY: the walk has stepped, so `route` is a route of the
-                // schedule, at most the sentinel.
+        // Return a hit directly from the walk. Each cursor handles an empty
+        // slot according to the levels it still has to visit.
+        macro_rules! probe_empty_or_return_hit {
+            ($route:expr, $index:expr) => {{
+                let route = $route;
+                // SAFETY: both cursors step within the schedule through its sentinel.
                 let (index_shift, level_control) = unsafe { PhiRoute::reach(route) };
-                let slot = probe::masked_shift_elastic_index(
-                    sequence.word_at(sequence_index),
-                    index_shift,
-                );
-                // SAFETY: the route's shifted index maps into the control
-                // bytes it holds.
+                let slot = probe::masked_shift_elastic_index(sequence.word_at($index), index_shift);
+                // SAFETY: the shifted index maps into the route's control bytes.
                 let control = unsafe { *level_control.add(slot) };
                 if control == key_fingerprint {
                     let entry: *mut SlotEntry<K, V> =
                         ProbeSchedule::entry_at(entry_origin, level_control, slot);
-                    // SAFETY: the sentinel's control bytes match no
-                    // fingerprint, so the route names a real level, and a
-                    // fingerprint match means the slot is occupied and
-                    // holds an entry.
+                    // SAFETY: the sentinel matches no fingerprint. A match names
+                    // an occupied slot of the real level that owns the route.
                     if key.equivalent(unsafe { found_key(entry) }) {
-                        // SAFETY: as above.
+                        // SAFETY: the cursor points to that level's route.
                         let level = unsafe { (*route).level() };
                         return ScheduleSearch::Hit(on_hit(
                             level as usize,
@@ -3733,7 +3717,19 @@ where
                         ));
                     }
                     unlikely_path();
-                } else if control == CTRL_EMPTY {
+                    false
+                } else {
+                    control == CTRL_EMPTY
+                }
+            }};
+        }
+        match start.run() {
+            Ok(mut run) => loop {
+                // SAFETY: a sentinel closes the run, and the walk cannot
+                // pass it: its probe reads `EMPTY` and ends the walk below.
+                // So the walk is ahead of that sentinel here.
+                let sequence_index = unsafe { run.step() };
+                if probe_empty_or_return_hit!(run.route(), sequence_index) {
                     // The run's level has no later probe to hold the key,
                     // as below, and the walk has no other level to visit.
                     break;
@@ -3752,36 +3748,7 @@ where
                     if step.is_closed(closed_levels) {
                         continue;
                     }
-                    // SAFETY: as above, `route` is at most the sentinel.
-                    let (index_shift, level_control) = unsafe { PhiRoute::reach(route) };
-                    // The route holds a shift whichever reduction its level
-                    // needs.
-                    let slot = probe::masked_shift_elastic_index(
-                        sequence.word_at(step.sequence_index()),
-                        index_shift,
-                    );
-                    // SAFETY: the route's shifted index maps into the
-                    // control bytes it holds.
-                    let control = unsafe { *level_control.add(slot) };
-                    if control == key_fingerprint {
-                        let entry: *mut SlotEntry<K, V> =
-                            ProbeSchedule::entry_at(entry_origin, level_control, slot);
-                        // SAFETY: the sentinel's control bytes match no
-                        // fingerprint, so the route names a real level, and
-                        // a fingerprint match means the slot is occupied and
-                        // holds an entry.
-                        if key.equivalent(unsafe { found_key(entry) }) {
-                            // SAFETY: as above.
-                            let level = unsafe { (*route).level() };
-                            return ScheduleSearch::Hit(on_hit(
-                                level as usize,
-                                slot,
-                                entry,
-                                level_control,
-                            ));
-                        }
-                        unlikely_path();
-                    } else if control == CTRL_EMPTY {
+                    if probe_empty_or_return_hit!(route, step.sequence_index()) {
                         // A key takes its level's first free probe, and a
                         // slot returns to `EMPTY` only when its whole level
                         // is reset: a removal leaves a tombstone, and so

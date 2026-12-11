@@ -374,6 +374,60 @@ impl FunnelShape {
         }
     }
 
+    #[inline]
+    fn sample(
+        prepared: &PreparedFastFunnelDomainProbe,
+        logical_probe: u8,
+        range: PreparedProbeRange,
+    ) -> Option<usize> {
+        probe::unbiased_prepared_funnel_probe_index_in_range(
+            prepared,
+            logical_probe,
+            range,
+            probe::RANGE_WORD_CAP,
+        )
+        .ok()
+        .map(|probe| probe.index)
+    }
+
+    /// Visits primary probes, then alternating fallback bucket slots. The visitor
+    /// continues on `None`, accepts on `Some(true)`, and stops on `Some(false)`.
+    /// Every visited slot lies inside the primary or fallback array.
+    #[inline]
+    fn find_special_slot(
+        &self,
+        probe: PreparedFastFunnelProbe,
+        mut inspect: impl FnMut(usize) -> Option<bool>,
+    ) -> Option<usize> {
+        let primary_probe = probe.prepare_counter_base(FUNNEL_SPECIAL_PRIMARY_BASE);
+        for logical_probe in 0..self.loglog_ceiling {
+            let local = Self::sample(
+                &primary_probe,
+                self.encode_logical_probe(logical_probe),
+                self.primary_range,
+            )?;
+            let slot = self.primary_offset + local;
+            if let Some(found) = inspect(slot) {
+                return found.then_some(slot);
+            }
+        }
+
+        let first_probe = probe.prepare_counter_base(FUNNEL_SPECIAL_FALLBACK_A_BASE);
+        let first_bucket = Self::sample(&first_probe, 0, self.fallback_bucket_range)?;
+        let second_probe = probe.prepare_counter_base(FUNNEL_SPECIAL_FALLBACK_B_BASE);
+        let second_bucket = Self::sample(&second_probe, 0, self.fallback_bucket_range)?;
+        for slot_in_bucket in 0..self.fallback_bucket_width {
+            for bucket in [first_bucket, second_bucket] {
+                let slot =
+                    self.fallback_offset + bucket * self.fallback_bucket_width + slot_in_bucket;
+                if let Some(found) = inspect(slot) {
+                    return found.then_some(slot);
+                }
+            }
+        }
+        None
+    }
+
     fn from_slots(n: usize, reserve: ReserveFraction) -> Result<Self, TryReserveError> {
         Self::try_from_slots(n, reserve).map_err(TryReserveError::from)
     }
@@ -1380,22 +1434,6 @@ where
         probe::ordinary_funnel_bucket(probe, level.multiplier, level.buckets)
     }
 
-    #[inline]
-    fn sample(
-        prepared: &PreparedFastFunnelDomainProbe,
-        logical_probe: u8,
-        range: PreparedProbeRange,
-    ) -> Option<usize> {
-        probe::unbiased_prepared_funnel_probe_index_in_range(
-            prepared,
-            logical_probe,
-            range,
-            probe::RANGE_WORD_CAP,
-        )
-        .ok()
-        .map(|probe| probe.index)
-    }
-
     /// # Safety
     ///
     /// `slot < self.shape.slots`.
@@ -1763,40 +1801,10 @@ where
             }
         }
 
-        let primary_probe = probe.prepare_counter_base(FUNNEL_SPECIAL_PRIMARY_BASE);
-        for logical_probe in 0..self.shape.loglog_ceiling {
-            let local = Self::sample(
-                &primary_probe,
-                self.shape.encode_logical_probe(logical_probe),
-                self.shape.primary_range,
-            )?;
-            let slot = self.shape.primary_offset + local;
-            // SAFETY: a primary probe stays inside the primary range.
-            match unsafe { self.inspect_slot(slot, key_fingerprint, key) } {
-                Some(true) => return Some(slot),
-                Some(false) => return None,
-                None => {}
-            }
-        }
-
-        let first_probe = probe.prepare_counter_base(FUNNEL_SPECIAL_FALLBACK_A_BASE);
-        let first_bucket = Self::sample(&first_probe, 0, self.shape.fallback_bucket_range)?;
-        let second_probe = probe.prepare_counter_base(FUNNEL_SPECIAL_FALLBACK_B_BASE);
-        let second_bucket = Self::sample(&second_probe, 0, self.shape.fallback_bucket_range)?;
-        for slot_in_bucket in 0..self.shape.fallback_bucket_width {
-            for bucket in [first_bucket, second_bucket] {
-                let slot = self.shape.fallback_offset
-                    + bucket * self.shape.fallback_bucket_width
-                    + slot_in_bucket;
-                // SAFETY: both buckets lie inside the fallback range.
-                match unsafe { self.inspect_slot(slot, key_fingerprint, key) } {
-                    Some(true) => return Some(slot),
-                    Some(false) => return None,
-                    None => {}
-                }
-            }
-        }
-        None
+        self.shape.find_special_slot(probe, |slot| {
+            // SAFETY: the shape visits only slots inside its special arrays.
+            unsafe { self.inspect_slot(slot, key_fingerprint, key) }
+        })
     }
 
     /// A vacancy at `slot`, found by a walk that did not track its level.
@@ -1916,36 +1924,10 @@ where
     /// returns in registers.
     #[inline(never)]
     fn search_vacancy_special(&self, probe: PreparedFastFunnelProbe) -> Option<usize> {
-        let primary_probe = probe.prepare_counter_base(FUNNEL_SPECIAL_PRIMARY_BASE);
-        for logical_probe in 0..self.shape.loglog_ceiling {
-            let local = Self::sample(
-                &primary_probe,
-                self.shape.encode_logical_probe(logical_probe),
-                self.shape.primary_range,
-            )?;
-            let slot = self.shape.primary_offset + local;
-            // SAFETY: a primary probe stays inside the primary range.
-            if control::is_free(unsafe { self.storage.control_at(slot) }) {
-                return Some(slot);
-            }
-        }
-
-        let first_probe = probe.prepare_counter_base(FUNNEL_SPECIAL_FALLBACK_A_BASE);
-        let first_bucket = Self::sample(&first_probe, 0, self.shape.fallback_bucket_range)?;
-        let second_probe = probe.prepare_counter_base(FUNNEL_SPECIAL_FALLBACK_B_BASE);
-        let second_bucket = Self::sample(&second_probe, 0, self.shape.fallback_bucket_range)?;
-        for slot_in_bucket in 0..self.shape.fallback_bucket_width {
-            for bucket in [first_bucket, second_bucket] {
-                let slot = self.shape.fallback_offset
-                    + bucket * self.shape.fallback_bucket_width
-                    + slot_in_bucket;
-                // SAFETY: both buckets lie inside the fallback range.
-                if control::is_free(unsafe { self.storage.control_at(slot) }) {
-                    return Some(slot);
-                }
-            }
-        }
-        None
+        self.shape.find_special_slot(probe, |slot| {
+            // SAFETY: the shape visits only slots inside its special arrays.
+            control::is_free(unsafe { self.storage.control_at(slot) }).then_some(true)
+        })
     }
 
     /// Only epochs that placed a key outside its funnel reach this scan.
@@ -3021,13 +3003,6 @@ where
     unsafe fn slot_ptr(&self, slot: usize) -> *mut SlotEntry<K, V> {
         // SAFETY: caller passes a live location, so `slot` is in bounds.
         unsafe { self.storage.slot_ptr(slot) }
-    }
-
-    #[inline]
-    fn replace_value(&mut self, slot: usize, value: V) -> V {
-        // SAFETY: a live location names an occupied in-bounds slot.
-        let entry = unsafe { self.storage.get_mut(slot) };
-        mem::replace(&mut entry.value, value)
     }
 
     #[allow(clippy::inline_always)]
