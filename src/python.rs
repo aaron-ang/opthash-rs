@@ -529,66 +529,110 @@ fn map_update<P: TableBackend<HashedAny, Py<PyAny>>>(
     Ok(())
 }
 
-/// Compare `inner` to `other` (same-type, `PyDict`, or any `keys()` mapping)
-/// by key membership and per-value Python `==`.
-fn map_eq<P: TableBackend<HashedAny, Py<PyAny>>>(
-    inner: &HashMap<HashedAny, Py<PyAny>, P>,
-    other: &Bound<PyAny>,
-    py: Python,
-    same_inner: Option<&HashMap<HashedAny, Py<PyAny>, P>>,
+/// `map == other` as `dict` compares, for `other` of `map`'s type, a `dict`,
+/// or any `keys()` mapping: equal lengths, then each entry's current value
+/// against `other`'s value for its key, identity first. A key lookup in
+/// `other` or a value comparison that may run Python code runs after `map`'s
+/// borrow is released, so it may read or change either side; a key `__eq__`
+/// reached only through a hash collision still runs under the borrow.
+fn map_eq<'py, M: pyo3::PyClass, P: TableBackend<HashedAny, Py<PyAny>>>(
+    map: &Bound<'py, M>,
+    inner: fn(&M) -> &HashMap<HashedAny, Py<PyAny>, P>,
+    other: &Bound<'py, PyAny>,
 ) -> PyResult<bool> {
-    if let Some(peer) = same_inner {
-        if inner.len() != peer.len() {
-            return Ok(false);
-        }
-        for (k, v) in inner {
-            match checked(py, || peer.get(k))? {
-                Some(ov) => {
-                    if !same_or_equal(v.bind(py), ov.bind(py))? {
-                        return Ok(false);
-                    }
-                }
-                None => return Ok(false),
-            }
-        }
-        return Ok(true);
-    }
-    if let Ok(d) = other.cast::<PyDict>() {
-        if d.len() != inner.len() {
-            return Ok(false);
-        }
-        for (k, v) in inner {
-            match d.get_item(k.obj_borrowed(py))? {
-                Some(other_v) => {
-                    if !same_or_equal(v.bind(py), &other_v)? {
-                        return Ok(false);
-                    }
-                }
-                None => return Ok(false),
-            }
-        }
-        return Ok(true);
-    }
-    if !other.hasattr("keys").unwrap_or(false) {
-        return Ok(false);
-    }
-    let Ok(other_len) = other.len() else {
+    let py = map.py();
+    let peer = other.cast::<M>().ok();
+    let dict = other.cast::<PyDict>().ok();
+    let other_len = if let Some(peer) = peer {
+        inner(&*peer.try_borrow()?).len()
+    } else if let Some(dict) = dict {
+        dict.len()
+    } else if other.hasattr("keys").unwrap_or(false)
+        && let Ok(len) = other.len()
+    {
+        len
+    } else {
         return Ok(false);
     };
-    if other_len != inner.len() {
-        return Ok(false);
-    }
-    for (k, v) in inner {
-        let other_v = match other.get_item(k.obj_borrowed(py)) {
-            Ok(other_v) => other_v,
-            Err(err) if err.is_instance_of::<PyKeyError>(py) => return Ok(false),
-            Err(err) => return Err(err),
-        };
-        if !same_or_equal(v.bind(py), &other_v)? {
+    let lookup = |key: &HashedAny| -> PyResult<Option<Bound<'py, PyAny>>> {
+        if let Some(peer) = peer {
+            let peer = peer.try_borrow()?;
+            return Ok(checked(py, || inner(&*peer).get(key))?.map(|v| v.bind(py).clone()));
+        }
+        if let Some(dict) = dict {
+            return dict_item(dict, key);
+        }
+        match other.get_item(key.obj_borrowed(py)) {
+            Ok(value) => Ok(Some(value)),
+            Err(err) if err.is_instance_of::<PyKeyError>(py) => Ok(None),
+            Err(err) => Err(err),
+        }
+    };
+    let deferred = {
+        let m = map.try_borrow()?;
+        let entries = inner(&*m);
+        if entries.len() != other_len {
             return Ok(false);
+        }
+        let peer_ref = peer.map(Bound::try_borrow).transpose()?;
+        let mut deferred = Vec::new();
+        for (k, v) in entries {
+            // Looking a key up in a table by its cached hash, or an exact
+            // `str` or `int` up in a `dict`, runs no Python code unless
+            // `other` holds a different key of equal hash.
+            let settled = if let Some(peer) = &peer_ref {
+                match checked(py, || inner(peer).get(k))? {
+                    Some(ov) => quiet_eq(v.bind(py), ov.bind(py))?,
+                    None => return Ok(false),
+                }
+            } else if let Some(dict) = dict
+                && k.kind() != HashKind::Other
+            {
+                match dict_item(dict, k)? {
+                    Some(ov) => quiet_eq(v.bind(py), &ov)?,
+                    None => return Ok(false),
+                }
+            } else {
+                None
+            };
+            match settled {
+                Some(true) => {}
+                Some(false) => return Ok(false),
+                None => deferred.push(k.clone_with_py(py)),
+            }
+        }
+        deferred
+    };
+    for k in deferred {
+        let value = {
+            let m = map.try_borrow()?;
+            checked(py, || inner(&*m).get(&k))?.map(|v| v.clone_ref(py))
+        };
+        // Like `dict`, skip an entry an earlier comparison removed.
+        let Some(value) = value else { continue };
+        match lookup(&k)? {
+            Some(ov) if same_or_equal(value.bind(py), &ov)? => {}
+            _ => return Ok(false),
         }
     }
     Ok(true)
+}
+
+/// `dict`'s own value for `key`, without `__missing__`, as `dict.__eq__`
+/// looks it up.
+fn dict_item<'py>(
+    dict: &Bound<'py, PyDict>,
+    key: &HashedAny,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let py = dict.py();
+    let mut value = ptr::null_mut();
+    // SAFETY: `dict` and `key` are live objects.
+    match unsafe { ffi::compat::PyDict_GetItemRef(dict.as_ptr(), key.obj_ptr(), &mut value) } {
+        0 => Ok(None),
+        // SAFETY: a positive return hands over a strong reference in `value`.
+        found if found > 0 => Ok(Some(unsafe { Bound::from_owned_ptr(py, value) })),
+        _ => Err(PyErr::fetch(py)),
+    }
 }
 
 /// A `kind` view of `map`: `opthash._views` subclasses the Rust view type `V`
@@ -1110,8 +1154,8 @@ macro_rules! define_map_classes {
                 Self::from_inner(new)
             }
 
-            fn __eq__(&self, other: &Bound<PyAny>, py: Python) -> PyResult<bool> {
-                dispatch_same_type!(map_eq, &self.inner, other, py)
+            fn __eq__(slf: &Bound<Self>, other: &Bound<PyAny>) -> PyResult<bool> {
+                map_eq(slf, |m| &m.inner, other)
             }
 
             fn __or__(&self, other: &Bound<PyAny>, py: Python) -> PyResult<Self> {
@@ -1384,6 +1428,18 @@ macro_rules! define_entry_iter {
             }
         }
     };
+}
+
+/// `a == b` when comparing them runs no Python code: they are the same
+/// object, or both [plain scalars](is_plain_scalar). `None` otherwise.
+fn quiet_eq(a: &Bound<PyAny>, b: &Bound<PyAny>) -> PyResult<Option<bool>> {
+    if a.is(b) {
+        Ok(Some(true))
+    } else if is_plain_scalar(a) && is_plain_scalar(b) {
+        same_or_equal(a, b).map(Some)
+    } else {
+        Ok(None)
+    }
 }
 
 /// `true` if `ob` is an exact `int`, `str`, `float`, `bool`, `None`, or bare

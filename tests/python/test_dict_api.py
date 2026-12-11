@@ -643,3 +643,71 @@ def test_pop_with_explicit_none_default(m):
         m.pop("missing", 1, 2)
     with pytest.raises(TypeError):
         {}.pop("missing", 1, 2)
+
+
+def _value_eq_mutation_outcome(target, other):
+    class Grows:
+        def __eq__(self, _):
+            target[f"g{len(target)}"] = 0
+            return False
+
+        __hash__ = object.__hash__
+
+    target["a"] = 1
+    target["b"] = Grows()
+    other.update(a=1, b=2)
+    return target == other, other == target, len(target)
+
+
+@pytest.mark.parametrize("same_type", [False, True])
+def test_eq_with_value_eq_mutating_the_map_matches_dict(m, same_type):
+    """A value comparison runs after the borrow is released, so `__eq__` may
+    change the map, as with `dict`."""
+    other = type(m)() if same_type else {}
+    assert _value_eq_mutation_outcome(m, other) == _value_eq_mutation_outcome({}, {})
+
+
+def _rewriting_eq_outcome(target, other, action):
+    """`target == other` where the first value compared replaces or deletes
+    the other entry, and any later `__eq__` call returns False, so only a
+    comparison of current entries can return True."""
+    calls = []
+
+    class Rewrites:
+        def __init__(self, peer_key, peer_value):
+            self.peer_key, self.peer_value = peer_key, peer_value
+
+        def __eq__(self, _):
+            calls.append(self)
+            if action == "replace":
+                target[self.peer_key] = self.peer_value
+            else:
+                del target[self.peer_key]
+            return len(calls) == 1
+
+        __hash__ = object.__hash__
+
+    target[("a",)] = Rewrites(("b",), 2)
+    target[("b",)] = Rewrites(("a",), 0)
+    other.update({("a",): 0, ("b",): 2})
+    return target == other, len(calls)
+
+
+@pytest.mark.parametrize("action", ["replace", "delete"])
+@pytest.mark.parametrize("same_type", [False, True])
+def test_eq_compares_current_entries_matching_dict(m, same_type, action):
+    other = type(m)() if same_type else {}
+    assert _rewriting_eq_outcome(m, other, action) == _rewriting_eq_outcome(
+        {}, {}, action
+    )
+
+
+def test_eq_with_tuple_keys(map_cls):
+    keys = [(i, str(i)) for i in range(100)]
+    a = map_cls((k, 0) for k in keys)
+    b = map_cls((k, 0) for k in reversed(keys))
+    assert a == b
+    assert a == dict(b.items())
+    b[keys[0]] = 1
+    assert a != b
+    assert a != dict(b.items())
