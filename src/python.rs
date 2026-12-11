@@ -635,6 +635,14 @@ fn dict_item<'py>(
     }
 }
 
+/// A read-only proxy of `map`, as a `dict` view's `mapping` is.
+fn mapping_proxy<'py>(map: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    static PROXY: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+    PROXY
+        .import(map.py(), "types", "MappingProxyType")?
+        .call1((map,))
+}
+
 /// A `kind` view of `map`: `opthash._views` subclasses the Rust view type `V`
 /// once, caching the subclass in `class`.
 fn map_view<'py, V: pyo3::PyTypeInfo>(
@@ -1190,6 +1198,10 @@ macro_rules! define_map_classes {
             fn new(map: Py<$PyMap>) -> Self {
                 Self { map }
             }
+            #[getter]
+            fn mapping<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+                mapping_proxy(self.map.bind(py).as_any())
+            }
             fn __iter__(&self, py: Python) -> PyResult<$KeyIter> {
                 $PyMap::__iter__(self.map.bind(py))
             }
@@ -1215,6 +1227,10 @@ macro_rules! define_map_classes {
             #[new]
             fn new(map: Py<$PyMap>) -> Self {
                 Self { map }
+            }
+            #[getter]
+            fn mapping<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+                mapping_proxy(self.map.bind(py).as_any())
             }
             fn __iter__(&self, py: Python) -> PyResult<$ValueIter> {
                 $ValueIter::new(self.map.bind(py))
@@ -1280,6 +1296,10 @@ macro_rules! define_map_classes {
             #[new]
             fn new(map: Py<$PyMap>) -> Self {
                 Self { map }
+            }
+            #[getter]
+            fn mapping<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+                mapping_proxy(self.map.bind(py).as_any())
             }
             fn __iter__(&self, py: Python) -> PyResult<$ItemIter> {
                 $ItemIter::new(self.map.bind(py))

@@ -667,6 +667,18 @@ def test_eq_with_value_eq_mutating_the_map_matches_dict(m, same_type):
     assert _value_eq_mutation_outcome(m, other) == _value_eq_mutation_outcome({}, {})
 
 
+def test_view_mapping_is_a_read_only_proxy(m):
+    m["a"] = 1
+    for view in (m.keys(), m.values(), m.items()):
+        proxy = view.mapping
+        assert proxy["a"] == 1
+        m["b"] = 2
+        assert dict(proxy) == {"a": 1, "b": 2}
+        del m["b"]
+        with pytest.raises(TypeError):
+            proxy["c"] = 3
+
+
 def _rewriting_eq_outcome(target, other, action):
     """`target == other` where the first value compared replaces or deletes
     the other entry, and any later `__eq__` call returns False, so only a
