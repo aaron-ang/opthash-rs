@@ -4,15 +4,13 @@ use core::mem::{self, MaybeUninit};
 use core::ptr;
 
 use alloc::boxed::Box;
-use alloc::vec::Vec;
-use allocator_api2::alloc::{Allocator, Global, Layout};
+use allocator_api2::alloc::{Allocator, Global};
 use equivalent::Equivalent;
 
 use crate::ReserveFraction;
 use crate::capacity;
 use crate::epoch::{EpochSnapshot, EpochState, EpochTransition};
 use crate::error::{TryBuildError, TryReserveError};
-use crate::exact::geometry::PaperConfig;
 use crate::exact::probe::{self, CounterPrf, PreparedElasticProbe};
 use crate::hasher::DefaultHashBuilder;
 use crate::macros;
@@ -25,11 +23,15 @@ use crate::raw::iter::OccupiedIndices;
 use crate::raw::prefetch;
 use crate::raw::rebuild::{self, Rebuildable};
 
+mod geometry;
 mod live_count;
 mod schedule;
+mod scheduler;
 
+use geometry::{ElasticGeometry, PlanBuffer};
 use live_count::{LiveCount, Uncounted};
 use schedule::{PhiRoute, ProbeSchedule, ProbeScheduleRoom, SENTINEL_BIT, SENTINEL_LEVEL};
+use scheduler::{BatchScheduler, BatchTarget};
 
 /// `(slot pointer, location)` yielded by the scan cursor: the pointer is read
 /// by iterators, the `(level, slot)` location backs removal.
@@ -327,7 +329,7 @@ impl LevelCounters {
 /// # Safety
 ///
 /// `control` is the control pointer of a level stamped by
-/// [`build_elastic_levels`].
+/// `geometry::build_elastic_levels`.
 #[inline]
 unsafe fn level_counters(control: *mut u8) -> *mut LevelCounters {
     // SAFETY: the caller's contract; the counters sit in the same arena.
@@ -524,7 +526,7 @@ pub struct ElasticTable<K, V, S = DefaultHashBuilder, A: Allocator + Clone = Glo
     /// its multiplier ready made.
     metadata_scale: u64,
     /// First word of the metadata tail, so the gate's address needs one load;
-    /// [`NO_METADATA`] while `membership` has no words.
+    /// `geometry::NO_METADATA` while `membership` has no words.
     metadata_words: *mut TailWord,
     /// Live entries plus the removals the scheduler's countdown has counted,
     /// so a removal moves the countdown alone. [`Self::live`] is the live
@@ -560,8 +562,6 @@ const _: () = {
             && mem::offset_of!(Table, metadata_words)
                 == mem::offset_of!(Table, metadata_scale) + size_of::<u64>()
             && mem::offset_of!(Table, scheduler) == mem::offset_of!(Table, placed) + word
-            && mem::offset_of!(BatchScheduler, settled_end) == 0
-            && mem::offset_of!(BatchScheduler, deletes_left) == word
     );
 };
 
@@ -791,32 +791,6 @@ impl<'a, T> IntoIterator for &'a mut Levels<T> {
 unsafe impl<T> Send for Levels<T> where Box<[Level<T>]>: Send {}
 // SAFETY: as above.
 unsafe impl<T> Sync for Levels<T> where Box<[Level<T>]>: Sync {}
-/// A fresh arena, its level descriptors, and the metadata tail they share.
-type ElasticArenaBuild<K, V> = (Arena, LevelSlice<K, V>, MembershipRegion);
-
-struct ElasticArenaLayout {
-    layout: Layout,
-    data_base_off: usize,
-    membership: MembershipRegion,
-}
-
-fn elastic_arena_layout<K, V>(
-    total_slots: usize,
-    levels: usize,
-) -> Result<ElasticArenaLayout, TryReserveError> {
-    let ctrl_bytes = total_slots
-        .checked_add(counter_bytes(levels))
-        .ok_or(TryReserveError::CapacityOverflow)?;
-    let (base_layout, data_base_off) = arena::layout_for_extents::<K, V>(ctrl_bytes, ctrl_bytes)?;
-    let (layout, membership) =
-        MembershipRegion::extend::<TailWord>(base_layout, total_slots, FILTER_SLOTS_PER_WORD)?;
-    Ok(ElasticArenaLayout {
-        layout,
-        data_base_off,
-        membership,
-    })
-}
-
 #[derive(Clone, Copy)]
 struct PreparedElasticRoute {
     probe: PreparedElasticProbe,
@@ -1042,52 +1016,6 @@ fn settled_limit<T>(
     }
 }
 
-/// Schedule paper batches and allocation-epoch boundaries.
-///
-/// The active batch is a function of the live count alone: batch `i` covers
-/// positions in `[batch_ends[i-1], batch_ends[i])`, the prefix-sum test the
-/// scalar oracle applies, so under deletion it tracks occupancy rather than
-/// an insert tally.
-///
-/// It also counts removals, in the word next to the gate a removal closes:
-/// `repr(C)` keeps the two adjacent, so a removal writes both together. It
-/// also keeps the gate first, next to the placed count an insert reads with
-/// it.
-#[derive(Clone)]
-#[repr(C)]
-pub(crate) struct BatchScheduler {
-    /// Exclusive bound of the cached batch's settled inserts, on the table's
-    /// placed count: the lower of `batch_end` and `settled_limit` plus the
-    /// removals the placed count still holds, or less where the
-    /// [`SettledPlan`] it opened on ends sooner, or zero since a removal or
-    /// a re-sync. Every path that lowers the table's live count or changes
-    /// those removals, and every insert that is not a settled one, closes it
-    /// through [`Self::note_removal`] or [`Self::close`], or re-syncs the
-    /// batch, and only the table raises it, to a plan's end and no further
-    /// than [`Self::reopened_end`], so a placed count under this bound is a
-    /// live count inside the cached batch that only settled inserts reached
-    /// since the gate opened.
-    settled_end: usize,
-    /// Removals the table's filter still tolerates, counted down from
-    /// [`membership::refresh_deletes`] less one, so the removal that
-    /// spends the last one takes it negative as a signed count: maintenance
-    /// is due then, and the test is its sign bit. A scan's removals may take
-    /// it further down before the scan can settle.
-    deletes_left: usize,
-    /// Live count below which [`ElasticTable::settled_level_slot`] can place: the
-    /// table's insertion limit, or zero where [`settled_limit()`] rules a
-    /// settled insert out.
-    settled_limit: usize,
-    /// `batch_ends[current_batch_index - 1]`, or zero for the first batch.
-    batch_start: usize,
-    /// `batch_ends[current_batch_index]`, or `usize::MAX` for an empty plan.
-    batch_end: usize,
-    /// Cumulative quota through each batch: the exclusive `len` bound at
-    /// which the batch ends. Zero-quota batches repeat the previous end.
-    batch_ends: Box<[usize]>,
-    current_batch_index: usize,
-}
-
 /// The level and probe budget the paper's insertion case gives a table's next
 /// new key, and how long they stay its choice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1170,437 +1098,10 @@ struct PlacementCase<'a, K, V> {
     full: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BatchTarget {
-    Bootstrap,
-    LevelPair(usize),
-}
-
-impl BatchScheduler {
-    pub(crate) fn new(batch_plan: &[usize], settled_limit: usize, delete_budget: usize) -> Self {
-        let mut total = 0_usize;
-        let batch_ends = batch_plan
-            .iter()
-            .map(|&quota| {
-                total = total.saturating_add(quota);
-                total
-            })
-            .collect::<Box<[usize]>>();
-        let mut scheduler = Self {
-            batch_ends,
-            current_batch_index: 0,
-            batch_start: 0,
-            batch_end: usize::MAX,
-            settled_limit,
-            deletes_left: Self::countdown_start(delete_budget),
-            settled_end: 0,
-        };
-        scheduler.reset();
-        scheduler
-    }
-
-    /// The cached batch is current for the live entries of a table at
-    /// `placed`, and their count is below the settled limit. One compare,
-    /// which [`Self::note_removal`] keeps sound for a live count that falls
-    /// back under the cached batch.
-    #[inline]
-    fn settles(&self, placed: usize) -> bool {
-        placed < self.settled_end
-    }
-
-    /// Records a removal: counts it and closes the settled gate, whatever
-    /// the live count, with no test of where the count fell.
-    #[inline]
-    fn note_removal(&mut self) {
-        self.deletes_left = self.deletes_left.wrapping_sub(1);
-        self.settled_end = 0;
-    }
-
-    /// Closes the settled gate for a change of the placed count that is not
-    /// a counted removal.
-    #[inline]
-    fn close(&mut self) {
-        self.settled_end = 0;
-    }
-
-    /// Starts the removal countdown over from `budget`. The removals a
-    /// placed count holds change with it, so the gate closes.
-    #[inline]
-    fn rearm(&mut self, budget: usize) {
-        self.deletes_left = Self::countdown_start(budget);
-        self.close();
-    }
-
-    /// Removals reached the budget the countdown started from.
-    #[inline]
-    fn maintenance_is_due(&self) -> bool {
-        self.deletes_left.cast_signed() < 0
-    }
-
-    /// One more removal makes [`Self::maintenance_is_due`].
-    #[inline]
-    fn next_removal_is_due(&self) -> bool {
-        self.deletes_left.wrapping_sub(1).cast_signed() < 0
-    }
-
-    /// Removals counted since the countdown started from `budget`.
-    #[inline]
-    fn removed(&self, budget: usize) -> usize {
-        Self::countdown_start(budget).wrapping_sub(self.deletes_left)
-    }
-
-    /// Where a countdown of `budget` removals starts: one under the budget,
-    /// so the last of them leaves it negative. A table with no budget holds
-    /// no key to remove.
-    #[inline]
-    fn countdown_start(budget: usize) -> usize {
-        budget.wrapping_sub(1)
-    }
-
-    /// Reopens a closed gate while the cached batch still covers the live
-    /// entries of a table at `placed`, `removed` of which have left, and
-    /// reports whether that table settles.
-    #[cfg(test)]
-    fn reopen(&mut self, placed: usize, removed: usize) -> bool {
-        if let Some(end) = self.reopened_end(placed, removed) {
-            self.settled_end = end;
-        }
-        self.settles(placed)
-    }
-
-    /// The highest bound the gate may reopen to: `None` while the cached
-    /// batch does not cover the live entries.
-    #[inline]
-    fn reopened_end(&self, placed: usize, removed: usize) -> Option<usize> {
-        self.covers(placed - removed)
-            .then(|| self.batch_end.min(self.settled_limit) + removed)
-    }
-
-    /// Counts an insert into one of `level`'s tombstones. In a level past
-    /// its cleanup threshold it also leaves no live count covered or
-    /// settled, so the next insert re-syncs off the settled path.
-    #[cold]
-    #[inline(never)]
-    fn reuse_tombstone<T>(&mut self, level: &mut Level<T>) {
-        // The threshold is at least half the level, a cheaper test.
-        if level.tombstones() > level.capacity / 2 && level.needs_cleanup() {
-            self.batch_end = 0;
-            self.settled_end = 0;
-        }
-        level.counters_mut().tombstones -= 1;
-    }
-
-    /// [`Self::reopen`] on a copy: whether an insert into that table
-    /// settles.
-    #[cfg(test)]
-    fn would_settle(&self, placed: usize, removed: usize) -> bool {
-        self.clone().reopen(placed, removed)
-    }
-
-    /// [`Self::target`] on a copy, for assertions through a shared borrow.
-    #[cfg(test)]
-    fn target_at(&self, len: usize) -> BatchTarget {
-        self.clone().target(len)
-    }
-
-    /// Distinguish bootstrap placement from the level pair for later batches,
-    /// for a table holding `len` live entries. Re-syncs the cached batch when
-    /// `len` has left its window; the common case is two compares.
-    #[inline]
-    fn target(&mut self, len: usize) -> BatchTarget {
-        if !self.covers(len) {
-            self.sync(len);
-        }
-        self.cached_target()
-    }
-
-    /// The cached batch is the one a table holding `len` live entries is in.
-    #[inline]
-    fn covers(&self, len: usize) -> bool {
-        len < self.batch_end && len >= self.batch_start
-    }
-
-    /// The target of the cached batch, which may trail `len` until the next
-    /// [`Self::target`] re-syncs it.
-    #[inline]
-    fn cached_target(&self) -> BatchTarget {
-        if self.current_batch_index == 0 {
-            BatchTarget::Bootstrap
-        } else {
-            BatchTarget::LevelPair(self.current_batch_index - 1)
-        }
-    }
-
-    /// Move the cached window to the batch covering `len`. Zero-quota batches
-    /// are never selected because their window is empty. Beyond the last end,
-    /// the last batch stays active.
-    #[cold]
-    #[inline(never)]
-    fn sync(&mut self, len: usize) {
-        let ends = &self.batch_ends;
-        if ends.is_empty() {
-            return;
-        }
-        let index = ends.partition_point(|&end| end <= len).min(ends.len() - 1);
-        self.current_batch_index = index;
-        self.batch_start = if index == 0 { 0 } else { ends[index - 1] };
-        self.batch_end = ends[index];
-        self.settled_end = 0;
-    }
-
-    /// Reset batch progress after resize or clear.
-    #[inline]
-    pub(crate) fn reset(&mut self) {
-        self.sync(0);
-    }
-}
-
 /// Most levels, and most batch quotas, any Elastic geometry can have: a table
 /// holds at most `MAX_ELASTIC_SLOTS = 2^32` slots and the paper uses
 /// `ceil(log2(n))` levels with one quota each.
 const MAX_LEVELS: usize = u32::BITS as usize;
-
-/// A geometry's level lengths or batch quotas, held on the stack so building
-/// or resizing a table allocates only what the table keeps.
-#[derive(Clone, Copy)]
-struct PlanBuffer {
-    items: [usize; MAX_LEVELS],
-    len: usize,
-}
-
-impl PlanBuffer {
-    const EMPTY: Self = Self {
-        items: [0; MAX_LEVELS],
-        len: 0,
-    };
-
-    fn from_iter(items: impl ExactSizeIterator<Item = usize>) -> Self {
-        let mut buffer = Self::EMPTY;
-        assert!(
-            items.len() <= MAX_LEVELS,
-            "Elastic plan exceeds {MAX_LEVELS} levels"
-        );
-        for item in items {
-            buffer.items[buffer.len] = item;
-            buffer.len += 1;
-        }
-        buffer
-    }
-}
-
-impl core::ops::Deref for PlanBuffer {
-    type Target = [usize];
-
-    fn deref(&self) -> &[usize] {
-        &self.items[..self.len]
-    }
-}
-
-/// Capacity shape and batch schedule for one elastic table allocation.
-struct ElasticGeometry {
-    total_slots: usize,
-    max_insertions: usize,
-    level_capacities: PlanBuffer,
-    batch_plan: PlanBuffer,
-}
-
-impl ElasticGeometry {
-    fn for_insert_budget(
-        requested_insertions: usize,
-        reserve_fraction: ReserveFraction,
-    ) -> Option<Self> {
-        let total_slots = if requested_insertions == 0 {
-            0
-        } else {
-            capacity::capacity_for(INITIAL_CAPACITY, requested_insertions, reserve_fraction)?
-        };
-        Self::for_slots(total_slots, reserve_fraction)
-    }
-
-    /// `None` when `total_slots` exceeds `MAX_ELASTIC_SLOTS`.
-    fn for_slots(total_slots: usize, reserve_fraction: ReserveFraction) -> Option<Self> {
-        if !u64::try_from(total_slots).is_ok_and(|slots| slots <= MAX_ELASTIC_SLOTS) {
-            return None;
-        }
-        if total_slots == 0 {
-            return Some(Self {
-                total_slots: 0,
-                max_insertions: 0,
-                level_capacities: PlanBuffer::EMPTY,
-                batch_plan: PlanBuffer::EMPTY,
-            });
-        }
-
-        // Public construction rounds positive maps up to INITIAL_CAPACITY, so
-        // one slot is only an internal bootstrap shape outside the paper's
-        // n >= 2 domain.
-        if total_slots == 1 {
-            let single = PlanBuffer::from_iter(core::iter::once(1));
-            return Some(Self {
-                total_slots: 1,
-                max_insertions: 1,
-                level_capacities: single,
-                batch_plan: single,
-            });
-        }
-
-        let config = PaperConfig::new(total_slots, reserve_fraction.exponent())
-            .expect("validated Elastic library geometry");
-        let plan = config.elastic_plan();
-        Some(Self {
-            total_slots,
-            max_insertions: config.max_insertions(),
-            level_capacities: PlanBuffer::from_iter(plan.level_lengths()),
-            batch_plan: PlanBuffer::from_iter(plan.batch_quotas()),
-        })
-    }
-}
-
-/// Stamps level descriptors with arena-relative `(ctrl_ptr, data_ptr)`.
-/// Split out so the alloc-then-deallocate-on-error wrapper stays shallow.
-fn build_elastic_levels<K, V>(
-    arena_base: *mut u8,
-    data_base_off: usize,
-    level_capacities: &[usize],
-    reserve_fraction: ReserveFraction,
-) -> Result<LevelSlice<K, V>, TryReserveError> {
-    let mut cursor = arena::LayoutCursor::<SlotEntry<K, V>>::new(arena_base, data_base_off)?;
-    let mut levels: Vec<Level<SlotEntry<K, V>>> = Vec::new();
-    levels
-        .try_reserve_exact(level_capacities.len())
-        .map_err(|_| TryReserveError::AllocError)?;
-    let all_shift = level_capacities
-        .iter()
-        .all(|&cap| probe::elastic_index_shift(cap).is_some());
-    for (level, &cap) in level_capacities.iter().enumerate() {
-        let cap_u32 = u32::try_from(cap).map_err(|_| TryReserveError::CapacityOverflow)?;
-        let index_shift = match probe::elastic_index_shift(cap) {
-            Some(shift) if all_shift => shift,
-            _ => GENERAL_REDUCTION,
-        };
-        cursor.reserve_ctrl_header::<LevelCounters>()?;
-        // SAFETY: the arena was allocated for the layout these caps sum to,
-        // with room for every level's counters.
-        let (ctrl_ptr, data_ptr) = unsafe { cursor.reserve(cap_u32)? };
-        levels.push(Level::new_at(
-            level,
-            cap_u32,
-            reserve_fraction,
-            index_shift,
-            ctrl_ptr,
-            data_ptr,
-        ));
-    }
-    Ok(levels.into_boxed_slice().into())
-}
-
-fn total_ctrl(level_capacities: &[usize]) -> Option<usize> {
-    level_capacities
-        .iter()
-        .try_fold(0_usize, |total, &capacity| total.checked_add(capacity))
-}
-
-#[allow(clippy::cast_ptr_alignment)]
-fn try_alloc_elastic_arena<K, V, A: Allocator + Clone>(
-    level_capacities: &[usize],
-    reserve_fraction: ReserveFraction,
-    alloc: &A,
-) -> Result<ElasticArenaBuild<K, V>, TryReserveError> {
-    let total_ctrl = total_ctrl(level_capacities).ok_or(TryReserveError::CapacityOverflow)?;
-    let arena_layout = elastic_arena_layout::<K, V>(total_ctrl, level_capacities.len())?;
-    // Zeroed counters read as an empty level.
-    let arena = Arena::try_allocate_with_ctrl_zeroed(
-        arena_layout.layout,
-        total_ctrl + counter_bytes(level_capacities.len()),
-        alloc,
-    )?;
-    let membership = arena_layout.membership;
-    // The arena zeroes control bytes only; an empty filter must read as
-    // "nothing recorded".
-    // SAFETY: `membership` was laid out by `elastic_arena_layout` for this arena.
-    unsafe { reset_metadata(membership, arena.as_ptr()) };
-
-    // `Arena` has no `Drop`: deallocate explicitly if level construction fails.
-    match build_elastic_levels::<K, V>(
-        arena.as_ptr(),
-        arena_layout.data_base_off,
-        level_capacities,
-        reserve_fraction,
-    ) {
-        Ok(levels) => Ok((arena, levels, membership)),
-        Err(e) => {
-            arena.deallocate(alloc);
-            Err(e)
-        }
-    }
-}
-
-/// The word a table without a metadata tail reads: it records no key, so
-/// the filter rejects every lookup without testing for the missing tail.
-static NO_METADATA: TailWord = TailWord {
-    level_bins: [NO_LEVELS_OCCUPIED; SUMMARY_BINS],
-    membership: 0,
-};
-
-/// [`NO_METADATA`] as the two machine words it occupies: the equal
-/// level bins, then the membership lane.
-const NO_METADATA_WORDS: [u64; 2] = {
-    assert!(
-        size_of::<TailWord>() == size_of::<[u64; 2]>()
-            && mem::offset_of!(TailWord, membership) == size_of::<u64>()
-    );
-    let bin = NO_LEVELS_OCCUPIED as u64;
-    [bin * 0x0101_0101_0101_0101, 0]
-};
-
-/// Writes [`NO_METADATA`] over every word of `membership`'s tail, as plain
-/// machine words so the fill is a wide store loop.
-///
-/// # Safety
-///
-/// `membership` was laid out for the arena at `base`.
-unsafe fn reset_metadata(membership: MembershipRegion, base: *mut u8) {
-    if membership.words != 0 {
-        // SAFETY: the caller's arena holds the region's words.
-        let words = unsafe { membership.ptr::<TailWord>(base) };
-        // SAFETY: as above, nothing else borrows the words, and a metadata
-        // word is two machine words, by the assertion beside the pattern.
-        // The tail may be uninitialized, which `MaybeUninit` allows.
-        let tail = unsafe {
-            core::slice::from_raw_parts_mut(words.cast::<MaybeUninit<[u64; 2]>>(), membership.words)
-        };
-        // Rebuilt from its elements: the fill then stores a value it holds
-        // in registers, which is what makes the loop a wide one.
-        tail.fill(MaybeUninit::new([
-            NO_METADATA_WORDS[0],
-            NO_METADATA_WORDS[1],
-        ]));
-    }
-}
-
-/// First metadata word of `membership`'s tail inside `arena`, or
-/// [`NO_METADATA`] when it has none. Only a tail with words is written to.
-fn metadata_words(arena: &Arena, membership: MembershipRegion) -> *mut TailWord {
-    if membership.words == 0 {
-        return (&raw const NO_METADATA).cast_mut();
-    }
-    // SAFETY: `membership` was laid out together with `arena`.
-    unsafe { membership.ptr::<TailWord>(arena.as_ptr()) }
-}
-
-/// Reports the failed allocation for `level_capacities`, or a placeholder
-/// layout when the geometry itself does not fit.
-#[cold]
-fn handle_elastic_alloc_error<K, V>(level_capacities: &[usize]) -> ! {
-    let layout = total_ctrl(level_capacities)
-        .and_then(|total_ctrl| {
-            elastic_arena_layout::<K, V>(total_ctrl, level_capacities.len())
-                .ok()
-                .map(|layout| layout.layout)
-        })
-        .unwrap_or_else(Layout::new::<u8>);
-    allocator_api2::alloc::handle_alloc_error(layout)
-}
 
 /// Drops every level's live values, backing [`arena::ArenaDropGuard`]'s
 /// panic-safe rollback in `resize`/`clone`.
@@ -1624,8 +1125,11 @@ where
         alloc: A,
     ) -> Result<Self, TryReserveError> {
         let schedule_room = ProbeScheduleRoom::try_for_levels(geometry.level_capacities.len())?;
-        let (arena, levels, membership) =
-            try_alloc_elastic_arena(&geometry.level_capacities, reserve_fraction, &alloc)?;
+        let (arena, levels, membership) = geometry::try_alloc_elastic_arena(
+            &geometry.level_capacities,
+            reserve_fraction,
+            &alloc,
+        )?;
 
         let settled_limit = settled_limit(
             &levels,
@@ -1648,7 +1152,7 @@ where
             hash_builder,
             alloc,
             metadata_scale: MetadataPlace::scale(membership.words),
-            metadata_words: metadata_words(&arena, membership),
+            metadata_words: geometry::metadata_words(&arena, membership),
             arena,
             epoch: EpochState::initial(),
             probe_high_water: empty_high_water(settled_limit),
@@ -1672,8 +1176,9 @@ where
     ) -> Self {
         let geometry = ElasticGeometry::for_insert_budget(capacity, reserve_fraction)
             .expect("capacity overflow");
-        Self::try_from_geometry(&geometry, reserve_fraction, hash_builder, alloc)
-            .unwrap_or_else(|_| handle_elastic_alloc_error::<K, V>(&geometry.level_capacities))
+        Self::try_from_geometry(&geometry, reserve_fraction, hash_builder, alloc).unwrap_or_else(
+            |_| geometry::handle_elastic_alloc_error::<K, V>(&geometry.level_capacities),
+        )
     }
 
     /// Fallible full constructor using an exact dyadic reserve.
@@ -1767,7 +1272,7 @@ where
     fn clear_membership(&mut self) {
         // SAFETY: `self.membership` was laid out together with `self.arena`.
         unsafe {
-            reset_metadata(self.membership, self.arena.as_ptr());
+            geometry::reset_metadata(self.membership, self.arena.as_ptr());
         }
         self.rearm_deletes();
     }
@@ -2929,9 +2434,12 @@ where
         let hash_builder = self.hash_builder.clone();
         let alloc = self.alloc.clone();
         let level_capacities = PlanBuffer::from_iter(self.levels.iter().map(ArenaSlots::capacity));
-        let (arena, levels, membership) =
-            try_alloc_elastic_arena(&level_capacities, self.reserve_fraction, &self.alloc)
-                .unwrap_or_else(|_| handle_elastic_alloc_error::<K, V>(&level_capacities));
+        let (arena, levels, membership) = geometry::try_alloc_elastic_arena(
+            &level_capacities,
+            self.reserve_fraction,
+            &self.alloc,
+        )
+        .unwrap_or_else(|_| geometry::handle_elastic_alloc_error::<K, V>(&level_capacities));
 
         // If a user `K::clone` / `V::clone` panics, the guard drops the
         // already-cloned values and frees the arena; see `ArenaDropGuard`.
@@ -2959,7 +2467,7 @@ where
             hash_builder,
             alloc,
             metadata_scale: MetadataPlace::scale(membership.words),
-            metadata_words: metadata_words(&arena, membership),
+            metadata_words: geometry::metadata_words(&arena, membership),
             arena,
             epoch: self.epoch,
             probe_high_water: self.probe_high_water,
@@ -3217,7 +2725,7 @@ where
         let geometry = ElasticGeometry::for_slots(new_capacity, self.reserve_fraction)
             .expect("capacity overflow");
         if self.try_resize_to(&geometry, transition).is_err() {
-            handle_elastic_alloc_error::<K, V>(&geometry.level_capacities);
+            geometry::handle_elastic_alloc_error::<K, V>(&geometry.level_capacities);
         }
     }
 
@@ -3231,7 +2739,7 @@ where
         transition: EpochTransition,
     ) -> Result<(), TryReserveError> {
         let schedule_room = ProbeScheduleRoom::try_for_levels(geometry.level_capacities.len())?;
-        let (arena, levels, membership) = try_alloc_elastic_arena(
+        let (arena, levels, membership) = geometry::try_alloc_elastic_arena(
             &geometry.level_capacities,
             self.reserve_fraction,
             &self.alloc,
@@ -3257,7 +2765,7 @@ where
                     membership::refresh_deletes(geometry.max_insertions),
                 ),
                 metadata_scale: MetadataPlace::scale(membership.words),
-                metadata_words: metadata_words(&arena, membership),
+                metadata_words: geometry::metadata_words(&arena, membership),
                 arena,
                 probe_high_water: empty_high_water(settled_limit),
                 scheduled_levels: 0,
@@ -3931,7 +3439,7 @@ impl<K, V> ElasticGeneration<K, V> {
             max_insertions: 0,
             scheduler: BatchScheduler::new(&[], settled_limit, membership::refresh_deletes(0)),
             metadata_scale: MetadataPlace::scale(membership.words),
-            metadata_words: metadata_words(&arena, membership),
+            metadata_words: geometry::metadata_words(&arena, membership),
             arena,
             probe_high_water: empty_high_water(settled_limit),
             scheduled_levels: 0,

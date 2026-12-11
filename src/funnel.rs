@@ -5,8 +5,6 @@ use core::marker::PhantomData;
 use core::mem::{self, MaybeUninit};
 use core::ptr::{self, NonNull};
 
-use alloc::boxed::Box;
-use alloc::vec::Vec;
 use allocator_api2::alloc::{Allocator, Global, Layout};
 use equivalent::Equivalent;
 
@@ -14,12 +12,7 @@ use crate::ReserveFraction;
 use crate::capacity;
 use crate::epoch::{EpochSnapshot, EpochState, EpochTransition};
 use crate::error::{TryBuildError, TryReserveError};
-use crate::exact::geometry::{self, PaperConfig};
-use crate::exact::probe::{
-    self, FUNNEL_SPECIAL_FALLBACK_A_BASE, FUNNEL_SPECIAL_FALLBACK_B_BASE,
-    FUNNEL_SPECIAL_PRIMARY_BASE, FunnelPrf, PreparedFastFunnelDomainProbe, PreparedFastFunnelProbe,
-    PreparedProbeRange,
-};
+use crate::exact::probe::{self, FunnelPrf, PreparedFastFunnelProbe};
 use crate::hasher::DefaultHashBuilder;
 use crate::membership::{self, MembershipRegion};
 use crate::raw::arena::{self, Arena, ArenaSlots, SlotEntry};
@@ -31,6 +24,15 @@ use crate::raw::prefetch;
 use crate::raw::rebuild::{self, Rebuildable};
 use crate::raw::simd;
 use crate::{macros, map};
+
+mod filter;
+mod shape;
+
+use filter::{
+    FilterTail, FilterUnit, MembershipGate, MembershipSlot, OVERFLOW_LEVEL, OVERFLOW_LEVEL_BIT,
+    SHALLOWEST_LEVEL, UNIT_BIN_BITS, WideLevelBin,
+};
+use shape::{FunnelShape, LevelShape};
 
 /// Initial probe seed; each placement-recovery rebuild advances it by
 /// [`FUNNEL_RESEED_STEP`].
@@ -132,63 +134,6 @@ unsafe fn take_next_in_storage<K, V>(
 /// [`WideLevelBin`] can have, which is never zero. A level-bin bit's count is
 /// its level's index.
 const HEAD_ENTRIES: usize = u32::BITS as usize;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct LevelShape {
-    /// See [`FunnelPrf::ordinary_multiplier`].
-    multiplier: u64,
-    buckets: usize,
-    offset: usize,
-}
-
-#[derive(Clone, Debug)]
-struct FunnelShape {
-    max_insertions: usize,
-    beta: usize,
-    n: usize,
-    levels: Box<[LevelShape]>,
-    loglog_ceiling: usize,
-    primary_offset: usize,
-    primary_range: PreparedProbeRange,
-    fallback_offset: usize,
-    fallback_bucket_width: usize,
-    fallback_bucket_range: PreparedProbeRange,
-    /// Slots of the storage, padding lanes included; `n` counts the rest.
-    slots: usize,
-}
-
-// An ordinary level stores the head group of each bucket, one after another,
-// then the tail of each. A bucket's head group is a whole group holding its
-// first lanes, so the group of bucket `b` is group `b` of its level; a
-// bucket no wider than a group pads its head group with lanes that hold
-// `CTRL_PADDING` and no entry, and has no tail. The tail holds the lanes
-// past the first group's worth, packed, so a level has no padding past its
-// head groups.
-impl FunnelShape {
-    /// The lanes of an ordinary bucket that its head group holds.
-    #[inline]
-    fn head_width(&self) -> usize {
-        self.beta.min(GROUP_SIZE)
-    }
-
-    /// The lanes of an ordinary bucket past its head group.
-    #[inline]
-    fn tail_width(&self) -> usize {
-        self.beta - self.head_width()
-    }
-
-    /// The first slot of bucket `bucket`'s head group in `level`.
-    #[inline]
-    fn head_start(level: &LevelShape, bucket: usize) -> usize {
-        level.offset + bucket * GROUP_SIZE
-    }
-
-    /// The first slot of bucket `bucket`'s tail in `level`.
-    #[inline]
-    fn tail_start(&self, level: &LevelShape, bucket: usize) -> usize {
-        level.offset + level.buckets * GROUP_SIZE + bucket * self.tail_width()
-    }
-}
 
 /// One level as the first-match lookup and the head placement read it: its
 /// draw, and where its buckets start in the control and entry arrays, so
@@ -319,270 +264,6 @@ fn write_head_levels<T>(
     }
 }
 
-impl FunnelShape {
-    fn empty() -> Self {
-        Self {
-            n: 0,
-            max_insertions: 0,
-            levels: Box::new([]),
-            beta: 0,
-            loglog_ceiling: 0,
-            primary_offset: 0,
-            primary_range: PreparedProbeRange::empty(),
-            fallback_offset: 0,
-            fallback_bucket_width: 0,
-            fallback_bucket_range: PreparedProbeRange::empty(),
-            slots: 0,
-        }
-    }
-
-    /// Whether the head placement places in this shape: one with slots
-    /// whose buckets have no tail, so a bucket's head group is all of it.
-    #[inline]
-    fn places_through_head(&self) -> bool {
-        self.n != 0 && self.tail_width() == 0
-    }
-
-    /// The slot bits of a group mask that are lanes of a bucket the head
-    /// placement places in, the rest being its padding. None in a shape it
-    /// does not place in.
-    fn head_lanes(&self) -> u64 {
-        if !self.places_through_head() {
-            return 0;
-        }
-        low_lanes(self.beta)
-    }
-
-    /// Entries a table may place through its head.
-    fn head_insertions(&self) -> usize {
-        if self.places_through_head() {
-            self.max_insertions
-        } else {
-            0
-        }
-    }
-
-    #[inline]
-    fn encode_logical_probe(&self, logical_probe: usize) -> u8 {
-        debug_assert!(logical_probe < self.loglog_ceiling);
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "shape construction validates the counter lane"
-        )]
-        {
-            logical_probe as u8
-        }
-    }
-
-    #[inline]
-    fn sample(
-        prepared: &PreparedFastFunnelDomainProbe,
-        logical_probe: u8,
-        range: PreparedProbeRange,
-    ) -> Option<usize> {
-        probe::unbiased_prepared_funnel_probe_index_in_range(
-            prepared,
-            logical_probe,
-            range,
-            probe::RANGE_WORD_CAP,
-        )
-        .ok()
-        .map(|probe| probe.index)
-    }
-
-    /// Visits primary probes, then alternating fallback bucket slots. The visitor
-    /// continues on `None`, accepts on `Some(true)`, and stops on `Some(false)`.
-    /// Every visited slot lies inside the primary or fallback array.
-    #[inline]
-    fn find_special_slot(
-        &self,
-        probe: PreparedFastFunnelProbe,
-        mut inspect: impl FnMut(usize) -> Option<bool>,
-    ) -> Option<usize> {
-        let primary_probe = probe.prepare_counter_base(FUNNEL_SPECIAL_PRIMARY_BASE);
-        for logical_probe in 0..self.loglog_ceiling {
-            let local = Self::sample(
-                &primary_probe,
-                self.encode_logical_probe(logical_probe),
-                self.primary_range,
-            )?;
-            let slot = self.primary_offset + local;
-            if let Some(found) = inspect(slot) {
-                return found.then_some(slot);
-            }
-        }
-
-        let first_probe = probe.prepare_counter_base(FUNNEL_SPECIAL_FALLBACK_A_BASE);
-        let first_bucket = Self::sample(&first_probe, 0, self.fallback_bucket_range)?;
-        let second_probe = probe.prepare_counter_base(FUNNEL_SPECIAL_FALLBACK_B_BASE);
-        let second_bucket = Self::sample(&second_probe, 0, self.fallback_bucket_range)?;
-        for slot_in_bucket in 0..self.fallback_bucket_width {
-            for bucket in [first_bucket, second_bucket] {
-                let slot =
-                    self.fallback_offset + bucket * self.fallback_bucket_width + slot_in_bucket;
-                if let Some(found) = inspect(slot) {
-                    return found.then_some(slot);
-                }
-            }
-        }
-        None
-    }
-
-    fn from_slots(n: usize, reserve: ReserveFraction) -> Result<Self, TryReserveError> {
-        Self::try_from_slots(n, reserve).map_err(TryReserveError::from)
-    }
-
-    /// Writes [`CTRL_PADDING`] to the padding lanes of every ordinary bucket
-    /// and EMPTY to its other lanes.
-    ///
-    /// # Safety
-    ///
-    /// `ctrl_ptr` must be writable for `self.slots` bytes, none of them the
-    /// control of an initialized entry.
-    unsafe fn reset_ordinary_controls(&self, ctrl_ptr: *mut u8) {
-        if self.beta >= GROUP_SIZE {
-            return;
-        }
-        let mut bucket = [CTRL_EMPTY; GROUP_SIZE];
-        bucket[self.beta..].fill(CTRL_PADDING);
-        for start in (0..self.primary_offset).step_by(GROUP_SIZE) {
-            // SAFETY: a bucket narrower than a group is its head group, so
-            // the ordinary levels are whole groups below `primary_offset`,
-            // itself at most `slots`.
-            unsafe { ctrl_ptr.add(start).cast::<[u8; GROUP_SIZE]>().write(bucket) };
-        }
-    }
-
-    fn try_from_slots(n: usize, reserve: ReserveFraction) -> Result<Self, ShapeError> {
-        if n == 0 {
-            return Ok(Self::empty());
-        }
-        let config = PaperConfig::new(n, reserve.exponent()).map_err(|_| ShapeError::Infeasible)?;
-        let plan = config.funnel_plan().map_err(|_| ShapeError::Infeasible)?;
-        // A bucket's lanes, or its head group if that holds more.
-        let bucket_slots = plan.beta().max(GROUP_SIZE);
-        let mut offset = 0_usize;
-        let mut unpadded = 0_usize;
-        let mut levels = Vec::new();
-        levels
-            .try_reserve_exact(plan.alpha())
-            .map_err(|_| ShapeError::Alloc)?;
-        for (level_index, bucket_count) in plan.ordinary_bucket_counts().enumerate() {
-            // A draw from no buckets would still name bucket zero.
-            if bucket_count == 0 {
-                return Err(ShapeError::Infeasible);
-            }
-            levels.push(LevelShape {
-                multiplier: FunnelPrf::ordinary_multiplier(level_index as u64)
-                    .ok_or(ShapeError::Infeasible)?,
-                buckets: bucket_count,
-                offset,
-            });
-            offset = offset
-                .checked_add(
-                    bucket_count
-                        .checked_mul(bucket_slots)
-                        .ok_or(ShapeError::Oversize)?,
-                )
-                .ok_or(ShapeError::Oversize)?;
-            // No overflow: at most the padded count above.
-            unpadded += bucket_count * plan.beta();
-        }
-        // The head placement walks its levels unchecked.
-        if levels.len() <= OVERFLOW_LEVEL {
-            return Err(ShapeError::Infeasible);
-        }
-        let primary_offset = offset;
-        let primary_len = plan.special_primary_len();
-        let primary_range =
-            PreparedProbeRange::new(primary_len).map_err(|_| ShapeError::Infeasible)?;
-        let fallback_offset = primary_offset
-            .checked_add(primary_len)
-            .ok_or(ShapeError::Oversize)?;
-        let fallback_len = plan.special_fallback_len();
-        let slots = fallback_offset
-            .checked_add(fallback_len)
-            .ok_or(ShapeError::Oversize)?;
-        if slots - (offset - unpadded) != n {
-            return Err(ShapeError::Infeasible);
-        }
-        let loglog_ceiling =
-            u8::try_from(plan.loglog_ceiling()).map_err(|_| ShapeError::Infeasible)?;
-        Ok(Self {
-            n,
-            max_insertions: config.max_insertions(),
-            levels: levels.into_boxed_slice(),
-            beta: plan.beta(),
-            loglog_ceiling: usize::from(loglog_ceiling),
-            primary_offset,
-            primary_range,
-            fallback_offset,
-            fallback_bucket_width: plan.fallback_bucket_width(),
-            fallback_bucket_range: PreparedProbeRange::new(plan.fallback_bucket_count())
-                .map_err(|_| ShapeError::Infeasible)?,
-            slots,
-        })
-    }
-
-    fn for_insert_budget(
-        requested: usize,
-        reserve: ReserveFraction,
-    ) -> Result<Self, TryReserveError> {
-        if requested == 0 {
-            return Ok(Self::empty());
-        }
-        let d = reserve.exponent();
-        if !(geometry::MIN_FUNNEL_RESERVE_EXPONENT..usize::BITS).contains(&d) {
-            return Err(TryReserveError::CapacityOverflow);
-        }
-        let mut n = capacity::exact_capacity_for(requested, reserve)
-            .ok_or(TryReserveError::CapacityOverflow)?
-            .max(2);
-
-        let alpha = usize::try_from(u128::from(d) * 4 + 10)
-            .map_err(|_| TryReserveError::CapacityOverflow)?;
-        let beta =
-            usize::try_from(u128::from(d) * 2).map_err(|_| TryReserveError::CapacityOverflow)?;
-        n = n.max(
-            alpha
-                .checked_mul(beta)
-                .and_then(|value| value.checked_add(2))
-                .ok_or(TryReserveError::CapacityOverflow)?,
-        );
-
-        n = geometry::funnel_minimum_slots(d, n).ok_or(TryReserveError::CapacityOverflow)?;
-        loop {
-            match Self::try_from_slots(n, reserve) {
-                Ok(shape) if shape.max_insertions >= requested => return Ok(shape),
-                Ok(_) | Err(ShapeError::Infeasible) => {}
-                // More slots only pad to more, and no table that large can
-                // be allocated, so a larger `n` is not worth trying.
-                Err(error) => return Err(error.into()),
-            }
-            n = n.checked_add(1).ok_or(TryReserveError::CapacityOverflow)?;
-        }
-    }
-}
-
-/// Why a slot count has no [`FunnelShape`].
-enum ShapeError {
-    /// The paper's geometry does not come out at exactly this many slots;
-    /// another count may.
-    Infeasible,
-    /// The padded buckets need more slots than can be counted.
-    Oversize,
-    Alloc,
-}
-
-impl From<ShapeError> for TryReserveError {
-    fn from(error: ShapeError) -> Self {
-        match error {
-            ShapeError::Infeasible | ShapeError::Oversize => Self::CapacityOverflow,
-            ShapeError::Alloc => Self::AllocError,
-        }
-    }
-}
-
 /// Control byte of a bucket's padding lanes. It is free, so no scan takes it
 /// for an entry, and it is not EMPTY, so the EMPTY controls of a bucket's
 /// group are lanes of the bucket.
@@ -638,193 +319,12 @@ impl<T> arena::RegionSet for FlatStorage<T> {
     }
 }
 
-/// Level-bin bit shared by every ordinary level from this index on and by both
-/// special arrays: the lowest bit. Shallower levels each own a bit above it,
-/// level zero the highest, so the leading zeros of a bin count up to its
-/// shallowest recorded level.
-const OVERFLOW_LEVEL: usize = u16::BITS as usize - 1;
-// Every plan has a level for each bit above the shared one, so a walk over
-// those levels meets no absent head entry; `FunnelShape::try_from_slots`
-// holds each shape to it.
-const _: () = assert!(geometry::MIN_FUNNEL_LEVELS > OVERFLOW_LEVEL);
-const OVERFLOW_LEVEL_BIT: u16 = 1;
-
-/// Level-bin bit of ordinary level `level`.
-#[inline]
-fn level_bit_of(level: usize) -> u16 {
-    if level < OVERFLOW_LEVEL {
-        (1 << OVERFLOW_LEVEL) >> level
-    } else {
-        OVERFLOW_LEVEL_BIT
-    }
-}
-
-/// Bit of level zero in [`recorded_head_levels`].
-const SHALLOWEST_LEVEL: u32 = 1 << (u32::BITS - 1);
-
-/// The levels below `OVERFLOW_LEVEL` that a level bin records, level zero in
-/// the top bit, so the leading zeros of a non-empty set are the index of its
-/// shallowest level.
-#[inline]
-fn recorded_head_levels(levels: u16) -> u32 {
-    u32::from(levels & !OVERFLOW_LEVEL_BIT) << (u32::BITS - u16::BITS)
-}
-
-/// A filter unit: membership bits in its low half, the key's level bin in
-/// its high half.
-type FilterUnit = u32;
-
-/// Membership bits of a filter unit, its low half.
-const MEMBERSHIP_BITS: u32 = FilterUnit::BITS - u16::BITS;
-
-/// The key's bit of a filter unit's membership half, from the low bits of
-/// the hash; the unit index draws on the high half.
-#[inline]
-const fn membership_bit(key_hash: u64) -> u32 {
-    #[allow(clippy::cast_possible_truncation)]
-    {
-        1 << (key_hash as u32 & (MEMBERSHIP_BITS - 1))
-    }
-}
-
-/// One key's filter location: which unit, and which membership bit of it.
-/// Computed once per operation and carried to the record step, so placement
-/// never re-derives it.
-#[derive(Clone, Copy)]
-struct MembershipSlot {
-    index: usize,
-    bits: u32,
-}
-
-use level_bin::WideLevelBin;
-
-mod level_bin {
-    use core::num::NonZeroU32;
-
-    use super::{FilterUnit, unit_records};
-
-    /// A filter unit that records a key, as loaded: its level bin in the top
-    /// half, where the leading zeros of the unit are the index of the bin's
-    /// shallowest level, and its membership bits below. The first-match walk
-    /// steps the head by those counts; the head has an entry for every count
-    /// a unit that is not zero can have.
-    #[derive(Clone, Copy)]
-    pub(super) struct WideLevelBin(NonZeroU32);
-
-    impl WideLevelBin {
-        /// `unit` if it holds a membership bit of `bits`. Such a unit is not
-        /// zero, and every insert that sets a membership bit records a level
-        /// with it, so its bin is not empty either.
-        #[inline]
-        pub(super) const fn of_recording_unit(unit: FilterUnit, bits: u32) -> Option<Self> {
-            if unit_records(unit, bits) {
-                // SAFETY: a unit with a set bit is not zero.
-                Some(Self(unsafe { NonZeroU32::new_unchecked(unit) }))
-            } else {
-                None
-            }
-        }
-
-        #[inline]
-        pub(super) fn get(self) -> u32 {
-            self.0.get()
-        }
-    }
-}
-
-/// A loaded filter unit paired with the key's bit, split from the test so the
-/// load can be issued before the work that hides its latency. An absent tail
-/// yields a gate that never passes, matching an empty table. It omits the
-/// unit index: a lookup never records, and carrying it costs the miss path on
-/// every call.
-#[derive(Clone, Copy)]
-struct MembershipGate {
-    unit: FilterUnit,
-    bits: u32,
-}
-
-impl MembershipGate {
-    /// `false` proves no insert ever recorded this key.
-    #[cfg(test)]
-    #[inline]
-    const fn passes(self) -> bool {
-        unit_records(self.unit, self.bits)
-    }
-
-    /// The unit as the first-match walk reads it, if it passes.
-    #[inline]
-    const fn recorded(self) -> Option<WideLevelBin> {
-        WideLevelBin::of_recording_unit(self.unit, self.bits)
-    }
-
-    /// The unit's level bin: a set bit marks a level some key sharing the
-    /// unit was recorded at.
-    #[inline]
-    const fn levels(self) -> u16 {
-        unit_levels(self.unit)
-    }
-}
-
-/// Whether a filter unit's membership half holds the bit `bits`.
-#[inline]
-const fn unit_records(unit: FilterUnit, bits: u32) -> bool {
-    unit & bits != 0
-}
-
-/// The level bin of a filter unit.
-#[inline]
-#[allow(clippy::cast_possible_truncation)]
-const fn unit_levels(unit: FilterUnit) -> u16 {
-    (unit >> MEMBERSHIP_BITS) as u16
-}
-
-/// The bits of a filter unit that hold its level bin, in their place.
-const UNIT_BIN_BITS: FilterUnit = !((1 << MEMBERSHIP_BITS) - 1);
-
-/// A membership bit and a level bin, each in its half of a filter unit.
-#[inline]
-const fn unit_of(bits: u32, levels: u16) -> FilterUnit {
-    bits | (levels as FilterUnit) << MEMBERSHIP_BITS
-}
-
 /// Where each region of one Funnel epoch's arena lives.
 struct FunnelLayout {
     layout: Layout,
     data_offset: usize,
     control_bytes: usize,
     membership: MembershipRegion,
-}
-
-/// A table's filter tail: where it sits in the arena, and its base address.
-#[derive(Clone, Copy)]
-struct FilterTail {
-    region: MembershipRegion,
-    /// The gate is a lookup's first dependent load, so its base is cached
-    /// rather than rebuilt from the arena base and region offset. An empty
-    /// region points at [`NO_FILTER_UNIT`], which rejects every key, so the
-    /// gate needs no emptiness test; nothing writes through that pointer.
-    ///
-    /// A unit holds a membership half and one level bin, so one load at a
-    /// scaled index off the base reads both.
-    base: *mut FilterUnit,
-}
-
-/// The filter unit an empty table's gate reads: nothing recorded.
-static NO_FILTER_UNIT: FilterUnit = 0;
-
-impl FilterTail {
-    /// # Safety
-    ///
-    /// `region` must have been laid out for the arena at `arena_base`.
-    unsafe fn new(region: MembershipRegion, arena_base: *mut u8) -> Self {
-        let base = if region.words == 0 {
-            (&raw const NO_FILTER_UNIT).cast_mut()
-        } else {
-            // SAFETY: the caller's contract is `ptr`'s.
-            unsafe { region.ptr::<FilterUnit>(arena_base) }
-        };
-        Self { region, base }
-    }
 }
 
 /// An arena with the storage laid out in it and the filter tail.
@@ -1473,7 +973,7 @@ where
     where
         Q: Equivalent<K> + ?Sized,
     {
-        let mut ordinary = recorded_head_levels(levels);
+        let mut ordinary = filter::recorded_head_levels(levels);
         while ordinary != 0 {
             let index = ordinary.leading_zeros();
             ordinary ^= SHALLOWEST_LEVEL >> index;
@@ -1745,7 +1245,7 @@ where
     {
         let shape = &self.shape;
         if shape.tail_width() != 0 {
-            let mut ordinary = recorded_head_levels(levels);
+            let mut ordinary = filter::recorded_head_levels(levels);
             while ordinary != 0 {
                 let index = ordinary.leading_zeros();
                 ordinary ^= SHALLOWEST_LEVEL >> index;
@@ -1855,7 +1355,7 @@ where
             if let Some(slot) = free {
                 return Some(Vacancy {
                     slot,
-                    level_bit: level_bit_of(index),
+                    level_bit: filter::level_bit_of(index),
                 });
             }
         }
@@ -1913,7 +1413,7 @@ where
                 lane: unsafe { level.ctrl.add(slot) },
                 // SAFETY: as above.
                 entry: unsafe { level.entry(slot) },
-                level_bit: level_bit_of(index),
+                level_bit: filter::level_bit_of(index),
             }
         })
     }
@@ -1957,7 +1457,7 @@ where
     fn membership_slot(&self, key_hash: u64) -> MembershipSlot {
         MembershipSlot {
             index: membership::word(key_hash, self.membership.region.words),
-            bits: membership_bit(key_hash),
+            bits: filter::membership_bit(key_hash),
         }
     }
 
@@ -1997,7 +1497,7 @@ where
         // Level zero starts at slot zero, so the later levels starting at or
         // before `slot` count up to its level. Most entries sit in the first
         // few levels, so the walk is short.
-        level_bit_of(
+        filter::level_bit_of(
             levels
                 .iter()
                 .skip(1)
@@ -2027,7 +1527,8 @@ where
             // SAFETY: as in `membership_gate`; `&mut self` makes the borrow
             // exclusive.
             unsafe {
-                *self.membership_ptr().add(membership.index) |= unit_of(membership.bits, level_bit);
+                *self.membership_ptr().add(membership.index) |=
+                    filter::unit_of(membership.bits, level_bit);
             }
         }
     }
@@ -2082,7 +1583,7 @@ where
         self.clear_membership();
         let mut hashes = hashes.into_iter();
         for (bin, entries) in bin_entries.into_iter().enumerate() {
-            let level_bit = level_bit_of(bin);
+            let level_bit = filter::level_bit_of(bin);
             for hash in hashes.by_ref().take(entries) {
                 self.record_membership(self.membership_slot(hash), level_bit);
             }
@@ -2492,7 +1993,7 @@ where
         debug_assert_eq!(head_left, self.head_left);
         // SAFETY: `recorded` is this key's filter unit, and `&mut self`
         // makes the access exclusive.
-        unsafe { *recorded = unit | unit_of(membership.bits, vacancy.level_bit) };
+        unsafe { *recorded = unit | filter::unit_of(membership.bits, vacancy.level_bit) };
         self.head_left = head_left - 1;
         // SAFETY: the vacancy is a lane of the storage. Its control is the
         // last store: after the entry it names, and where the per-level
@@ -2517,7 +2018,7 @@ where
         index: usize,
         unit: FilterUnit,
     ) -> Option<V> {
-        if let Some(levels) = WideLevelBin::of_recording_unit(unit, membership_bit(hash)) {
+        if let Some(levels) = WideLevelBin::of_recording_unit(unit, filter::membership_bit(hash)) {
             match self.first_match(&key, self.prf.prepare(hash), levels) {
                 Ok(found) => {
                     let mut entry = found.entry;
@@ -2555,7 +2056,7 @@ where
     ) -> Option<V> {
         let membership = MembershipSlot {
             index,
-            bits: membership_bit(hash),
+            bits: filter::membership_bit(hash),
         };
         if self.head_left == 0 {
             self.reopen_head();
@@ -3089,7 +2590,7 @@ where
         let membership = self.membership_slot(hash);
         // SAFETY: as in `membership_gate_at`.
         let unit = unsafe { *self.membership_ptr().add(membership.index) };
-        if !unit_records(unit, membership.bits) {
+        if !filter::unit_records(unit, membership.bits) {
             let probe = self.prf.prepare(hash);
             // SAFETY: slot and unit were read just above, with no write
             // since.

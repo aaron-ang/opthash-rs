@@ -5,8 +5,13 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use alloc::sync::Arc;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use super::filter::MEMBERSHIP_BITS;
 use super::*;
-use crate::exact::probe::{self, ProbeDomain};
+use crate::exact::geometry::{self, PaperConfig};
+use crate::exact::probe::{
+    self, FUNNEL_SPECIAL_FALLBACK_A_BASE, FUNNEL_SPECIAL_FALLBACK_B_BASE,
+    FUNNEL_SPECIAL_PRIMARY_BASE, ProbeDomain,
+};
 use crate::exact::reference::{ScalarFunnel, ScalarFunnelInsert, ScalarFunnelLocation};
 use crate::map::TableBackend;
 use crate::test_support::{
@@ -501,7 +506,7 @@ fn refresh_membership_rebuilds_the_recorded_filter() {
         let recorded = filter_tail(&table);
         bins |= recorded
             .iter()
-            .fold(0, |bins, unit| bins | unit_levels(*unit));
+            .fold(0, |bins, unit| bins | filter::unit_levels(*unit));
         table.clear_membership();
         table.refresh_membership();
         assert_eq!(filter_tail(&table), recorded, "n {n} d {d}");
@@ -1000,7 +1005,7 @@ fn lookup_finds_a_key_placed_outside_its_funnel_in_a_recorded_level() {
                 own != bucket && control::is_free(unsafe { table.storage.control_at(slot) })
             })
             .unwrap();
-        assert_eq!(table.vacancy_at(slot).level_bit, level_bit_of(0));
+        assert_eq!(table.vacancy_at(slot).level_bit, filter::level_bit_of(0));
         plant(&mut table, slot, key, index);
     }
     assert!(table.exceptional_placement);
@@ -1108,8 +1113,9 @@ fn assert_matches_model(
     let every_level = if table.shape.n == 0 {
         0
     } else {
-        (0..table.shape.levels.len())
-            .fold(OVERFLOW_LEVEL_BIT, |bits, level| bits | level_bit_of(level))
+        (0..table.shape.levels.len()).fold(OVERFLOW_LEVEL_BIT, |bits, level| {
+            bits | filter::level_bit_of(level)
+        })
     };
     let overflow_start = table
         .shape
@@ -1640,8 +1646,8 @@ fn smallest_shapes_agree_with_a_model_map_through_every_transition() {
 fn a_wide_bin_leads_with_the_index_of_its_shallowest_level() {
     let lead = |levels: u16| {
         let leads = [1, 1 << (MEMBERSHIP_BITS - 1), (1 << MEMBERSHIP_BITS) - 1].map(|bits| {
-            let unit = unit_of(bits, levels);
-            assert_eq!(unit_levels(unit), levels);
+            let unit = filter::unit_of(bits, levels);
+            assert_eq!(filter::unit_levels(unit), levels);
             WideLevelBin::of_recording_unit(unit, bits)
                 .unwrap()
                 .get()
@@ -1651,14 +1657,17 @@ fn a_wide_bin_leads_with_the_index_of_its_shallowest_level() {
         leads[0]
     };
     for level in 0..OVERFLOW_LEVEL {
-        assert_eq!(lead(level_bit_of(level)), level);
-        assert_eq!(lead(level_bit_of(level) | OVERFLOW_LEVEL_BIT), level);
+        assert_eq!(lead(filter::level_bit_of(level)), level);
+        assert_eq!(
+            lead(filter::level_bit_of(level) | OVERFLOW_LEVEL_BIT),
+            level
+        );
     }
     assert_eq!(lead(OVERFLOW_LEVEL_BIT), OVERFLOW_LEVEL);
-    assert!(WideLevelBin::of_recording_unit(unit_of(0, u16::MAX), 1).is_none());
-    assert!(WideLevelBin::of_recording_unit(unit_of(1, u16::MAX), 2).is_none());
+    assert!(WideLevelBin::of_recording_unit(filter::unit_of(0, u16::MAX), 1).is_none());
+    assert!(WideLevelBin::of_recording_unit(filter::unit_of(1, u16::MAX), 2).is_none());
     for bits in [1, (1 << MEMBERSHIP_BITS) - 1] {
-        let lead = WideLevelBin::of_recording_unit(unit_of(bits, 0), bits)
+        let lead = WideLevelBin::of_recording_unit(filter::unit_of(bits, 0), bits)
             .unwrap()
             .get()
             .leading_zeros() as usize;
@@ -2122,8 +2131,9 @@ fn lookup_walk_matches_the_ordered_walk_hits() {
     check_full_then_tombstoned(|table, live, label| {
         // Every bit `level_bit` can record for this shape; a bit past the
         // last level would index out of bounds.
-        let every_level = (0..table.shape.levels.len())
-            .fold(OVERFLOW_LEVEL_BIT, |mask, level| mask | level_bit_of(level));
+        let every_level = (0..table.shape.levels.len()).fold(OVERFLOW_LEVEL_BIT, |mask, level| {
+            mask | filter::level_bit_of(level)
+        });
         for key in 0..live + 4_096 {
             let hash = table.hash_builder.hash_one(key);
             let fingerprint = table.prf.prepare(hash).fingerprint();
@@ -2522,7 +2532,11 @@ fn level_bits_follow_slot_levels_into_the_special_arrays() {
             .map_or(table.shape.primary_offset, |next| next.offset)
             - 1;
         for slot in [level.offset, last] {
-            assert_eq!(table.level_bit(slot), level_bit_of(index), "level {index}");
+            assert_eq!(
+                table.level_bit(slot),
+                filter::level_bit_of(index),
+                "level {index}"
+            );
         }
     }
     for slot in [
@@ -3223,8 +3237,8 @@ fn first_match_lookup_agrees_with_the_ordered_walk_whenever_it_answers() {
                 // entry, whatever the membership bits; neither finds
                 // anything.
                 let ends_on = |levels: u16, bits: u32| {
-                    let unit =
-                        WideLevelBin::of_recording_unit(unit_of(bits, levels), bits).unwrap();
+                    let unit = WideLevelBin::of_recording_unit(filter::unit_of(bits, levels), bits)
+                        .unwrap();
                     table
                         .first_match(&key, probe, unit)
                         .map(|found| table.slot_of(found.lane))

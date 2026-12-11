@@ -6,6 +6,9 @@ use core::num::{NonZeroU32, NonZeroU64, NonZeroU128, NonZeroUsize};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use alloc::vec::Vec;
+
+use crate::exact::geometry::PaperConfig;
 use crate::exact::reference::{ScalarElastic, ScalarElasticLimits};
 use crate::map::TableBackend;
 use crate::test_support::{
@@ -653,7 +656,8 @@ fn level_counters_sit_ahead_of_their_control_bytes_without_overlap() {
                 Global,
             );
         let layout =
-            elastic_arena_layout::<u64, u64>(table.total_slots, table.levels.len()).unwrap();
+            geometry::elastic_arena_layout::<u64, u64>(table.total_slots, table.levels.len())
+                .unwrap();
         let base = table.arena.as_ptr().addr();
         let mut control_end = base;
         let mut data_end = base + layout.data_base_off;
@@ -715,7 +719,7 @@ fn elastic_metadata_is_appended_without_moving_control_or_data() {
             let levels = if slots == 0 { 0 } else { 3 };
             let extent = slots + counter_bytes(levels);
             let (base, data_offset) = arena::layout_for_extents::<K, V>(extent, extent).unwrap();
-            let extended = elastic_arena_layout::<K, V>(slots, levels).unwrap();
+            let extended = geometry::elastic_arena_layout::<K, V>(slots, levels).unwrap();
             assert_eq!(extended.data_base_off, data_offset);
             if slots == 0 {
                 assert_eq!(extended.layout.size(), 0);
@@ -743,9 +747,11 @@ fn elastic_metadata_is_appended_without_moving_control_or_data() {
             fixed_hasher(),
             Global,
         );
-    let layout =
-        elastic_arena_layout::<OverAligned, OverAligned>(table.total_slots, table.levels.len())
-            .unwrap();
+    let layout = geometry::elastic_arena_layout::<OverAligned, OverAligned>(
+        table.total_slots,
+        table.levels.len(),
+    )
+    .unwrap();
     assert_eq!(
         table.membership_ptr().addr(),
         // SAFETY: the membership offset lies within the arena layout.
