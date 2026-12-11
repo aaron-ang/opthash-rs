@@ -348,3 +348,32 @@ def test_intersection_update_invalidates_iterators_only_on_change(set_cls):
     s &= [1]
     with pytest.raises(RuntimeError):
         next(it)
+
+
+def _hash_mutation_outcomes(target):
+    """Each single-element operation, with an element whose `__hash__` adds
+    to `target`, as (result or exception type, sorted elements after)."""
+
+    class Grows:
+        def __hash__(self):
+            target.add(f"g{len(target)}")
+            return 7
+
+    ops = [
+        lambda: Grows() in target,
+        lambda: target.add(Grows()),
+        lambda: target.discard(Grows()),
+        lambda: target.remove(Grows()),
+    ]
+    outcomes = []
+    for op in ops:
+        try:
+            result = op()
+        except (KeyError, RuntimeError) as e:
+            result = type(e)
+        outcomes.append((result, sorted(x for x in target if isinstance(x, str))))
+    return outcomes
+
+
+def test_element_hash_mutating_the_set_matches_set(set_cls):
+    assert _hash_mutation_outcomes(set_cls()) == _hash_mutation_outcomes(set())

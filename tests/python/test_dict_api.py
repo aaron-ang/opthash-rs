@@ -317,20 +317,55 @@ def test_update_with_operand_reading_self(m):
     assert dict(m.items()) == dict.fromkeys(expected, 0)
 
 
-def test_key_reading_the_map_during_insert_raises(m):
+def test_key_hash_reading_the_map(m):
+    """Single-key methods hash before borrowing the map, so `__hash__` may
+    read it as with `dict`; a bulk update still hashes under the borrow."""
+
     class Reentrant:
         def __hash__(self):
             list(m.keys())
             return 7
 
     _populate(m, 2)
-    expected = dict(m.items())
     assert m.get(Reentrant()) is None
-    with pytest.raises(RuntimeError, match="borrowed"):
-        m[Reentrant()] = 1
+    m[Reentrant()] = 1
+    assert len(m) == 3
+    expected = dict(m.items())
     with pytest.raises(RuntimeError, match="borrowed"):
         m.update([(Reentrant(), 1)])
     assert dict(m.items()) == expected
+
+
+def _hash_mutation_outcomes(target):
+    """Each single-key operation, with a key whose `__hash__` inserts into
+    `target`, as (result or exception type, sorted keys after)."""
+
+    class Grows:
+        def __hash__(self):
+            target[f"g{len(target)}"] = 0
+            return 7
+
+    ops = [
+        lambda: Grows() in target,
+        lambda: target[Grows()],
+        lambda: target.get(Grows()),
+        lambda: target.__setitem__(Grows(), 1),
+        lambda: target.__delitem__(Grows()),
+        lambda: target.pop(Grows(), None),
+        lambda: target.setdefault(Grows(), 5),
+    ]
+    outcomes = []
+    for op in ops:
+        try:
+            result = op()
+        except (KeyError, RuntimeError) as e:
+            result = type(e)
+        outcomes.append((result, sorted(k for k in target if isinstance(k, str))))
+    return outcomes
+
+
+def test_key_hash_mutating_the_map_matches_dict(m):
+    assert _hash_mutation_outcomes(m) == _hash_mutation_outcomes({})
 
 
 def test_failed_update_after_mutation_invalidates_iterators(m):
@@ -598,3 +633,13 @@ def test_update_with_self(m):
     assert dict(m.items()) == expected
     m.update(m, extra=1)
     assert dict(m.items()) == {**expected, "extra": 1}
+
+
+def test_pop_with_explicit_none_default(m):
+    assert m.pop("missing", None) is None
+    with pytest.raises(KeyError):
+        m.pop("missing")
+    with pytest.raises(TypeError):
+        m.pop("missing", 1, 2)
+    with pytest.raises(TypeError):
+        {}.pop("missing", 1, 2)

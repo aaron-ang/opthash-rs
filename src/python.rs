@@ -11,7 +11,7 @@ use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pyo3::Borrowed;
-use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -914,41 +914,53 @@ macro_rules! define_map_classes {
                 self.inner.capacity()
             }
 
-            fn __contains__(&self, key: &Bound<PyAny>) -> PyResult<bool> {
+            fn __contains__(slf: &Bound<Self>, key: &Bound<PyAny>) -> PyResult<bool> {
                 let probe = ProbeKey::from_bound(key)?;
-                checked(key.py(), || self.inner.contains_key(probe.as_key()))
+                let me = slf.try_borrow()?;
+                checked(key.py(), || me.inner.contains_key(probe.as_key()))
             }
 
-            fn __getitem__(&self, key: &Bound<PyAny>, py: Python) -> PyResult<Py<PyAny>> {
+            fn __getitem__(
+                slf: &Bound<Self>,
+                key: &Bound<PyAny>,
+                py: Python,
+            ) -> PyResult<Py<PyAny>> {
                 let probe = ProbeKey::from_bound(key)?;
-                match checked(py, || self.inner.get(probe.as_key()))? {
+                let me = slf.try_borrow()?;
+                match checked(py, || me.inner.get(probe.as_key()))? {
                     Some(v) => Ok(v.clone_ref(py)),
                     None => Err(missing_key(key)),
                 }
             }
 
-            fn __setitem__(&mut self, key: &Bound<PyAny>, value: &Bound<PyAny>) -> PyResult<()> {
+            fn __setitem__(
+                slf: &Bound<Self>,
+                key: &Bound<PyAny>,
+                value: &Bound<PyAny>,
+            ) -> PyResult<()> {
                 let probe = ProbeKey::from_bound(key)?;
-                let before = self.inner.len();
+                let mut me = slf.try_borrow_mut()?;
+                let before = me.inner.len();
                 map_insert(
-                    &mut self.inner,
+                    &mut me.inner,
                     probe.as_key(),
                     value.clone().unbind(),
                     key.py(),
                 )?;
-                if self.inner.len() == before {
-                    self.value_writes = self.value_writes.wrapping_add(1);
+                if me.inner.len() == before {
+                    me.value_writes = me.value_writes.wrapping_add(1);
                 } else {
-                    self.bump();
+                    me.bump();
                 }
                 Ok(())
             }
 
-            fn __delitem__(&mut self, key: &Bound<PyAny>) -> PyResult<()> {
+            fn __delitem__(slf: &Bound<Self>, key: &Bound<PyAny>) -> PyResult<()> {
                 let probe = ProbeKey::from_bound(key)?;
-                match map_remove(&mut self.inner, probe.as_key(), key.py())? {
+                let mut me = slf.try_borrow_mut()?;
+                match map_remove(&mut me.inner, probe.as_key(), key.py())? {
                     Some(_) => {
-                        self.bump();
+                        me.bump();
                         Ok(())
                     }
                     None => Err(missing_key(key)),
@@ -957,13 +969,14 @@ macro_rules! define_map_classes {
 
             #[pyo3(signature = (key, default = None))]
             fn get(
-                &self,
+                slf: &Bound<Self>,
                 key: &Bound<PyAny>,
                 default: Option<Py<PyAny>>,
                 py: Python,
             ) -> PyResult<Py<PyAny>> {
                 let probe = ProbeKey::from_bound(key)?;
-                Ok(match checked(py, || self.inner.get(probe.as_key()))? {
+                let me = slf.try_borrow()?;
+                Ok(match checked(py, || me.inner.get(probe.as_key()))? {
                     Some(v) => v.clone_ref(py),
                     None => default.unwrap_or_else(|| py.None()),
                 })
@@ -1037,19 +1050,31 @@ macro_rules! define_map_classes {
                 pending.map_or(Ok(()), Err)
             }
 
-            #[pyo3(signature = (key, default = None))]
+            /// `default` is variadic, as in `dict.pop`, so an explicit `None`
+            /// default is told apart from none given.
+            #[pyo3(signature = (key, *default))]
             fn pop(
-                &mut self,
+                slf: &Bound<Self>,
                 key: &Bound<PyAny>,
-                default: Option<Py<PyAny>>,
+                default: &Bound<PyTuple>,
             ) -> PyResult<Py<PyAny>> {
+                if default.len() > 1 {
+                    return Err(PyTypeError::new_err(format!(
+                        "pop expected at most 2 arguments, got {}",
+                        default.len() + 1
+                    )));
+                }
                 let probe = ProbeKey::from_bound(key)?;
-                match map_remove(&mut self.inner, probe.as_key(), key.py())? {
+                let mut me = slf.try_borrow_mut()?;
+                match map_remove(&mut me.inner, probe.as_key(), key.py())? {
                     Some(v) => {
-                        self.bump();
+                        me.bump();
                         Ok(v)
                     }
-                    None => default.ok_or_else(|| missing_key(key)),
+                    None => match default.get_borrowed_item(0) {
+                        Ok(default) => Ok(default.to_owned().unbind()),
+                        Err(_) => Err(missing_key(key)),
+                    },
                 }
             }
 
@@ -1063,18 +1088,19 @@ macro_rules! define_map_classes {
 
             #[pyo3(signature = (key, default = None))]
             fn setdefault(
-                &mut self,
+                slf: &Bound<Self>,
                 key: &Bound<PyAny>,
                 default: Option<Py<PyAny>>,
                 py: Python,
             ) -> PyResult<Py<PyAny>> {
                 let probe = ProbeKey::from_bound(key)?;
-                if let Some(v) = checked(py, || self.inner.get(probe.as_key()))? {
+                let mut me = slf.try_borrow_mut()?;
+                if let Some(v) = checked(py, || me.inner.get(probe.as_key()))? {
                     return Ok(v.clone_ref(py));
                 }
                 let value = default.unwrap_or_else(|| py.None());
-                map_insert(&mut self.inner, probe.as_key(), value.clone_ref(py), py)?;
-                self.bump();
+                map_insert(&mut me.inner, probe.as_key(), value.clone_ref(py), py)?;
+                me.bump();
                 Ok(value)
             }
 
@@ -1804,9 +1830,10 @@ macro_rules! define_set_classes {
                 self.inner.capacity()
             }
 
-            fn __contains__(&self, value: &Bound<PyAny>) -> PyResult<bool> {
+            fn __contains__(slf: &Bound<Self>, value: &Bound<PyAny>) -> PyResult<bool> {
                 let probe = ProbeKey::from_bound(value)?;
-                checked(value.py(), || self.inner.contains(probe.as_key()))
+                let me = slf.try_borrow()?;
+                checked(value.py(), || me.inner.contains(probe.as_key()))
             }
 
             fn __iter__(slf: &Bound<Self>) -> PyResult<$KeyIter> {
@@ -1834,26 +1861,29 @@ macro_rules! define_set_classes {
                 Self::from_inner(new)
             }
 
-            fn add(&mut self, value: &Bound<PyAny>) -> PyResult<()> {
+            fn add(slf: &Bound<Self>, value: &Bound<PyAny>) -> PyResult<()> {
                 let probe = ProbeKey::from_bound(value)?;
-                if set_insert(&mut self.inner, probe.as_key(), value.py())? {
-                    self.bump();
+                let mut me = slf.try_borrow_mut()?;
+                if set_insert(&mut me.inner, probe.as_key(), value.py())? {
+                    me.bump();
                 }
                 Ok(())
             }
 
-            fn discard(&mut self, value: &Bound<PyAny>) -> PyResult<()> {
+            fn discard(slf: &Bound<Self>, value: &Bound<PyAny>) -> PyResult<()> {
                 let probe = ProbeKey::from_bound(value)?;
-                if set_remove(&mut self.inner, probe.as_key(), value.py())? {
-                    self.bump();
+                let mut me = slf.try_borrow_mut()?;
+                if set_remove(&mut me.inner, probe.as_key(), value.py())? {
+                    me.bump();
                 }
                 Ok(())
             }
 
-            fn remove(&mut self, value: &Bound<PyAny>) -> PyResult<()> {
+            fn remove(slf: &Bound<Self>, value: &Bound<PyAny>) -> PyResult<()> {
                 let probe = ProbeKey::from_bound(value)?;
-                if set_remove(&mut self.inner, probe.as_key(), value.py())? {
-                    self.bump();
+                let mut me = slf.try_borrow_mut()?;
+                if set_remove(&mut me.inner, probe.as_key(), value.py())? {
+                    me.bump();
                     Ok(())
                 } else {
                     Err(missing_key(value))
