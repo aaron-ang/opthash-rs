@@ -34,6 +34,17 @@ std::thread_local! {
     pub(super) static VACANCY_WALKS: Cell<usize> = const { Cell::new(0) };
 }
 
+/// Odd multiplier that spreads sequential indices over the hash space.
+const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
+
+fn spread(index: u64) -> u64 {
+    index.wrapping_mul(SPREAD)
+}
+
+fn reserve(d: u32) -> ReserveFraction {
+    ReserveFraction::from_exponent(d).unwrap()
+}
+
 #[derive(Clone, Debug)]
 struct CountingKey {
     id: u64,
@@ -310,16 +321,38 @@ fn bucket_slots(
 /// group on this target, with its smallest shape.
 fn smallest_wide_shape() -> (u32, FunnelShape) {
     (3..=16)
-        .map(|d| {
-            let reserve = ReserveFraction::from_exponent(d).unwrap();
-            (d, FunnelShape::for_insert_budget(1, reserve).unwrap())
-        })
+        .map(|d| (d, budget_shape(1, d)))
         .find(|(_, shape)| shape.beta > GROUP_SIZE)
         .unwrap()
 }
 
 fn raw_table(n: usize, d: u32) -> FunnelTable<u64, u64, IdentityBuildHasher> {
     raw_table_of(n, d)
+}
+
+fn raw_table_of<K: Eq + Hash, V>(n: usize, d: u32) -> FunnelTable<K, V, IdentityBuildHasher> {
+    shape_table(FunnelShape::from_slots(n, reserve(d)).unwrap(), d)
+}
+
+/// A table of `shape`, built at reserve exponent `d`.
+fn shape_table<K: Eq + Hash, V>(
+    shape: FunnelShape,
+    d: u32,
+) -> FunnelTable<K, V, IdentityBuildHasher> {
+    FunnelTable::try_from_shape(shape, reserve(d), IdentityBuildHasher, Global).unwrap()
+}
+
+/// The smallest slot count from `at_least` that has a shape at reserve
+/// exponent `d`.
+fn feasible_slots(at_least: usize, d: u32) -> usize {
+    (at_least..2 * at_least)
+        .find(|&n| FunnelShape::from_slots(n, reserve(d)).is_ok())
+        .unwrap()
+}
+
+/// The smallest shape that takes `budget` insertions at reserve exponent `d`.
+fn budget_shape(budget: usize, d: u32) -> FunnelShape {
+    FunnelShape::for_insert_budget(budget, reserve(d)).unwrap()
 }
 
 /// Places `key => value` at `slot`, regardless of where the placement walk
@@ -336,22 +369,11 @@ fn plant<V>(table: &mut FunnelTable<u64, V, IdentityBuildHasher>, slot: usize, k
     table.set_exceptional_placement(true);
 }
 
-fn raw_table_of<V>(n: usize, d: u32) -> FunnelTable<u64, V, IdentityBuildHasher> {
-    let reserve = ReserveFraction::from_exponent(d).unwrap();
-    FunnelTable::try_from_shape(
-        FunnelShape::from_slots(n, reserve).unwrap(),
-        reserve,
-        IdentityBuildHasher,
-        Global,
-    )
-    .unwrap()
-}
-
 /// A table holding all its limit allows still shrinks when a smaller slot
 /// count has the same limit.
 #[test]
 fn shrink_of_a_full_table_drops_the_slots_its_limit_does_not_need() {
-    let reserve = ReserveFraction::from_exponent(3).unwrap();
+    let reserve = reserve(3);
     let (slack, smallest) = (64..4096)
         .find_map(|n| {
             let shape = FunnelShape::from_slots(n, reserve).ok()?;
@@ -409,11 +431,7 @@ fn dense_scan_preserves_order_while_removals_make_the_table_sparse() {
 /// control: one planted to read as occupied is never reported.
 #[test]
 fn dense_scan_steps_over_bucket_padding_into_the_special_arrays() {
-    let reserve = ReserveFraction::from_exponent(3).unwrap();
-    let mut table = head_table(
-        FunnelShape::for_insert_budget(4_096, reserve).unwrap(),
-        reserve,
-    );
+    let mut table = shape_table(budget_shape(4_096, 3), 3);
     assert!(table.shape.beta < GROUP_SIZE);
     let limit = table.shape.max_insertions as u64;
     for key in 0..limit - 2 {
@@ -506,12 +524,11 @@ fn sparse_scan_visits_group_boundaries_and_tail_once_in_slot_order() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn refresh_membership_rebuilds_the_recorded_filter() {
-    const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
     let mut bins = 0;
     for (n, d) in [(344, 4), (4096, 3), (32_767, 3)] {
         let mut table = raw_table(n, d);
         for index in 0..table.shape.max_insertions as u64 {
-            let key = index.wrapping_mul(SPREAD);
+            let key = spread(index);
             table.place_unique(SlotEntry { key, value: index }, key);
         }
         let recorded = filter_tail(&table);
@@ -550,7 +567,6 @@ fn controls_and_filter<V>(
 /// tombstones and in one with them. An absent key is inserted.
 #[test]
 fn replace_key_leaves_the_table_of_a_present_key_as_it_was() {
-    const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
     const KEYS: u64 = 600;
     type Map = FunnelHashMap<u64, u64, IdentityBuildHasher>;
 
@@ -571,17 +587,17 @@ fn replace_key_leaves_the_table_of_a_present_key_as_it_was() {
     let mut map =
         Map::with_capacity_and_hasher(usize::try_from(KEYS).unwrap(), IdentityBuildHasher);
     for index in 0..KEYS {
-        map.insert(index.wrapping_mul(SPREAD), index);
+        map.insert(spread(index), index);
     }
     for removed in [0, 3] {
         for index in (0..KEYS).step_by(removed.max(1)).take(removed * 50) {
-            assert_eq!(map.remove(&index.wrapping_mul(SPREAD)), Some(index));
+            assert_eq!(map.remove(&spread(index)), Some(index));
         }
         assert_eq!(tombstone_controls(map.table()) != 0, removed != 0);
         let before = state(&map);
         let present = map.len();
         for index in 0..KEYS {
-            let key = index.wrapping_mul(SPREAD);
+            let key = spread(index);
             if map.contains_key(&key) {
                 assert_eq!(map.replace_key(key, u64::MAX), Some(key));
                 assert_eq!(map.get(&key), Some(&index));
@@ -590,7 +606,7 @@ fn replace_key_leaves_the_table_of_a_present_key_as_it_was() {
         assert_eq!(map.len(), present);
         assert!(state(&map) == before, "removed {removed}");
     }
-    let absent = KEYS.wrapping_mul(SPREAD);
+    let absent = spread(KEYS);
     let len = map.len();
     assert_eq!(map.replace_key(absent, 7), None);
     assert_eq!(map.get(&absent), Some(&7));
@@ -602,7 +618,6 @@ fn replace_key_leaves_the_table_of_a_present_key_as_it_was() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn frameless_insert_places_and_records_like_the_placement_walk() {
-    const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
     let (wide, wide_shape) = smallest_wide_shape();
     for (n, d) in [
         (344, 4),
@@ -615,7 +630,7 @@ fn frameless_insert_places_and_records_like_the_placement_walk() {
         let mut walked = raw_table(n, d);
         let budget = inline.shape.max_insertions as u64;
         for index in 0..budget {
-            let key = index.wrapping_mul(SPREAD);
+            let key = spread(index);
             assert_eq!(
                 map::TableBackend::insert(&mut inline, key, index, key),
                 None
@@ -630,7 +645,7 @@ fn frameless_insert_places_and_records_like_the_placement_walk() {
         assert_eq!(inline.entries(), walked.entries());
         assert_eq!(controls_and_filter(&inline), controls_and_filter(&walked));
         for index in 0..budget {
-            let key = index.wrapping_mul(SPREAD);
+            let key = spread(index);
             assert_eq!(
                 map::TableBackend::insert(&mut inline, key, index + 1, key),
                 Some(index)
@@ -644,7 +659,7 @@ fn frameless_insert_places_and_records_like_the_placement_walk() {
         assert_eq!(controls_and_filter(&inline), controls_and_filter(&walked));
         // The budget is spent, so an unrecorded key grows the table first.
         let key = (budget..2 * budget)
-            .map(|index| index.wrapping_mul(SPREAD))
+            .map(spread)
             .find(|&key| !inline.membership_gate(key).passes())
             .unwrap();
         assert_eq!(inline.entries(), inline.shape.max_insertions);
@@ -679,8 +694,7 @@ fn rebuild_places_and_records_like_the_placement_walk() {
 fn prefetching_rebuild_places_and_records_like_the_placement_walk() {
     const BUDGET: usize = 300;
     type WideValue = [u64; 2047];
-    let narrow = ReserveFraction::from_exponent(3).unwrap();
-    let n = FunnelShape::for_insert_budget(BUDGET, narrow).unwrap().n;
+    let n = budget_shape(BUDGET, 3).n;
     let rebuilt =
         assert_rebuild_matches_placement_walk(n, 3, |index| -> WideValue { [index; 2047] });
     assert!(rebuilt.shape.beta <= GROUP_SIZE, "no head placement");
@@ -690,8 +704,7 @@ fn prefetching_rebuild_places_and_records_like_the_placement_walk() {
         return;
     }
     let (wide, _) = smallest_wide_shape();
-    let reserve = ReserveFraction::from_exponent(wide).unwrap();
-    let n = FunnelShape::for_insert_budget(BUDGET, reserve).unwrap().n;
+    let n = budget_shape(BUDGET, wide).n;
     let rebuilt =
         assert_rebuild_matches_placement_walk(n, wide, |index| -> WideValue { [index; 2047] });
     assert!(rebuilt.shape.beta > GROUP_SIZE);
@@ -714,11 +727,10 @@ fn assert_rebuild_matches_placement_walk<V>(
 where
     V: Copy + PartialEq + core::fmt::Debug,
 {
-    const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
-    let mut rebuilt = raw_table_of::<V>(n, d);
+    let mut rebuilt = raw_table_of::<u64, V>(n, d);
     let budget = rebuilt.shape.max_insertions as u64;
     let key_of = |index: u64| {
-        let key = index.wrapping_mul(SPREAD);
+        let key = spread(index);
         (key ^ (key >> 32)).wrapping_mul(SPREAD)
     };
     for index in 0..budget {
@@ -740,7 +752,7 @@ where
     }
     rebuilt.resize_with_transition(n, EpochTransition::ExplicitResize);
 
-    let mut walked = raw_table_of::<V>(n, d);
+    let mut walked = raw_table_of::<u64, V>(n, d);
     for &(key, value) in &survivors {
         walked.insert_for_vacant_by_walk(key, value, key);
     }
@@ -769,15 +781,13 @@ where
 #[test]
 #[cfg_attr(miri, ignore)]
 fn churn_places_like_the_placement_walk_and_never_rebuilds() {
-    const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
-
     for (n, d, fill) in [(4096, 3, 2), (4096, 3, 1), (1 << 14, 3, 1)] {
         let mut table = raw_table(n, d);
         let budget = table.shape.max_insertions as u64;
         let mut model = alloc::collections::BTreeMap::new();
         let mut live = (0..budget / fill).collect::<Vec<_>>();
         for &index in &live {
-            let key = index.wrapping_mul(SPREAD);
+            let key = spread(index);
             map::TableBackend::insert(&mut table, key, index, key);
             model.insert(key, index);
         }
@@ -791,7 +801,7 @@ fn churn_places_like_the_placement_walk_and_never_rebuilds() {
             for pair in 0..pairs {
                 let at = (turn * 31 + pair) % live.len();
                 let index = live.swap_remove(at);
-                let key = index.wrapping_mul(SPREAD);
+                let key = spread(index);
                 let stale = table.stale_membership();
                 assert_eq!(
                     map::TableBackend::take(&mut table, &key, key),
@@ -808,7 +818,7 @@ fn churn_places_like_the_placement_walk_and_never_rebuilds() {
                     fresh += 1;
                     fresh
                 };
-                let key = index.wrapping_mul(SPREAD);
+                let key = spread(index);
                 let probe = table.prf.prepare(key);
                 let walk = table.search_vacancy(probe).unwrap();
                 // A key with no free lane in the head goes by the walk.
@@ -860,7 +870,7 @@ fn churn_places_like_the_placement_walk_and_never_rebuilds() {
             );
         }
         for index in 0..fresh {
-            let key = index.wrapping_mul(SPREAD);
+            let key = spread(index);
             assert_eq!(table.find(&key, key).is_some(), model.contains_key(&key));
         }
     }
@@ -871,31 +881,29 @@ fn churn_places_like_the_placement_walk_and_never_rebuilds() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn insert_at_the_limit_fills_the_room_a_delete_made_and_then_grows() {
-    const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
-
     let mut with_tombstones = 0;
     for turn in 0..32_u64 {
         let mut table = raw_table(4096, 3);
         let limit = table.shape.max_insertions;
         let budget = limit as u64;
         for index in 0..budget {
-            let key = index.wrapping_mul(SPREAD);
+            let key = spread(index);
             map::TableBackend::insert(&mut table, key, index, key);
         }
         let slots = table.shape.slots;
-        let gone = (turn * 97).wrapping_mul(SPREAD);
+        let gone = spread(turn * 97);
         assert_eq!(
             map::TableBackend::take(&mut table, &gone, gone),
             Some((gone, turn * 97))
         );
-        let key = (budget + turn).wrapping_mul(SPREAD);
+        let key = spread(budget + turn);
         let walk = table.search_vacancy(table.prf.prepare(key)).unwrap();
         assert_eq!(map::TableBackend::insert(&mut table, key, turn, key), None);
         assert_eq!(table.find(&key, key), Some(walk.slot));
         assert_eq!(table.shape.slots, slots, "turn {turn}");
         assert_eq!(table.entries(), table.shape.max_insertions);
         with_tombstones += usize::from(tombstone_controls(&table) != 0);
-        let next = (budget + 32 + turn).wrapping_mul(SPREAD);
+        let next = spread(budget + 32 + turn);
         assert_eq!(
             map::TableBackend::insert(&mut table, next, turn, next),
             None
@@ -903,7 +911,7 @@ fn insert_at_the_limit_fills_the_room_a_delete_made_and_then_grows() {
         assert!(table.shape.slots > slots, "turn {turn}");
         assert_eq!(table.entries(), table.shape.max_insertions.min(limit + 1));
         for index in (0..budget).filter(|index| *index != turn * 97) {
-            let key = index.wrapping_mul(SPREAD);
+            let key = spread(index);
             assert_eq!(
                 table.find_entry(&key, key).map(|entry| entry.value),
                 Some(index)
@@ -922,7 +930,6 @@ fn insert_at_the_limit_fills_the_room_a_delete_made_and_then_grows() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn vacant_entry_insert_places_like_the_placement_walk() {
-    const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
     type Table = FunnelTable<u64, u64, IdentityBuildHasher>;
 
     fn enter(table: &mut Table, key: u64, value: u64) -> usize {
@@ -952,7 +959,7 @@ fn vacant_entry_insert_places_like_the_placement_walk() {
             sized => sized as u64,
         };
         for index in 0..budget {
-            let key = index.wrapping_mul(SPREAD);
+            let key = spread(index);
             let slot = enter(&mut entered, key, index);
             assert_eq!(
                 slot,
@@ -963,7 +970,7 @@ fn vacant_entry_insert_places_like_the_placement_walk() {
         }
         assert_eq!(counts(&entered), counts(&walked), "n {n} d {d}");
         for index in (0..budget).step_by(4) {
-            let key = index.wrapping_mul(SPREAD);
+            let key = spread(index);
             for table in [&mut entered, &mut walked] {
                 let slot = table.find(&key, key).unwrap();
                 TableBackend::remove(table, slot);
@@ -973,7 +980,7 @@ fn vacant_entry_insert_places_like_the_placement_walk() {
         let mut without_walk = 0;
         for (turn, index) in (0..budget).step_by(4).enumerate() {
             let index = if turn % 2 == 0 { index } else { budget + index };
-            let key = index.wrapping_mul(SPREAD);
+            let key = spread(index);
             VACANCY_WALKS.with(|walks| walks.set(0));
             let slot = enter(&mut entered, key, index);
             without_walk += usize::from(VACANCY_WALKS.with(Cell::get) == 0);
@@ -1000,11 +1007,10 @@ fn vacant_entry_insert_places_like_the_placement_walk() {
 /// its probe selects.
 #[test]
 fn lookup_finds_a_key_placed_outside_its_funnel_in_a_recorded_level() {
-    const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
     let mut table = raw_table(4096, 3);
     let level = table.shape.levels[0];
     for index in 1..=32_u64 {
-        let key = index.wrapping_mul(SPREAD);
+        let key = spread(index);
         let probe = table.prf.prepare(key);
         let own = probe::ordinary_funnel_bucket(probe, level.multiplier, level.buckets);
         // The first lane of an untouched level-zero bucket the probe does
@@ -1021,7 +1027,7 @@ fn lookup_finds_a_key_placed_outside_its_funnel_in_a_recorded_level() {
     }
     assert!(table.exceptional_placement);
     for index in 1..=32_u64 {
-        let key = index.wrapping_mul(SPREAD);
+        let key = spread(index);
         assert_eq!(table.membership_gate(key).levels() & OVERFLOW_LEVEL_BIT, 0);
         assert_eq!(
             map::TableBackend::find_entry(&table, &key, key).map(|entry| entry.value),
@@ -1296,7 +1302,7 @@ fn run_differential(
     stream: DifferentialStream,
     seed: u64,
 ) -> DifferentialCoverage {
-    let reserve = ReserveFraction::from_exponent(d).unwrap();
+    let reserve = reserve(d);
     let mut table = DifferentialTable::with_capacity_and_reserve_and_hasher_in(
         0,
         reserve,
@@ -1408,11 +1414,7 @@ fn spread_universe(len: u64) -> Vec<HashedKey> {
     (0..len)
         .map(|id| HashedKey {
             id,
-            hash: if id == 0 {
-                zero_word
-            } else {
-                id.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            },
+            hash: if id == 0 { zero_word } else { spread(id) },
         })
         .collect()
 }
@@ -1464,7 +1466,7 @@ fn operation_streams_agree_with_a_model_map_in_wide_buckets() {
         (wide, 80_000, large)
     };
     for (d, keys, stream) in [smallest, (10, 80_000, large)] {
-        let coverage = run_differential(d, &spread_universe(keys), stream, 0x9E37_79B9_7F4A_7C15);
+        let coverage = run_differential(d, &spread_universe(keys), stream, SPREAD);
         assert!(
             coverage.wide_buckets && !coverage.narrow_buckets,
             "{coverage:?}"
@@ -1486,7 +1488,7 @@ fn operation_streams_agree_with_a_model_map_under_colliding_hashes() {
     let universe: Vec<HashedKey> = (0..900_u64)
         .map(|id| HashedKey {
             id,
-            hash: (id % 3 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+            hash: (id % 3 + 1).wrapping_mul(SPREAD),
         })
         .collect();
     // Buckets narrower and wider than one control group.
@@ -1552,10 +1554,7 @@ fn smallest_shapes_agree_with_a_model_map_through_every_transition() {
 
     let (wide, _) = smallest_wide_shape();
     for d in [3, wide] {
-        let reserve = ReserveFraction::from_exponent(d).unwrap();
-        let budget = FunnelShape::for_insert_budget(1, reserve)
-            .unwrap()
-            .max_insertions;
+        let budget = budget_shape(1, d).max_insertions;
         if cfg!(miri) && budget > MIRI_BUDGET {
             continue;
         }
@@ -1564,7 +1563,7 @@ fn smallest_shapes_agree_with_a_model_map_through_every_transition() {
         let mut model = alloc::collections::BTreeMap::new();
         let mut table = DifferentialTable::with_capacity_and_reserve_and_hasher_in(
             0,
-            reserve,
+            reserve(d),
             IdentityBuildHasher,
             Global,
         );
@@ -1627,10 +1626,7 @@ fn smallest_shapes_agree_with_a_model_map_through_every_transition() {
         let prf = table.prf;
         let mut id = 1 << 32;
         while table.prf == prf {
-            let key = HashedKey {
-                id,
-                hash: 0x9E37_79B9_7F4A_7C15,
-            };
+            let key = HashedKey { id, hash: SPREAD };
             assert_eq!(table.insert(key, id, key.hash), None, "d {d} {key:?}");
             model.insert(key, id);
             id += 1;
@@ -1639,10 +1635,7 @@ fn smallest_shapes_agree_with_a_model_map_through_every_transition() {
         assert!(table.exceptional_placement, "d {d}");
         check(&table, &model);
 
-        let absent = HashedKey {
-            id,
-            hash: 0x9E37_79B9_7F4A_7C15,
-        };
+        let absent = HashedKey { id, hash: SPREAD };
         enter_with_a_key_outside_its_funnel(&mut table, &mut model, absent);
         check(&table, &model);
     }
@@ -1686,13 +1679,6 @@ fn a_wide_bin_leads_with_the_index_of_its_shallowest_level() {
     }
 }
 
-fn head_table(
-    shape: FunnelShape,
-    reserve: ReserveFraction,
-) -> FunnelTable<u64, u64, IdentityBuildHasher> {
-    FunnelTable::try_from_shape(shape, reserve, IdentityBuildHasher, Global).unwrap()
-}
-
 /// The head is the one [`write_head_levels`] derives from the table's own
 /// shape and storage.
 fn assert_head_addresses_storage<K, V, S>(table: &FunnelTable<K, V, S>) {
@@ -1718,7 +1704,6 @@ fn inserts_place_like_the_placement_walk_around_every_removal() {
     use alloc::collections::BTreeMap;
 
     type Map = FunnelHashMap<u64, u64, crate::test_support::FixedHashBuilder>;
-    const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
 
     fn tombstone_lanes(map: &Map) -> usize {
         tombstone_controls(map.table())
@@ -1748,7 +1733,7 @@ fn inserts_place_like_the_placement_walk_around_every_removal() {
     impl Stream {
         fn insert(&mut self, map: &mut Map, model: &mut BTreeMap<u64, u64>, count: usize) {
             for _ in 0..count {
-                let key = self.next.wrapping_mul(SPREAD);
+                let key = spread(self.next);
                 self.next += 1;
                 let hash = map.hasher().hash_one(key);
                 let table = map.table();
@@ -1918,7 +1903,7 @@ fn head_placement_takes_key_and_value_without_dropping_either() {
 #[cfg_attr(miri, ignore = "builds a table for each of thousands of shapes")]
 fn every_shape_has_the_levels_the_head_placement_walks() {
     for d in geometry::MIN_FUNNEL_RESERVE_EXPONENT..=8 {
-        let reserve = ReserveFraction::from_exponent(d).unwrap();
+        let reserve = reserve(d);
         let levels = 4 * d as usize + 10;
         assert!(levels >= geometry::MIN_FUNNEL_LEVELS);
         let mut shapes = 0;
@@ -1944,7 +1929,7 @@ fn every_shape_has_the_levels_the_head_placement_walks() {
     }
     // Below the smallest exponent no plan exists, so no shape with fewer
     // levels does.
-    let below = ReserveFraction::from_exponent(geometry::MIN_FUNNEL_RESERVE_EXPONENT - 1).unwrap();
+    let below = reserve(geometry::MIN_FUNNEL_RESERVE_EXPONENT - 1);
     assert!((2..4_000).all(|n| FunnelShape::from_slots(n, below).is_err()));
 }
 
@@ -1954,9 +1939,7 @@ fn every_shape_has_the_levels_the_head_placement_walks() {
 /// each.
 #[test]
 fn head_follows_its_storage_through_every_replacement() {
-    const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
-    let reserve = ReserveFraction::from_exponent(3).unwrap();
-    let key_of = |index: u64| index.wrapping_mul(SPREAD);
+    let key_of = spread;
     let check = |table: &mut FunnelTable<u64, u64, IdentityBuildHasher>, live: u64| {
         assert_head_addresses_storage(table);
         assert_eq!(table.entries() as u64, live);
@@ -1986,7 +1969,7 @@ fn head_follows_its_storage_through_every_replacement() {
     }
     check(&mut table, live);
 
-    let grown = FunnelShape::for_insert_budget(256, reserve).unwrap();
+    let grown = budget_shape(256, 3);
     map::TableBackend::try_resize(&mut table, grown.n).unwrap();
     assert_eq!(table.shape.n, grown.n);
     assert_eq!(map::TableBackend::total_slots(&table), grown.n);
@@ -2041,27 +2024,24 @@ fn only_the_empty_shape_keeps_an_absent_head() {
                           head: &HeadLevel<SlotEntry<u64, u64>>| {
         head.buckets == 0 && table.slot_of(NonNull::new(head.ctrl).unwrap()) == table.shape.slots
     };
-    let narrow_reserve = ReserveFraction::from_exponent(3).unwrap();
     let empty = FunnelShape::empty();
     assert_eq!(empty.head_insertions(), 0);
-    let table = head_table(empty, narrow_reserve);
+    let table = shape_table(empty, 3);
     assert!(table.head.iter().all(HeadLevel::is_absent));
     assert!(table.head.iter().all(|head| past_the_slots(&table, head)));
 
     let (wide, smallest_wide) = smallest_wide_shape();
-    let wide_reserve = ReserveFraction::from_exponent(wide).unwrap();
-    let large_wide = FunnelShape::for_insert_budget(1 << 19, wide_reserve).unwrap();
-    let narrow =
-        [1, 1 << 19].map(|budget| FunnelShape::for_insert_budget(budget, narrow_reserve).unwrap());
-    let shapes = narrow
-        .into_iter()
-        .map(|shape| (shape, narrow_reserve))
-        .chain([(smallest_wide, wide_reserve), (large_wide, wide_reserve)]);
-    for (shape, reserve) in shapes {
+    let shapes = [
+        (budget_shape(1, 3), 3),
+        (budget_shape(1 << 19, 3), 3),
+        (smallest_wide, wide),
+        (budget_shape(1 << 19, wide), wide),
+    ];
+    for (shape, d) in shapes {
         let fits = shape.beta <= GROUP_SIZE;
         let expected_head_insertions = if fits { shape.max_insertions } else { 0 };
         assert_eq!(shape.head_insertions(), expected_head_insertions);
-        let table = head_table(shape, reserve);
+        let table = shape_table(shape, d);
         let recorded = table.shape.levels.len().min(OVERFLOW_LEVEL);
         for (head, level) in table.head.iter().zip(&table.shape.levels[..recorded]) {
             assert_eq!(head.multiplier, level.multiplier);
@@ -2189,14 +2169,13 @@ fn pop_first_churn_restores_paper_placement() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn selector_reuses_a_geometry_at_its_reported_capacity() {
-    let reserve = ReserveFraction::from_exponent(3).unwrap();
     for requested in 1..512 {
-        let selected = FunnelShape::for_insert_budget(requested, reserve).unwrap();
-        let at_capacity = FunnelShape::for_insert_budget(selected.max_insertions, reserve).unwrap();
+        let selected = budget_shape(requested, 3);
+        let at_capacity = budget_shape(selected.max_insertions, 3);
         assert_eq!(at_capacity.n, selected.n, "request={requested}");
         assert_eq!(at_capacity.max_insertions, selected.max_insertions);
     }
-    let headline = FunnelShape::for_insert_budget(28_672, reserve).unwrap();
+    let headline = budget_shape(28_672, 3);
     assert_eq!(headline.n, 32_767);
     assert_eq!(headline.max_insertions, 28_672);
 }
@@ -2281,12 +2260,7 @@ fn funnel_locations_match_the_independent_scalar_oracle() {
                 panic!("scalar insertion failed at {identity}");
             };
             assert_eq!(
-                <FunnelTable<_, _, _, _> as map::TableBackend<_, _>>::insert(
-                    &mut table,
-                    identity,
-                    identity ^ 0x55,
-                    identity,
-                ),
+                map::TableBackend::insert(&mut table, identity, identity ^ 0x55, identity,),
                 None
             );
             let actual = table.find(&identity, identity).unwrap();
@@ -2332,12 +2306,7 @@ fn funnel_locations_match_the_independent_scalar_oracle() {
         let duplicate = config.max_insertions() as u64 / 2;
         let len = table.entries();
         assert_eq!(
-            <FunnelTable<_, _, _, _> as map::TableBackend<_, _>>::insert(
-                &mut table,
-                duplicate,
-                u64::MAX,
-                duplicate,
-            ),
+            map::TableBackend::insert(&mut table, duplicate, u64::MAX, duplicate,),
             Some(duplicate ^ 0x55)
         );
         assert_eq!(table.entries(), len);
@@ -2598,7 +2567,6 @@ fn exact_geometry_sums_to_n() {
 #[test]
 fn bulk_delete_cleans_up_a_group_share_of_the_slots_early() {
     type Map = FunnelHashMap<u64, u64, IdentityBuildHasher>;
-    const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
 
     // Each insert below recounts the tombstones, so Miri skips the largest.
     let sizes: &[usize] = if cfg!(miri) {
@@ -2611,17 +2579,17 @@ fn bulk_delete_cleans_up_a_group_share_of_the_slots_early() {
             let mut map = Map::with_capacity_and_hasher(requested, IdentityBuildHasher);
             let capacity = map.capacity() as u64;
             for index in 0..capacity {
-                map.insert(index.wrapping_mul(SPREAD), index);
+                map.insert(spread(index), index);
             }
             let (n, slots) = (map.table().shape.n, map.table().shape.slots);
             let threshold = capacity::tombstone_cleanup_threshold(n);
             let in_place = threshold + 1 - slots / GROUP_SIZE - short;
             for index in 0..=threshold as u64 {
-                assert_eq!(map.remove(&index.wrapping_mul(SPREAD)), Some(index));
+                assert_eq!(map.remove(&spread(index)), Some(index));
             }
             let mut fresh = capacity;
             while tombstone_controls(map.table()) > in_place {
-                assert_eq!(map.insert(fresh.wrapping_mul(SPREAD), fresh), None);
+                assert_eq!(map.insert(spread(fresh), fresh), None);
                 fresh += 1;
             }
             assert_eq!(tombstone_controls(map.table()), in_place);
@@ -2640,7 +2608,7 @@ fn bulk_delete_cleans_up_a_group_share_of_the_slots_early() {
                 "{requested}"
             );
             for index in threshold as u64 + 1..fresh {
-                assert_eq!(map.get(&index.wrapping_mul(SPREAD)), Some(&index));
+                assert_eq!(map.get(&spread(index)), Some(&index));
             }
         }
     }
@@ -2652,12 +2620,9 @@ fn tombstone_before_a_duplicate_does_not_hide_the_duplicate() {
     let first = table.insert_for_vacant_by_walk(100, 1, 42);
     let second = table.insert_for_vacant_by_walk(200, 2, 42);
     assert_ne!(first, second);
-    let _ = <FunnelTable<_, _, _, _> as map::TableBackend<_, _>>::remove(&mut table, first);
+    let _ = map::TableBackend::remove(&mut table, first);
 
-    assert_eq!(
-        <FunnelTable<_, _, _, _> as map::TableBackend<_, _>>::insert(&mut table, 200, 20, 42,),
-        Some(2)
-    );
+    assert_eq!(map::TableBackend::insert(&mut table, 200, 20, 42), Some(2));
     assert_eq!(table.entries(), 1);
     assert_eq!(tombstone_controls(&table), 1);
     assert_eq!(table.find(&200, 42), Some(second));
@@ -2732,15 +2697,7 @@ fn panicking_hasher_during_resize_rolls_back_uncounted_deletes() {
     const REMOVED: u64 = 4;
     let armed = Arc::new(AtomicBool::new(false));
     let drops = Arc::new(AtomicUsize::new(0));
-    let reserve = ReserveFraction::from_exponent(3).unwrap();
-    let shape = FunnelShape::from_slots(144, reserve).unwrap();
-    let mut table = FunnelTable::<PanicHashKey, u64, IdentityBuildHasher>::try_from_shape(
-        shape,
-        reserve,
-        IdentityBuildHasher,
-        Global,
-    )
-    .unwrap();
+    let mut table = raw_table_of::<PanicHashKey, u64>(144, 3);
     let key_of = |id: u64| PanicHashKey {
         id,
         armed: armed.clone(),
@@ -2760,7 +2717,7 @@ fn panicking_hasher_during_resize_rolls_back_uncounted_deletes() {
     let before = map::TableBackend::epoch_snapshot(&table);
     assert_eq!(before.distinct_insertions as u64, INSERTED);
     assert!(before.had_delete);
-    let next_shape = FunnelShape::for_insert_budget(256, reserve).unwrap();
+    let next_shape = budget_shape(256, 3);
 
     armed.store(true, Ordering::SeqCst);
     let result = catch_unwind(AssertUnwindSafe(|| {
@@ -2814,17 +2771,13 @@ fn panicking_hasher_during_resize_rolls_back_uncounted_deletes() {
 /// where the walk past the head does.
 #[test]
 fn panicking_hasher_while_a_keyed_removal_settles_drops_the_removed_pair() {
-    let headed = {
-        let reserve = ReserveFraction::from_exponent(3).unwrap();
-        (FunnelShape::from_slots(144, reserve).unwrap(), reserve, 12)
-    };
+    let headed = (FunnelShape::from_slots(144, reserve(3)).unwrap(), 3, 12);
     // Full, so that some bucket fills past its head group.
     let wide = {
         let (wide, _) = smallest_wide_shape();
-        let reserve = ReserveFraction::from_exponent(wide).unwrap();
-        let shape = FunnelShape::for_insert_budget(13, reserve).unwrap();
+        let shape = budget_shape(13, wide);
         let live = shape.max_insertions as u64 - 1;
-        (shape, reserve, live)
+        (shape, wide, live)
     };
     assert!(headed.0.beta <= GROUP_SIZE);
     assert!(wide.0.beta > GROUP_SIZE);
@@ -2835,17 +2788,10 @@ fn panicking_hasher_while_a_keyed_removal_settles_drops_the_removed_pair() {
     } else {
         vec![headed, wide]
     };
-    for (shape, reserve, live) in shapes {
+    for (shape, d, live) in shapes {
         let armed = Arc::new(AtomicBool::new(false));
         let drops = Arc::new(AtomicUsize::new(0));
-        let mut table =
-            FunnelTable::<PanicHashKey, CountDrop, IdentityBuildHasher>::try_from_shape(
-                shape,
-                reserve,
-                IdentityBuildHasher,
-                Global,
-            )
-            .unwrap();
+        let mut table = shape_table::<PanicHashKey, CountDrop>(shape, d);
         let key_of = |id: u64| PanicHashKey {
             id,
             armed: armed.clone(),
@@ -2941,7 +2887,7 @@ fn allocator_failure_is_typed_and_leaves_populated_resize_unchanged() {
         allocations: allocations.clone(),
         deallocations: deallocations.clone(),
     };
-    let reserve = ReserveFraction::from_exponent(3).unwrap();
+    let reserve = reserve(3);
     let shape = FunnelShape::from_slots(144, reserve).unwrap();
     assert!(matches!(
         FunnelTable::<u64, u64, IdentityBuildHasher, _>::try_from_shape(
@@ -2955,24 +2901,17 @@ fn allocator_failure_is_typed_and_leaves_populated_resize_unchanged() {
     assert_eq!(allocations.load(Ordering::SeqCst), 0);
 
     fail.store(false, Ordering::SeqCst);
-    let mut table = FunnelTable::<u64, u64, IdentityBuildHasher, _>::try_from_shape(
-        shape,
-        reserve,
-        IdentityBuildHasher,
-        alloc,
-    )
-    .unwrap();
+    let mut table =
+        FunnelTable::<u64, u64, _, _>::try_from_shape(shape, reserve, IdentityBuildHasher, alloc)
+            .unwrap();
     for key in 0..32_u64 {
-        assert_eq!(
-            <FunnelTable<_, _, _, _> as map::TableBackend<_, _>>::insert(&mut table, key, key, key,),
-            None
-        );
+        assert_eq!(map::TableBackend::insert(&mut table, key, key, key), None);
     }
     let arena_bytes = table.arena.layout_size();
     let locations: Vec<_> = (0..32_u64)
         .map(|key| (key, table.find(&key, key).unwrap()))
         .collect();
-    let next = FunnelShape::for_insert_budget(512, reserve).unwrap();
+    let next = budget_shape(512, 3);
     fail.store(true, Ordering::SeqCst);
     assert_eq!(
         map::TableBackend::try_resize(&mut table, next.n),
@@ -3165,7 +3104,7 @@ fn for_insert_budget_by_scan(requested: usize, reserve: ReserveFraction) -> usiz
 #[cfg_attr(miri, ignore)]
 fn for_insert_budget_finds_the_smallest_valid_slot_count() {
     for exponent in 3..=10 {
-        let reserve = ReserveFraction::from_exponent(exponent).unwrap();
+        let reserve = reserve(exponent);
         for requested in [1, 2, 1_000, 20_000] {
             assert_eq!(
                 FunnelShape::for_insert_budget(requested, reserve)
@@ -3181,7 +3120,7 @@ fn for_insert_budget_finds_the_smallest_valid_slot_count() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn large_reserve_exponent_sizes_without_scanning_every_slot_count() {
-    let reserve = ReserveFraction::from_exponent(40).unwrap();
+    let reserve = reserve(40);
     let shape = FunnelShape::for_insert_budget(1, reserve).unwrap();
     assert!(FunnelShape::from_slots(shape.n - 1, reserve).is_err());
     assert!(crate::FunnelHashMap::<u64, u64>::try_with_capacity_and_reserve(1, reserve).is_err());
@@ -3194,18 +3133,8 @@ fn large_reserve_exponent_sizes_without_scanning_every_slot_count() {
 #[test]
 #[cfg_attr(miri, ignore = "walks hundreds of thousands of lookups twice")]
 fn first_match_lookup_agrees_with_the_ordered_walk_whenever_it_answers() {
-    const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
-    let feasible = |n: &usize, d: u32| {
-        FunnelShape::from_slots(*n, ReserveFraction::from_exponent(d).unwrap()).is_ok()
-    };
-    let shapes: Vec<(usize, u32)> = [(600, 3), (6_000, 3), (6_000, 4), (60_000, 9), (300_000, 3)]
-        .into_iter()
-        .map(|(at_least, d)| {
-            let n = (at_least..2 * at_least).find(|n| feasible(n, d));
-            (n.unwrap(), d)
-        })
-        .collect();
-    for (n, d) in shapes {
+    for (at_least, d) in [(600, 3), (6_000, 3), (6_000, 4), (60_000, 9), (300_000, 3)] {
+        let n = feasible_slots(at_least, d);
         for shared_fingerprint in [false, true] {
             let mut table = raw_table(n, d);
             let inserted = table.shape.max_insertions as u64;
@@ -3214,7 +3143,7 @@ fn first_match_lookup_agrees_with_the_ordered_walk_whenever_it_answers() {
             let shared = prf.prepare(0).fingerprint();
             let kept = |key: &u64| !shared_fingerprint || prf.prepare(*key).fingerprint() == shared;
             let keys: Vec<u64> = (0..)
-                .map(|index: u64| index.wrapping_mul(SPREAD))
+                .map(spread)
                 .filter(kept)
                 .take(2 * table.shape.max_insertions)
                 .collect();
@@ -3300,17 +3229,9 @@ fn first_match_walks_any_half_word_to_the_entry_of_its_lowest_bit() {
         0xDEAD_BEEF,
         u32::MAX,
     ];
-    let reserve = ReserveFraction::from_exponent(3).unwrap();
-    let headed = head_table(
-        FunnelShape::for_insert_budget(24, reserve).unwrap(),
-        reserve,
-    );
     let (wide, _) = smallest_wide_shape();
-    let wide_reserve = ReserveFraction::from_exponent(wide).unwrap();
-    let wide = head_table(
-        FunnelShape::for_insert_budget(24, wide_reserve).unwrap(),
-        wide_reserve,
-    );
+    let headed = shape_table(budget_shape(24, 3), 3);
+    let wide = shape_table(budget_shape(24, wide), wide);
     assert!(headed.shape.beta <= GROUP_SIZE);
     assert!(wide.shape.beta > GROUP_SIZE);
     for mut table in [headed, wide] {
@@ -3361,27 +3282,23 @@ fn first_match_walks_any_half_word_to_the_entry_of_its_lowest_bit() {
 #[test]
 #[cfg_attr(miri, ignore = "fills tens of thousands of slots")]
 fn removal_by_key_agrees_with_a_model_on_every_lookup_path() {
-    const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
-    let feasible = |n: &usize, d: u32| {
-        FunnelShape::from_slots(*n, ReserveFraction::from_exponent(d).unwrap()).is_ok()
-    };
     let check = |table: &FunnelTable<u64, u64, IdentityBuildHasher>,
                  model: &alloc::collections::BTreeMap<u64, u64>,
                  keys: u64| {
         assert_eq!(table.entries(), model.len());
         for index in 0..keys {
-            let key = index.wrapping_mul(SPREAD);
+            let key = spread(index);
             let found = table.find_entry(&key, key).map(|entry| entry.value);
             assert_eq!(found, model.get(&key).copied(), "index {index}");
         }
     };
     for (at_least, d) in [(600, 3), (6_000, 4), (60_000, 9)] {
-        let n = (at_least..2 * at_least).find(|n| feasible(n, d)).unwrap();
+        let n = feasible_slots(at_least, d);
         let mut table = raw_table(n, d);
         let mut model = alloc::collections::BTreeMap::new();
         let inserted = table.shape.max_insertions as u64 - 1;
         for index in 1..inserted {
-            let key = index.wrapping_mul(SPREAD);
+            let key = spread(index);
             assert_eq!(map::TableBackend::insert(&mut table, key, index, key), None);
             model.insert(key, index);
         }
@@ -3389,7 +3306,7 @@ fn removal_by_key_agrees_with_a_model_on_every_lookup_path() {
         check(&table, &model, keys);
         // Present and absent keys, interleaved.
         for index in (0..keys).filter(|index| index % 3 != 1) {
-            let key = index.wrapping_mul(SPREAD);
+            let key = spread(index);
             assert_eq!(
                 map::TableBackend::take(&mut table, &key, key),
                 model.remove_entry(&key),
@@ -3406,7 +3323,7 @@ fn removal_by_key_agrees_with_a_model_on_every_lookup_path() {
         check(&table, &model, keys);
         // Over tombstones, and into the slots they free.
         for index in (1..inserted).filter(|index| index % 3 == 0) {
-            let key = index.wrapping_mul(SPREAD);
+            let key = spread(index);
             assert_eq!(
                 map::TableBackend::insert(&mut table, key, !index, key),
                 None
@@ -3415,7 +3332,7 @@ fn removal_by_key_agrees_with_a_model_on_every_lookup_path() {
         }
         check(&table, &model, keys);
         for index in 0..keys {
-            let key = index.wrapping_mul(SPREAD);
+            let key = spread(index);
             assert_eq!(
                 map::TableBackend::take(&mut table, &key, key),
                 model.remove_entry(&key),
@@ -3484,22 +3401,11 @@ fn assert_keyed_lookups_answer_as_the_walk(
 #[test]
 #[cfg_attr(miri, ignore = "fills tens of thousands of slots")]
 fn keyed_operations_answer_as_the_ordered_walk_for_every_bucket_width() {
-    const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
-    let feasible = |n: &usize, d: u32| {
-        FunnelShape::from_slots(*n, ReserveFraction::from_exponent(d).unwrap()).is_ok()
-    };
     // Exponent `GROUP_SIZE / 2` gives buckets exactly one group wide.
     let exact = (6_000, u32::try_from(GROUP_SIZE / 2).unwrap());
     for (at_least, d) in [(6_000, 3), exact, (6_000, 5), (12_000, 7), (21_856, 10)] {
-        let n = (at_least..2 * at_least).find(|n| feasible(n, d)).unwrap();
-        let reserve = ReserveFraction::from_exponent(d).unwrap();
-        let mut table = DifferentialTable::try_from_shape(
-            FunnelShape::from_slots(n, reserve).unwrap(),
-            reserve,
-            IdentityBuildHasher,
-            Global,
-        )
-        .unwrap();
+        let n = feasible_slots(at_least, d);
+        let mut table = raw_table_of::<HashedKey, u64>(n, d);
         let budget = table.shape.max_insertions as u64;
         // Two keys past what the cluster's bucket in every level holds.
         let cluster = (table.shape.levels.len() * table.shape.beta + 2) as u64;
