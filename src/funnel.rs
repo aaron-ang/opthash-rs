@@ -12,7 +12,6 @@ use crate::error::{TryBuildError, TryReserveError};
 use crate::exact::probe::FunnelPrf;
 use crate::hasher::DefaultHashBuilder;
 use crate::raw::arena::{self, Arena, ArenaSlots, SlotEntry};
-use crate::raw::config::GROUP_SIZE;
 use crate::raw::control::CTRL_TOMBSTONE;
 use crate::raw::iter::OccupiedIndices;
 use crate::raw::prefetch;
@@ -35,7 +34,7 @@ use filter::{FilterTail, FilterUnit};
 use head::{HEAD_ENTRIES, HeadLevel};
 use lookup::{ENTRY_UNSETTLED, Found, FoundEntry, FoundLane, FunnelVacant};
 use shape::FunnelShape;
-use storage::{DenseScan, FlatStorage, FunnelGeneration, FunnelScan, FunnelScanMode};
+use storage::{FlatStorage, FunnelGeneration, FunnelScan};
 
 /// Paper-exact Funnel hashing within each table epoch. Deletion, growth, and
 /// exceptional collision recovery are built-in dynamic-map behavior beyond
@@ -513,32 +512,7 @@ where
 
     #[inline]
     fn scan(&self) -> FunnelScan {
-        FunnelScan {
-            // Dense scans avoid lane extraction for nearly every slot. Only
-            // sparse tables amortize masks over enough empty controls; choose
-            // once so draining cannot switch modes midway through a group.
-            mode: if self.entries() <= self.shape.slots / 4 {
-                FunnelScanMode::Sparse(OccupiedIndices::new())
-            } else {
-                FunnelScanMode::Dense(
-                    if self.shape.beta < GROUP_SIZE && self.shape.primary_offset != 0 {
-                        DenseScan {
-                            next: 0,
-                            lane_end: self.shape.beta,
-                            lanes: self.shape.beta,
-                            padded_end: self.shape.primary_offset,
-                        }
-                    } else {
-                        DenseScan {
-                            next: 0,
-                            lane_end: self.shape.slots,
-                            lanes: 0,
-                            padded_end: 0,
-                        }
-                    },
-                )
-            },
-        }
+        FunnelScan::new(&self.shape, self.entries())
     }
 
     #[inline]
@@ -584,39 +558,12 @@ where
         storage: &mut FunnelGeneration<K, V>,
         scan: &mut FunnelScan,
         init: B,
-        mut f: impl FnMut(B, (K, V)) -> B,
+        f: impl FnMut(B, (K, V)) -> B,
     ) -> B {
-        if let FunnelScanMode::Dense(_) = scan.mode {
-            let mut acc = init;
-            // SAFETY: the caller's scan belongs to this storage.
-            while let Some(entry) = unsafe { Self::storage_take_next(storage, scan) } {
-                acc = f(acc, (entry.key, entry.value));
-            }
-            return acc;
+        // SAFETY: the caller's scan belongs to this storage.
+        unsafe {
+            storage::take_fold_in_storage(&mut storage.storage, storage.shape.slots, scan, init, f)
         }
-        // The scan is exhausted up front, so it yields nothing more even if
-        // `f` unwinds partway.
-        let slots = storage.shape.slots;
-        let exhausted = FunnelScanMode::Dense(DenseScan {
-            next: slots,
-            lane_end: slots,
-            lanes: 0,
-            padded_end: 0,
-        });
-        let FunnelScanMode::Sparse(cursor) = mem::replace(&mut scan.mode, exhausted) else {
-            unreachable!("a dense scan returned above");
-        };
-        cursor.fold(&mut storage.storage, init, |acc, region, slot| {
-            // SAFETY: the caller's scan belongs to this storage, so `slot`
-            // is occupied and in bounds; the entry is read out once and the
-            // tombstone keeps the slot from being read or dropped again.
-            let entry = unsafe {
-                let entry = region.take(slot);
-                region.mark_tombstone(slot);
-                entry
-            };
-            f(acc, (entry.key, entry.value))
-        })
     }
 
     fn drop_storage_values(storage: &mut FunnelGeneration<K, V>) {

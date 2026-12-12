@@ -13,6 +13,7 @@ use super::filter::{
 use super::lifecycle::FUNNEL_PROBE_SEED;
 use super::placement::Vacancy;
 use super::shape::LevelShape;
+use super::storage::FunnelScanMode;
 use super::*;
 use crate::capacity;
 use crate::exact::geometry::{self, PaperConfig};
@@ -23,6 +24,7 @@ use crate::exact::probe::{
 use crate::exact::reference::{ScalarFunnel, ScalarFunnelInsert, ScalarFunnelLocation};
 use crate::map::TableBackend;
 use crate::membership;
+use crate::raw::config::GROUP_SIZE;
 use crate::raw::control::{self, CTRL_EMPTY};
 use crate::raw::rebuild;
 use crate::test_support::{

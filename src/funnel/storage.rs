@@ -1,6 +1,7 @@
 //! Funnel's flat storage, its arena layout, scans, and the generation a resize or drain detaches.
 
 use core::fmt;
+use core::mem;
 use core::mem::MaybeUninit;
 
 use allocator_api2::alloc::{Allocator, Layout};
@@ -22,6 +23,29 @@ pub struct FunnelScan {
     pub(super) mode: FunnelScanMode,
 }
 
+impl FunnelScan {
+    /// A scan of a table with `shape` that holds `entries` entries. Dense
+    /// scans avoid lane extraction for nearly every slot. Only sparse tables
+    /// amortize masks over enough empty controls; the mode is chosen once so
+    /// draining cannot switch it midway through a group.
+    #[inline]
+    pub(super) fn new(shape: &FunnelShape, entries: usize) -> Self {
+        let mode = if entries <= shape.slots / 4 {
+            FunnelScanMode::Sparse(OccupiedIndices::new())
+        } else if shape.beta < GROUP_SIZE && shape.primary_offset != 0 {
+            FunnelScanMode::Dense(DenseScan {
+                next: 0,
+                lane_end: shape.beta,
+                lanes: shape.beta,
+                padded_end: shape.primary_offset,
+            })
+        } else {
+            FunnelScanMode::Dense(DenseScan::flat(0, shape.slots))
+        };
+        Self { mode }
+    }
+}
+
 /// A slot-by-slot scan over the lanes that can hold entries. Below
 /// `padded_end` a bucket's group holds its `lanes` lanes and then padding,
 /// so the scan runs to `lane_end`, the end of the current bucket's lanes, and
@@ -33,6 +57,19 @@ pub(super) struct DenseScan {
     pub(super) lane_end: usize,
     pub(super) lanes: usize,
     pub(super) padded_end: usize,
+}
+
+impl DenseScan {
+    /// A scan of the slots from `next` to `slots` with no padded buckets.
+    #[inline]
+    fn flat(next: usize, slots: usize) -> Self {
+        Self {
+            next,
+            lane_end: slots,
+            lanes: 0,
+            padded_end: 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -102,6 +139,48 @@ pub(super) unsafe fn take_next_in_storage<K, V>(
     // SAFETY: a scan of this storage yields in-bounds slots.
     unsafe { storage.mark_tombstone(slot) };
     Some(entry)
+}
+
+/// Moves every remaining occupied entry of `storage`, which holds `slots`
+/// slots, out through `f`, marking each slot a tombstone. Counters are left
+/// alone.
+///
+/// # Safety
+///
+/// As for [`take_next_in_storage`].
+#[inline]
+pub(super) unsafe fn take_fold_in_storage<K, V, B>(
+    storage: &mut FlatStorage<SlotEntry<K, V>>,
+    slots: usize,
+    scan: &mut FunnelScan,
+    init: B,
+    mut f: impl FnMut(B, (K, V)) -> B,
+) -> B {
+    if let FunnelScanMode::Dense(_) = scan.mode {
+        let mut acc = init;
+        // SAFETY: the caller's contract.
+        while let Some(entry) = unsafe { take_next_in_storage(storage, slots, scan) } {
+            acc = f(acc, (entry.key, entry.value));
+        }
+        return acc;
+    }
+    // The scan is exhausted up front, so it yields nothing more even if
+    // `f` unwinds partway.
+    let exhausted = FunnelScanMode::Dense(DenseScan::flat(slots, slots));
+    let FunnelScanMode::Sparse(cursor) = mem::replace(&mut scan.mode, exhausted) else {
+        unreachable!("a dense scan returned above");
+    };
+    cursor.fold(storage, init, |acc, region, slot| {
+        // SAFETY: the caller's scan belongs to this storage, so `slot` is
+        // occupied and in bounds; the entry is read out once and the
+        // tombstone keeps the slot from being read or dropped again.
+        let entry = unsafe {
+            let entry = region.take(slot);
+            region.mark_tombstone(slot);
+            entry
+        };
+        f(acc, (entry.key, entry.value))
+    })
 }
 
 pub(crate) struct FlatStorage<T> {
