@@ -241,6 +241,22 @@ impl<T> Level<T> {
         self.tombstones() as usize > capacity::tombstone_cleanup_threshold(self.capacity as usize)
     }
 
+    /// Marks `slot`, whose live entry was moved out, a counted tombstone.
+    ///
+    /// # Safety
+    ///
+    /// `slot` is in bounds.
+    #[inline]
+    pub(super) unsafe fn entomb(&mut self, slot: usize) {
+        // SAFETY: the caller's contract.
+        unsafe { self.mark_tombstone(slot) };
+        self.counters_mut().remove_one();
+        debug_assert!(
+            self.tombstones() <= self.capacity,
+            "a level counts more tombstones than it has slots"
+        );
+    }
+
     /// Moves every live entry out through `visit` and resets the level to
     /// empty. Each moved slot becomes a counted tombstone before `visit`
     /// runs, and controls return to `EMPTY` only after the last entry, so a
@@ -254,8 +270,7 @@ impl<T> Level<T> {
             // moved out before the slot is marked.
             let entry = unsafe { self.take(slot) };
             // SAFETY: `slot` is in bounds, as above.
-            unsafe { self.mark_tombstone(slot) };
-            self.counters_mut().remove_one();
+            unsafe { self.entomb(slot) };
             visit(entry);
         }
         self.clear_all_controls();

@@ -473,17 +473,9 @@ where
 
     #[inline]
     fn extract_finish(&mut self, (level_idx, slot_idx): (usize, usize)) {
-        {
-            // SAFETY: a live location names one of this table's levels.
-            let level = unsafe { self.levels.get_unchecked_mut(level_idx) };
-            // SAFETY: and an in-bounds slot of it.
-            unsafe { level.mark_tombstone(slot_idx) };
-            level.counters_mut().remove_one();
-            debug_assert!(
-                level.tombstones() <= level.capacity,
-                "a level counts more tombstones than it has slots"
-            );
-        }
+        // SAFETY: a live location names an in-bounds slot of one of this
+        // table's levels.
+        unsafe { self.levels.get_unchecked_mut(level_idx).entomb(slot_idx) };
         self.scheduler.note_removal();
     }
 
