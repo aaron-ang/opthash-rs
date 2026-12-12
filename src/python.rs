@@ -2276,7 +2276,7 @@ macro_rules! define_map_classes {
 
 /// A key iterator pyclass over a snapshot taken at `__iter__`, so it holds no
 /// borrow of its collection. `__next__` raises once the collection's
-/// generation moves past `expected_gen`, and takes each slot rather than
+/// generation differs from `expected_gen`, and takes each slot rather than
 /// cloning it, saving a refcount bump per yield.
 macro_rules! define_iter {
     ($Iter:ident, $iter_name:literal, $PyMap:ident) => {
