@@ -3460,9 +3460,10 @@ macro_rules! define_set_classes {
                 others: &Bound<PyTuple>,
                 py: Python,
             ) -> PyResult<()> {
-                match others.as_slice() {
-                    [other] => Self::__iand__(slf, other, py),
-                    _ => Self::intersect_in_place(slf, others, py),
+                if others.len() == 1 {
+                    Self::__iand__(slf, &others.get_item(0)?, py)
+                } else {
+                    Self::intersect_in_place(slf, others, py)
                 }
             }
 
