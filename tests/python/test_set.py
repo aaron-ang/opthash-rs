@@ -1,7 +1,9 @@
 import operator
-from collections import abc
+from collections import OrderedDict, abc
 
 import pytest
+
+import opthash
 
 
 class _Reentrant:
@@ -540,6 +542,10 @@ _SUBCLASS_OPS = [
     operator.or_,
     operator.xor,
     operator.eq,
+    operator.le,
+    operator.lt,
+    operator.ge,
+    operator.gt,
     operator.isub,
     operator.iand,
     operator.ior,
@@ -568,3 +574,44 @@ def test_set_ops_read_a_set_subclass_as_set_does(set_cls, lying, elements, op):
 
     other = lying([1, 3])
     assert outcome(op(set_cls(elements), other)) == outcome(op(set(elements), other))
+
+
+_ORDER_OPS = [
+    pytest.param(operator.le, id="le"),
+    pytest.param(operator.lt, id="lt"),
+    pytest.param(operator.ge, id="ge"),
+    pytest.param(operator.gt, id="gt"),
+]
+
+
+@pytest.mark.parametrize("op", _ORDER_OPS)
+def test_ordering_matches_set(set_cls, op):
+    samples = [[], [1], [1, 2], [2, 3], [1, 2, 3]]
+    for a in samples:
+        for b in samples:
+            want = op(set(a), set(b))
+            assert op(set_cls(a), set(b)) == want
+            assert op(set_cls(a), frozenset(b)) == want
+            assert op(set_cls(a), set_cls(b)) == want
+            assert op(opthash.ElasticHashSet(a), opthash.FunnelHashSet(b)) == want
+            assert op(set(a), set_cls(b)) == want
+            view = dict.fromkeys(b).keys()
+            assert op(set_cls(a), view) == op(set(a), view)
+            assert op(view, set_cls(a)) == op(view, set(a))
+            ordered = OrderedDict.fromkeys(b).keys()
+            assert op(set_cls(a), ordered) == op(set(a), ordered)
+    with pytest.raises(TypeError):
+        op(set_cls([1]), [1])
+
+
+@pytest.mark.parametrize("op", _ORDER_OPS)
+@pytest.mark.parametrize("a", [[], [1], [1, 2]])
+def test_ordering_against_items_matches_set(set_cls, op, a):
+    items = {1: []}.items()
+    try:
+        want = op(set(a), items)
+    except TypeError:
+        with pytest.raises(TypeError):
+            op(set_cls(a), items)
+    else:
+        assert op(set_cls(a), items) == want

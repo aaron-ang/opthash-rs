@@ -77,7 +77,7 @@ def test_shared_set(set_cls):
             len(s)
             if i % 10 == 0:
                 assert s == s  # noqa: PLR0124 - locks one object twice
-                assert s.issubset(s)
+                assert s <= s  # noqa: PLR0124 - locks one object twice
                 s | s
                 s & s.copy()
                 s - s.copy()

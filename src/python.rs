@@ -17,7 +17,9 @@ use pyo3::prelude::*;
 use pyo3::pyclass::boolean_struct::False;
 use pyo3::sync::PyOnceLock;
 use pyo3::type_object::PyTypeCheck;
-use pyo3::types::{PyDict, PyFrozenSet, PyIterator, PyList, PySet, PyString, PyTuple, PyType};
+use pyo3::types::{
+    PyBool, PyDict, PyFrozenSet, PyIterator, PyList, PySet, PyString, PyTuple, PyType,
+};
 use pyo3::{Borrowed, PyClass};
 
 use crate::map::{HashMap, TableBackend};
@@ -2902,6 +2904,113 @@ where
     Ok(!set_any_item(&mut Reader::new(set), other, false, py)?)
 }
 
+/// Whether `other` is a `dict` keys or items view, which a `set` orders
+/// against: the view's own comparison accepts only builtin sets.
+fn is_dict_set_view(other: &Bound<PyAny>) -> PyResult<bool> {
+    static TYPES: PyOnceLock<[Py<PyType>; 2]> = PyOnceLock::new();
+    let py = other.py();
+    let types = TYPES.get_or_try_init(py, || -> PyResult<_> {
+        let dict = PyDict::new(py);
+        Ok([
+            dict.call_method0("keys")?.get_type().unbind(),
+            dict.call_method0("items")?.get_type().unbind(),
+        ])
+    })?;
+    let ty = other.get_type();
+    for view in types {
+        if ty.is_subclass(view.bind(py))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// `set`'s `<=` (`subset`) or `>=` comparison with `other`, or `<` or `>`
+/// with `strict`. As with `set`, an `other` that is neither a set nor a
+/// `dict` keys or items view gets `NotImplemented`, so its own reflected
+/// method decides.
+fn set_order<'py, P, S>(
+    set: &Bound<'py, S>,
+    other: &Bound<'py, PyAny>,
+    subset: bool,
+    strict: bool,
+) -> PyResult<Bound<'py, PyAny>>
+where
+    P: TableBackend<HashedAny, ()>,
+    S: Keyed<Table = SetTable<P>> + PyClass,
+{
+    let py = set.py();
+    if is_dict_set_view(other)? {
+        let ordered = locked(set, || set_order_view(set, other, subset, strict))?;
+        return Ok(PyBool::new(py, ordered).to_owned().into_any());
+    }
+    if !(other.is_instance_of::<PySet>()
+        || other.is_instance_of::<PyFrozenSet>()
+        || other.is_instance_of::<PyElasticHashSet>()
+        || other.is_instance_of::<PyFunnelHashSet>())
+    {
+        return Ok(py.NotImplemented().into_bound(py));
+    }
+    let ordered = locked_with(set, other, || {
+        if strict {
+            let mine = set.try_borrow()?.table().len();
+            let theirs = match lookup_size::<S>(other, false)? {
+                Some(len) => len,
+                None => other.len()?,
+            };
+            if (subset && mine >= theirs) || (!subset && mine <= theirs) {
+                return Ok(false);
+            }
+        }
+        if subset {
+            set_issubset(set, other, py)
+        } else {
+            set_issuperset(set, other, py)
+        }
+    })?;
+    Ok(PyBool::new(py, ordered).to_owned().into_any())
+}
+
+/// [`set_order`] against a `dict` keys or items view, as the view orders
+/// itself against a `set`: sizes first, then each element of the smaller
+/// side looked up in the other, so a subset test hashes no item of the view.
+fn set_order_view<P, S>(
+    set: &Bound<S>,
+    view: &Bound<PyAny>,
+    subset: bool,
+    strict: bool,
+) -> PyResult<bool>
+where
+    P: TableBackend<HashedAny, ()>,
+    S: Keyed<Table = SetTable<P>> + PyClass,
+{
+    let py = set.py();
+    let (mine, theirs) = (set.try_borrow()?.table().len(), view.len()?);
+    let (small, large) = if subset {
+        (mine, theirs)
+    } else {
+        (theirs, mine)
+    };
+    if small > large || (strict && small == large) {
+        return Ok(false);
+    }
+    if !subset {
+        return Ok(!set_any_item(&mut Reader::new(set), view, false, py)?);
+    }
+    let elements: Vec<Py<PyAny>> = set
+        .try_borrow()?
+        .table()
+        .iter()
+        .map(|x| x.obj_clone_ref(py))
+        .collect();
+    for x in elements {
+        if !view.contains(x)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Whether `set` equals `other`: same length and membership. A non-set-like
 /// `other` is unequal.
 fn set_eq<P, S>(set: &Bound<S>, other: &Bound<PyAny>, py: Python) -> PyResult<bool>
@@ -3326,6 +3435,34 @@ macro_rules! define_set_classes {
 
             fn __eq__(slf: &Bound<Self>, other: &Bound<PyAny>) -> PyResult<bool> {
                 locked_with(slf, other, || set_eq(slf, other, slf.py()))
+            }
+
+            fn __le__<'py>(
+                slf: &Bound<'py, Self>,
+                other: &Bound<'py, PyAny>,
+            ) -> PyResult<Bound<'py, PyAny>> {
+                set_order(slf, other, true, false)
+            }
+
+            fn __lt__<'py>(
+                slf: &Bound<'py, Self>,
+                other: &Bound<'py, PyAny>,
+            ) -> PyResult<Bound<'py, PyAny>> {
+                set_order(slf, other, true, true)
+            }
+
+            fn __ge__<'py>(
+                slf: &Bound<'py, Self>,
+                other: &Bound<'py, PyAny>,
+            ) -> PyResult<Bound<'py, PyAny>> {
+                set_order(slf, other, false, false)
+            }
+
+            fn __gt__<'py>(
+                slf: &Bound<'py, Self>,
+                other: &Bound<'py, PyAny>,
+            ) -> PyResult<Bound<'py, PyAny>> {
+                set_order(slf, other, false, true)
             }
 
             fn __or__(slf: &Bound<Self>, other: &Bound<PyAny>) -> PyResult<Self> {
