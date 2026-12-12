@@ -240,18 +240,15 @@ where
     /// alone names its level.
     #[inline]
     pub(super) fn level_bit(&self, slot: usize) -> u16 {
-        let levels = &self.shape.levels;
-        let overflow_start = levels
-            .get(OVERFLOW_LEVEL)
-            .map_or(self.shape.primary_offset, |level| level.offset);
-        if slot >= overflow_start {
+        if slot >= self.level_bin_start(OVERFLOW_LEVEL) {
             return OVERFLOW_LEVEL_BIT;
         }
         // Level zero starts at slot zero, so the later levels starting at or
         // before `slot` count up to its level. Most entries sit in the first
         // few levels, so the walk is short.
         level_bit_of(
-            levels
+            self.shape
+                .levels
                 .iter()
                 .skip(1)
                 .take_while(|level| level.offset <= slot)
