@@ -14,7 +14,6 @@ use crate::exact::probe::{self, PreparedFastFunnelProbe};
 use crate::raw::arena::{ArenaSlots, SlotEntry};
 use crate::raw::bitmask::{BITMASK_STRIDE, LEAD_ORIGIN};
 use crate::raw::config::GROUP_SIZE;
-use crate::raw::control;
 use crate::raw::simd;
 
 /// Entries of [`FunnelTable::head`]: one for each count of leading zeros a
@@ -49,17 +48,7 @@ impl<T> HeadLevel<T> {
         ctrl: ptr::null_mut(),
         lead_origin: ptr::null_mut(),
     };
-}
 
-impl<T> Clone for HeadLevel<T> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<T> Copy for HeadLevel<T> {}
-
-impl<T> HeadLevel<T> {
     /// Whether this entry stands for a level the head does not hold: every
     /// level of a shape without slots, and the overflow levels.
     #[inline]
@@ -110,6 +99,14 @@ impl<T> HeadLevel<T> {
         unsafe { self.lead_origin.sub(LEAD_ORIGIN).add(slot) }
     }
 }
+
+impl<T> Clone for HeadLevel<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for HeadLevel<T> {}
 
 /// Writes `head` as the head of a table with `shape` over `storage`: an
 /// entry for each level that owns a level-bin bit, addressing the head
@@ -320,6 +317,8 @@ where
         debug_assert_ne!(self.membership.region.words, 0);
         #[cfg(debug_assertions)]
         {
+            use crate::raw::control;
+
             let slot = self.slot_of(NonNull::new(vacancy.lane).unwrap());
             assert_eq!(vacancy.level_bit, self.level_bit(slot));
             // SAFETY: a vacancy is a slot of the storage.
