@@ -76,14 +76,7 @@ impl ExactTrace {
         let reserve = ReserveFraction::from_exponent(reserve_exponent).unwrap();
         let config = PaperConfig::new(n, reserve_exponent).unwrap();
         let plan = config.elastic_plan();
-        let table = ElasticTable::<u64, u64, IdentityBuildHasher>::
-        try_with_slots_and_reserve_fraction_and_hasher_in(
-            n,
-            reserve,
-            IdentityBuildHasher,
-            Global,
-        )
-        .unwrap();
+        let table = table_of(n, reserve, IdentityBuildHasher);
         assert_eq!(
             table
                 .levels
@@ -115,88 +108,72 @@ impl ExactTrace {
     /// Inserts `identity` into both and returns the level it went to.
     fn insert(&mut self, identity: u64) -> usize {
         let Self { table, scalar } = self;
-        {
-            let prepared = PreparedElasticRoute::new(identity);
-            assert_eq!(table.hash_builder.hash_one(identity), identity);
-            assert!(table.live() < table.max_insertions);
-            let target = table.scheduler.target(table.live());
-            let placement = table.choose_slot::<false>(prepared.probe, target).unwrap();
-            let expected = scalar.insert(identity);
-            let global_slot = table.levels[..placement.level]
-                .iter()
-                .map(ArenaSlots::capacity)
-                .sum::<usize>()
-                + placement.slot;
+        let prepared = PreparedElasticRoute::new(identity);
+        assert_eq!(table.hash_builder.hash_one(identity), identity);
+        assert!(table.live() < table.max_insertions);
+        let target = table.scheduler.target(table.live());
+        let placement = table.choose_slot::<false>(prepared.probe, target).unwrap();
+        let expected = scalar.insert(identity);
+        let global_slot = table.levels[..placement.level]
+            .iter()
+            .map(ArenaSlots::capacity)
+            .sum::<usize>()
+            + placement.slot;
 
-            // The oracle's case label is not carried by the table; its
-            // observable outcome (level, slot, and paper position) is.
-            assert_eq!(placement.level, expected.location.level);
-            assert_eq!(placement.slot, expected.location.slot_in_level);
-            assert_eq!(global_slot, expected.location.global_slot);
-            assert_eq!(placement.phi(), expected.phi);
-            assert_eq!(
-                placement.phi(),
-                probe::elastic_phi(
-                    expected.location.level as u128 + 1,
-                    u128::from(expected.paper_probe)
-                )
-                .unwrap()
-            );
+        // The oracle's case label is not carried by the table; its
+        // observable outcome (level, slot, and paper position) is.
+        assert_eq!(placement.level, expected.location.level);
+        assert_eq!(placement.slot, expected.location.slot_in_level);
+        assert_eq!(global_slot, expected.location.global_slot);
+        assert_eq!(placement.phi(), expected.phi);
+        assert_eq!(
+            placement.phi(),
+            probe::elastic_phi(
+                expected.location.level as u128 + 1,
+                u128::from(expected.paper_probe)
+            )
+            .unwrap()
+        );
 
-            assert_eq!(
-                table.place_new_entry(
-                    identity,
-                    identity,
-                    prepared,
-                    control::control_fingerprint_low(identity),
-                    placement,
-                ),
-                (placement.level, placement.slot)
-            );
-            assert_eq!(
-                table
-                    .levels
-                    .iter()
-                    .map(|level| table.live_in(level) as usize)
-                    .collect::<Vec<_>>(),
-                scalar.level_occupancy()
-            );
-            assert_eq!(
-                table.find_slot_indices_prepared(
-                    &identity,
-                    prepared,
-                    control::control_fingerprint_low(identity),
-                ),
-                Some((placement.level, placement.slot))
-            );
-            let query = scalar.query(identity);
-            assert_eq!(query.global_slot, global_slot);
-            assert!(
-                query.found_position <= placement.phi(),
-                "lookup order visits phi={} no later than placement phi={}",
-                query.found_position,
-                placement.phi()
-            );
-            placement.level
-        }
+        assert_eq!(
+            table.place_new_entry(
+                identity,
+                identity,
+                prepared,
+                control::control_fingerprint_low(identity),
+                placement,
+            ),
+            (placement.level, placement.slot)
+        );
+        self.assert_occupancy_matches();
+        let table = &self.table;
+        assert_eq!(
+            table.find(&identity, identity),
+            Some((placement.level, placement.slot))
+        );
+        let query = self.scalar.query(identity);
+        assert_eq!(query.global_slot, global_slot);
+        assert!(
+            query.found_position <= placement.phi(),
+            "lookup order visits phi={} no later than placement phi={}",
+            query.found_position,
+            placement.phi()
+        );
+        placement.level
     }
 
     /// Removes `identity` from both.
     fn remove(&mut self, identity: u64) {
-        let prepared = PreparedElasticRoute::new(identity);
-        let location = self
-            .table
-            .find_slot_indices_prepared(
-                &identity,
-                prepared,
-                control::control_fingerprint_low(identity),
-            )
-            .unwrap();
+        let location = self.table.find(&identity, identity).unwrap();
         assert_eq!(
             map::TableBackend::remove(&mut self.table, location),
             (identity, identity)
         );
         self.scalar.remove(identity);
+        self.assert_occupancy_matches();
+    }
+
+    fn assert_occupancy_matches(&self) {
         assert_eq!(
             self.table
                 .levels
@@ -208,15 +185,124 @@ impl ExactTrace {
     }
 }
 
-/// An empty table of `slots` slots at the default reserve.
-fn table_with_slots<S: BuildHasher>(slots: usize, hash_builder: S) -> ElasticTable<u64, u64, S> {
+/// An empty table of `slots` slots at `reserve`.
+fn table_of<K: Eq + Hash, V, S: BuildHasher>(
+    slots: usize,
+    reserve: ReserveFraction,
+    hash_builder: S,
+) -> ElasticTable<K, V, S> {
     ElasticTable::try_with_slots_and_reserve_fraction_and_hasher_in(
         slots,
-        ReserveFraction::DEFAULT,
+        reserve,
         hash_builder,
         Global,
     )
     .unwrap()
+}
+
+/// An empty table of `slots` slots at the default reserve.
+fn table_with_slots<S: BuildHasher>(slots: usize, hash_builder: S) -> ElasticTable<u64, u64, S> {
+    table_of(slots, ReserveFraction::DEFAULT, hash_builder)
+}
+
+/// An empty table sized for `capacity` inserts at the default reserve.
+fn fixed_table<K: Eq + Hash, V>(capacity: usize) -> ElasticTable<K, V, FixedHashBuilder> {
+    ElasticTable::with_capacity_and_reserve_and_hasher_in(
+        capacity,
+        ReserveFraction::DEFAULT,
+        fixed_hasher(),
+        Global,
+    )
+}
+
+/// An `ElasticHashMap` whose `u64` keys are their own hashes.
+fn identity_map(capacity: usize) -> ElasticHashMap<u64, u64, IdentityBuildHasher> {
+    ElasticHashMap::with_capacity_and_hasher(capacity, IdentityBuildHasher)
+}
+
+/// Inserts each of `keys` as its own value, asserting it was absent.
+fn insert_new<S: BuildHasher>(
+    table: &mut ElasticTable<u64, u64, S>,
+    keys: impl IntoIterator<Item = u64>,
+) {
+    for key in keys {
+        let hash = table.hash_builder.hash_one(key);
+        assert_eq!(table.insert(key, key, hash), None);
+    }
+}
+
+/// Whether the membership filter passes `hash`.
+fn filter_passes<K: Eq + Hash, V, S: BuildHasher, A: Allocator + Clone>(
+    table: &ElasticTable<K, V, S, A>,
+    hash: u64,
+) -> bool {
+    table
+        .route_filter(PreparedElasticRoute::new(hash))
+        .maybe_present
+}
+
+/// Whether some level past the first holds an entry.
+fn spilled_past_level_zero<K: Eq + Hash, V, S: BuildHasher>(table: &ElasticTable<K, V, S>) -> bool {
+    table
+        .levels
+        .iter()
+        .skip(1)
+        .any(|level| table.live_in(level) > 0)
+}
+
+/// Whether some placement went off its probes.
+fn flagged_exceptional<K, V, S, A: Allocator + Clone>(table: &ElasticTable<K, V, S, A>) -> bool {
+    table.probe_high_water & EXCEPTIONAL_PLACEMENT_FLAG != 0
+}
+
+/// Writes `key` into `slot` of `level` behind the placement's back, counted
+/// as a placement.
+fn plant<S>(table: &mut ElasticTable<u64, u64, S>, level: usize, slot: usize, key: u64, control: u8)
+where
+    S: BuildHasher,
+{
+    assert!(slot < table.levels[level].capacity());
+    // SAFETY: `slot` is in bounds.
+    unsafe {
+        table.levels[level].write_with_control(slot, SlotEntry { key, value: key }, control);
+    }
+    let counters = table.levels[level].counters_mut();
+    table.uncounted.count_one(&mut counters.len);
+    table.placed += 1;
+}
+
+/// Inserts `key` by the general insert alone and returns the value it
+/// replaced.
+fn general_insert(
+    table: &mut ElasticTable<u64, u64, FixedHashBuilder>,
+    key: u64,
+    value: u64,
+    hash: u64,
+) -> Option<u64> {
+    if let Some(location) = table.find(&key, hash) {
+        return Some(table.replace_value(location, value));
+    }
+    table.insert_for_vacant_entry_prepared(
+        key,
+        value,
+        PreparedElasticRoute::new(hash),
+        control::control_fingerprint_low(hash),
+    );
+    None
+}
+
+/// Twin tables agree on each level's live count, tombstones and scheduled
+/// probes.
+fn assert_levels_match<S: BuildHasher>(
+    ours: &ElasticTable<u64, u64, S>,
+    theirs: &ElasticTable<u64, u64, S>,
+) {
+    assert_eq!(ours.levels.len(), theirs.levels.len());
+    for (a, b) in ours.levels.iter().zip(&theirs.levels) {
+        assert_eq!(ours.live_in(a), theirs.live_in(b));
+        assert_eq!(a.tombstones(), b.tombstones());
+        assert_eq!(a.scheduled_probes, b.scheduled_probes);
+    }
 }
 
 /// Advances a 64-bit linear congruential generator and returns its new state.
@@ -348,13 +434,12 @@ fn compact_query_counters_cover_every_supported_geometry() {
     {
         let max_slots = usize::try_from(MAX_ELASTIC_SLOTS).unwrap();
         assert!(ElasticGeometry::for_insert_budget(max_slots, ReserveFraction::DEFAULT).is_none());
-        let result = ElasticTable::<u64, u64, IdentityBuildHasher>::
-            try_with_slots_and_reserve_fraction_and_hasher_in(
-                max_slots + 1,
-                ReserveFraction::DEFAULT,
-                IdentityBuildHasher,
-                Global,
-            );
+        let result = ElasticTable::<u64, u64, _>::try_with_slots_and_reserve_fraction_and_hasher_in(
+            max_slots + 1,
+            ReserveFraction::DEFAULT,
+            IdentityBuildHasher,
+            Global,
+        );
         assert!(matches!(result, Err(TryReserveError::CapacityOverflow)));
     }
     assert!(probe::elastic_phi(1, 383).unwrap() <= QUERY_POSITION_CAP);
@@ -365,14 +450,11 @@ fn compact_query_counters_cover_every_supported_geometry() {
         });
     }
 
-    let mut table = ElasticTable::<u64, u64, IdentityBuildHasher>::
-        try_with_slots_and_reserve_fraction_and_hasher_in(
-            31,
-            ReserveFraction::from_exponent(4).unwrap(),
-            IdentityBuildHasher,
-            Global,
-        )
-        .unwrap();
+    let mut table: ElasticTable<u64, u64, _> = table_of(
+        31,
+        ReserveFraction::from_exponent(4).unwrap(),
+        IdentityBuildHasher,
+    );
     table.schedule_levels_through(table.levels.len() - 1);
     table.extend_probe_schedule(QUERY_POSITION_CAP);
     assert!(
@@ -493,13 +575,6 @@ fn query_schedule_holds_every_route_once_in_position_order() {
     table.schedule_levels_through(table.levels.len() - 1);
     table.extend_probe_schedule(QUERY_POSITION_CAP);
 
-    let mut expected = Vec::new();
-    for level in 0..table.levels.len() {
-        for_each_phi_route(level, 1, QUERY_POSITION_CAP, |paper_probe, phi| {
-            expected.push((phi, level, paper_probe - 1));
-        });
-    }
-    expected.sort_unstable();
     let scheduled = table
         .probe_schedule
         .routes()
@@ -524,10 +599,7 @@ fn query_schedule_holds_every_route_once_in_position_order() {
         .collect::<Vec<_>>();
     assert_eq!(
         scheduled,
-        expected
-            .iter()
-            .map(|&(_, level, logical)| (level, logical))
-            .collect::<Vec<_>>()
+        routes_in_position_order(table.levels.len(), QUERY_POSITION_CAP)
     );
 }
 
@@ -574,7 +646,7 @@ fn lookups_find_every_live_entry_after_a_clear_that_panicked() {
 
         // The interrupted drain reads as a run of removals: nothing is
         // flagged exceptional, and later inserts place without a recovery.
-        assert_eq!(map.table().probe_high_water & EXCEPTIONAL_PLACEMENT_FLAG, 0);
+        assert!(!flagged_exceptional(map.table()));
         let recoveries = map.epoch().placement_recoveries;
         let live = map.len();
         for key in KEYS as u64..2 * KEYS as u64 {
@@ -663,13 +735,7 @@ fn caught_hash_panic_during_a_rebuild_keeps_uncounted_settled_inserts() {
 #[test]
 fn level_counters_sit_ahead_of_their_control_bytes_without_overlap() {
     for capacity in [1, 2, 7, 56, 300, 1792, 5000] {
-        let mut table =
-            ElasticTable::<u64, u64, FixedHashBuilder>::with_capacity_and_reserve_and_hasher_in(
-                capacity,
-                ReserveFraction::DEFAULT,
-                fixed_hasher(),
-                Global,
-            );
+        let mut table = fixed_table::<u64, u64>(capacity);
         let layout =
             geometry::elastic_arena_layout::<u64, u64>(table.total_slots, table.levels.len())
                 .unwrap();
@@ -755,13 +821,7 @@ fn elastic_metadata_is_appended_without_moving_control_or_data() {
     assert_layout::<OverAligned, OverAligned>();
     assert!(mem::size_of::<TailWord>() <= 4 * FILTER_SLOTS_PER_WORD);
 
-    let table =
-        ElasticTable::<OverAligned, OverAligned, FixedHashBuilder>::with_capacity_and_reserve_and_hasher_in(
-            64,
-            ReserveFraction::DEFAULT,
-            fixed_hasher(),
-            Global,
-        );
+    let table = fixed_table::<OverAligned, OverAligned>(64);
     let layout = geometry::elastic_arena_layout::<OverAligned, OverAligned>(
         table.total_slots,
         table.levels.len(),
@@ -834,7 +894,7 @@ fn batch_target_follows_the_live_count_in_both_directions() {
 fn pop_first_churn_restores_paper_placement() {
     test_support::assert_pop_first_churn_restores_paper_placement::<
         ElasticTable<u64, u64, FixedHashBuilder>,
-    >(|table| table.probe_high_water & EXCEPTIONAL_PLACEMENT_FLAG != 0);
+    >(flagged_exceptional);
 }
 
 #[test]
@@ -898,15 +958,10 @@ fn metadata_place_matches_its_restatement() {
 #[test]
 fn elastic_controls_keep_the_public_hash_fingerprint() {
     let hash = 1_u64;
-    let prepared = PreparedElasticRoute::new(hash);
-    let mut map: ElasticHashMap<u64, u64, IdentityBuildHasher> =
-        ElasticHashMap::with_capacity_and_hasher(64, IdentityBuildHasher);
+    let mut map = identity_map(64);
 
     map.insert(hash, 7);
-    let location = map
-        .table()
-        .find_slot_indices_prepared(&hash, prepared, control::control_fingerprint_low(hash))
-        .unwrap();
+    let location = map.table().find(&hash, hash).unwrap();
 
     assert_eq!(
         map.table().levels[location.0].checked_control(location.1),
@@ -917,87 +972,60 @@ fn elastic_controls_keep_the_public_hash_fingerprint() {
 #[test]
 fn blocked_membership_never_forgets_inserted_hashes() {
     let key_count = if cfg!(miri) { 128_u64 } else { 1_024_u64 };
-    let mut map: ElasticHashMap<u64, u64, IdentityBuildHasher> =
-        ElasticHashMap::with_capacity_and_hasher(
-            usize::try_from(key_count * 2).unwrap(),
-            IdentityBuildHasher,
-        );
+    let mut map = identity_map(usize::try_from(key_count * 2).unwrap());
     for key in 0..key_count {
         map.insert(key, key);
     }
     for key in 0..key_count {
-        assert!(
-            map.table()
-                .route_filter(PreparedElasticRoute::new(key))
-                .maybe_present
-        );
+        assert!(filter_passes(map.table(), key));
     }
 }
 
 #[test]
 fn prepared_membership_remains_valid_across_growth() {
     let key = 0xD1B5_4A32_D192_ED03_u64;
-    let prepared = PreparedElasticRoute::new(key);
-    let mut map: ElasticHashMap<u64, u64, IdentityBuildHasher> =
-        ElasticHashMap::with_capacity_and_hasher(1, IdentityBuildHasher);
+    let mut map = identity_map(1);
 
     map.insert(key, 7);
-    assert!(map.table().route_filter(prepared).maybe_present);
+    assert!(filter_passes(map.table(), key));
     let old_slots = map.table().total_slots;
 
     map.reserve(1_024);
     assert!(map.table().total_slots > old_slots);
-    assert!(map.table().route_filter(prepared).maybe_present);
+    assert!(filter_passes(map.table(), key));
     assert_eq!(map.get(&key), Some(&7));
 }
 
 #[test]
 fn all_vacant_entry_apis_record_membership() {
-    let mut map: ElasticHashMap<u64, u64, IdentityBuildHasher> =
-        ElasticHashMap::with_capacity_and_hasher(128, IdentityBuildHasher);
+    let mut map = identity_map(128);
 
     map.try_insert(11, 1).unwrap();
     map.entry(22).or_insert(2);
     map.get_or_insert_key_with(&33_u64, 3, |key| *key);
 
     for key in [11_u64, 22, 33] {
-        let hash = map.table().hash_builder.hash_one(key);
-        assert!(
-            map.table()
-                .route_filter(PreparedElasticRoute::new(hash))
-                .maybe_present
-        );
+        assert!(filter_passes(map.table(), key));
         assert!(map.contains_key(&key));
     }
 }
 
 #[test]
 fn drain_and_failed_reserve_preserve_membership_invariants() {
-    let mut map: ElasticHashMap<u64, u64, IdentityBuildHasher> =
-        ElasticHashMap::with_capacity_and_hasher(128, IdentityBuildHasher);
+    let mut map = identity_map(128);
     for key in 0_u64..64 {
         map.insert(key, key);
     }
     assert!(map.try_reserve(usize::MAX).is_err());
     for key in 0_u64..64 {
-        let hash = map.table().hash_builder.hash_one(key);
-        assert!(
-            map.table()
-                .route_filter(PreparedElasticRoute::new(hash))
-                .maybe_present
-        );
+        assert!(filter_passes(map.table(), key));
         assert_eq!(map.get(&key), Some(&key));
     }
 
     map.drain().for_each(drop);
     assert!(map.is_empty());
     for key in 0_u64..64 {
-        let hash = map.table().hash_builder.hash_one(key);
-        assert!(
-            !map.table()
-                .route_filter(PreparedElasticRoute::new(hash))
-                .maybe_present
-        );
+        assert!(!filter_passes(map.table(), key));
     }
 }
 
@@ -1032,12 +1060,7 @@ fn allocator_failure_does_not_publish_or_forget_membership() {
     fail.store(true, Ordering::SeqCst);
     assert_eq!(map.try_reserve(4_096), Err(TryReserveError::AllocError));
     for key in 0_u64..64 {
-        let hash = map.table().hash_builder.hash_one(key);
-        assert!(
-            map.table()
-                .route_filter(PreparedElasticRoute::new(hash))
-                .maybe_present
-        );
+        assert!(filter_passes(map.table(), key));
         assert_eq!(map.get(&key), Some(&(key ^ 0x5a)));
     }
 }
@@ -1062,15 +1085,7 @@ fn colliding_hashes_remain_distinguishable_through_delete_and_reuse() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn finite_probe_exhaustion_uses_observable_exceptional_recovery() {
-    let reserve = ReserveFraction::DEFAULT;
-    let mut table = ElasticTable::<u64, u64, ConstHashBuilder>::
-        try_with_slots_and_reserve_fraction_and_hasher_in(
-            8_192,
-            reserve,
-            ConstHashBuilder,
-            Global,
-        )
-        .unwrap();
+    let mut table = table_with_slots(8_192, ConstHashBuilder);
     let fingerprint = control::control_fingerprint_low(0);
     let prepared = PreparedElasticRoute::new(0);
     let mut next_key = 0_u64;
@@ -1088,20 +1103,7 @@ fn finite_probe_exhaustion_uses_observable_exceptional_recovery() {
                 }
                 let slot = table.route_exact(level, 0, logical_index).unwrap();
                 if control::is_free(table.levels[level].checked_control(slot)) {
-                    // SAFETY: `checked_control` bounds-checked `slot`.
-                    unsafe {
-                        table.levels[level].write_with_control(
-                            slot,
-                            SlotEntry {
-                                key: *next_key,
-                                value: *next_key,
-                            },
-                            fingerprint,
-                        );
-                    }
-                    let counters = table.levels[level].counters_mut();
-                    table.uncounted.count_one(&mut counters.len);
-                    table.placed += 1;
+                    plant(table, level, slot, *next_key, fingerprint);
                     *next_key += 1;
                 }
             }
@@ -1126,18 +1128,11 @@ fn finite_probe_exhaustion_uses_observable_exceptional_recovery() {
     assert_eq!(after.generation, before.generation + 1);
     assert_eq!(after.placement_recoveries, before.placement_recoveries + 1);
     assert_eq!(after.transition, EpochTransition::PlacementRecovery);
-    assert_ne!(table.probe_high_water & EXCEPTIONAL_PLACEMENT_FLAG, 0);
-    assert!(table.route_filter(prepared).maybe_present);
-    assert_eq!(
-        table.find_slot_indices_prepared(&u64::MAX, prepared, fingerprint),
-        Some(location)
-    );
+    assert!(flagged_exceptional(&table));
+    assert!(filter_passes(&table, 0));
+    assert_eq!(table.find(&u64::MAX, 0), Some(location));
     for key in 0..next_key {
-        assert!(
-            table
-                .find_slot_indices_prepared(&key, prepared, fingerprint)
-                .is_some()
-        );
+        assert!(table.find(&key, 0).is_some());
     }
 
     // The epoch already failed its rebuild, so the next failure places
@@ -1149,29 +1144,14 @@ fn finite_probe_exhaustion_uses_observable_exceptional_recovery() {
     let after = table.epoch.snapshot(table.live());
     assert_eq!(after.generation, before.generation);
     assert_eq!(after.placement_recoveries, before.placement_recoveries + 1);
-    assert_eq!(
-        table.find_slot_indices_prepared(&(u64::MAX - 1), prepared, fingerprint),
-        Some(location)
-    );
+    assert_eq!(table.find(&(u64::MAX - 1), 0), Some(location));
 }
 
 #[test]
 fn direct_lookup_returns_the_compared_slot_reference() {
-    let mut table: ElasticTable<usize, usize, FixedHashBuilder> =
-        ElasticTable::with_capacity_and_reserve_and_hasher_in(
-            1024,
-            ReserveFraction::DEFAULT,
-            fixed_hasher(),
-            Global,
-        );
+    let mut table = fixed_table::<usize, usize>(1024);
     let mut insertion_count = 0;
-    while insertion_count < table.max_insertions
-        && !table
-            .levels
-            .iter()
-            .skip(1)
-            .any(|level| table.live_in(level) > 0)
-    {
+    while insertion_count < table.max_insertions && !spilled_past_level_zero(&table) {
         let key = insertion_count;
         table.place_unique(
             SlotEntry {
@@ -1183,38 +1163,26 @@ fn direct_lookup_returns_the_compared_slot_reference() {
         insertion_count += 1;
     }
     assert!(
-        table
-            .levels
-            .iter()
-            .skip(1)
-            .any(|level| table.live_in(level) > 0),
+        spilled_past_level_zero(&table),
         "test must exercise lookup beyond level 0"
     );
 
     for key in 0..insertion_count {
         let hash = table.hash_builder.hash_one(key);
-        let prepared = PreparedElasticRoute::new(hash);
-        let fingerprint = control::control_fingerprint_low(hash);
         let location = table
-            .find_slot_indices_prepared(&key, prepared, fingerprint)
+            .find(&key, hash)
             .expect("inserted key must have a location");
         let direct = table
-            .find_entry_prepared(&key, prepared, fingerprint)
+            .find_entry(&key, hash)
             .expect("inserted key must have an entry reference");
-        // SAFETY: `find_slot_indices_prepared` returns an occupied in-bounds slot.
+        // SAFETY: `find` returns an occupied in-bounds slot.
         let resolved = unsafe { table.levels[location.0].get_ref(location.1) };
         assert!(ptr::eq(direct, resolved), "key {key} returned a new slot");
     }
 
     let missing = usize::MAX;
     let hash = table.hash_builder.hash_one(missing);
-    let prepared = PreparedElasticRoute::new(hash);
-    let fingerprint = control::control_fingerprint_low(hash);
-    assert!(
-        table
-            .find_entry_prepared(&missing, prepared, fingerprint)
-            .is_none()
-    );
+    assert!(table.find_entry(&missing, hash).is_none());
 }
 
 #[test]
@@ -1223,45 +1191,20 @@ fn delete_below_cleanup_threshold_preserves_survivor_locations() {
     for key in 0..100 {
         map.insert(key, key);
     }
-    let before: Vec<_> = (1..100)
-        .map(|key| {
-            let hash = map.table().hash_builder.hash_one(key);
-            map.table()
-                .find_slot_indices_prepared(
-                    &key,
-                    PreparedElasticRoute::new(hash),
-                    control::control_fingerprint_low(hash),
-                )
-                .unwrap()
-        })
-        .collect();
-
+    let locations = |map: &FixedElasticHashMap<usize, usize>| {
+        let table = map.table();
+        (1..100)
+            .map(|key| table.find(&key, table.hash_builder.hash_one(key)).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let before = locations(&map);
     assert_eq!(map.remove(&0), Some(0));
-
-    let after: Vec<_> = (1..100)
-        .map(|key| {
-            let hash = map.table().hash_builder.hash_one(key);
-            map.table()
-                .find_slot_indices_prepared(
-                    &key,
-                    PreparedElasticRoute::new(hash),
-                    control::control_fingerprint_low(hash),
-                )
-                .unwrap()
-        })
-        .collect();
-    assert_eq!(after, before);
+    assert_eq!(locations(&map), before);
 }
 
 #[test]
 fn rebuild_inserts_advance_batch_scheduler() {
-    let mut table: ElasticTable<usize, usize, FixedHashBuilder> =
-        ElasticTable::with_capacity_and_reserve_and_hasher_in(
-            1024,
-            ReserveFraction::DEFAULT,
-            fixed_hasher(),
-            Global,
-        );
+    let mut table = fixed_table::<usize, usize>(1024);
     let initial_quota = table.scheduler.batch_ends[0];
     assert!(
         initial_quota > 0,
@@ -1283,13 +1226,7 @@ fn rebuild_inserts_advance_batch_scheduler() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn vacant_insert_uses_the_table_insertion_limit() {
-    let mut table: ElasticTable<usize, usize, FixedHashBuilder> =
-        ElasticTable::with_capacity_and_reserve_and_hasher_in(
-            1024,
-            ReserveFraction::DEFAULT,
-            fixed_hasher(),
-            Global,
-        );
+    let mut table = fixed_table::<usize, usize>(1024);
     let rebuild_slots = table.total_slots * 2;
     let rebuild_geometry =
         ElasticGeometry::for_slots(rebuild_slots, table.reserve_fraction).unwrap();
@@ -1359,11 +1296,7 @@ fn inserts_spill_to_deeper_levels_at_high_load() {
         map.insert(i, i);
     }
     assert!(
-        map.table()
-            .levels
-            .iter()
-            .skip(1)
-            .any(|level| map.table().live_in(level) > 0),
+        spilled_past_level_zero(map.table()),
         "expected the exact batch schedule to populate a deeper level"
     );
     for i in 0..max {
@@ -1378,13 +1311,7 @@ fn drop_continues_past_a_panicking_value() {
     // Fill until entries spill past level 0, so the walk resumed after the
     // panic must cross levels.
     let mut inserted = 0;
-    while !map
-        .table()
-        .levels
-        .iter()
-        .skip(1)
-        .any(|level| map.table().live_in(level) > 0)
-    {
+    while !spilled_past_level_zero(map.table()) {
         map.insert(inserted, PanicOnFirstDrop(drops.clone()));
         inserted += 1;
     }
@@ -1445,9 +1372,7 @@ fn case_one_probe_past_the_query_cap_falls_through_to_the_next_level() {
     // count as a failed probe, as in the paper, not abort the placement.
     const LEVEL: usize = 8;
     let reserve = ReserveFraction::from_exponent(16).unwrap();
-    let mut table = ElasticTable::<u64, u64, IdentityBuildHasher>::
-        try_with_slots_and_reserve_fraction_and_hasher_in(1 << 20, reserve, IdentityBuildHasher, Global)
-        .unwrap();
+    let mut table = table_of::<u64, u64, _>(1 << 20, reserve, IdentityBuildHasher);
     let level_slots = table.levels[LEVEL].capacity();
     let reachable = (1..=QUERY_POSITION_CAP)
         .take_while(|&probe| {
@@ -1489,20 +1414,7 @@ fn case_one_probe_past_the_query_cap_falls_through_to_the_next_level() {
         {
             continue;
         }
-        // SAFETY: `checked_control` bounds-checked `slot`.
-        unsafe {
-            table.levels[LEVEL].write_with_control(
-                slot,
-                SlotEntry {
-                    key: next_key,
-                    value: next_key,
-                },
-                control::OCCUPIED_BIT,
-            );
-        }
-        let counters = table.levels[LEVEL].counters_mut();
-        table.uncounted.count_one(&mut counters.len);
-        table.placed += 1;
+        plant(&mut table, LEVEL, slot, next_key, control::OCCUPIED_BIT);
         next_key += 1;
     }
     assert!(
@@ -1541,47 +1453,32 @@ fn a_table_without_metadata_words_rejects_every_lookup() {
     assert_eq!(map.get(&8), None);
 }
 
-fn assert_reinsert_replaces<S: BuildHasher + Clone>(
-    table: &mut ElasticTable<u64, u64, S>,
-    keys: u64,
-) {
-    let len = table.live();
-    for key in 0..keys {
-        let hash = table.hash_builder.hash_one(key);
-        assert_eq!(table.insert(key, key ^ 0xff, hash), Some(key));
-        assert_eq!(table.find_value(&key, hash), Some(&(key ^ 0xff)));
-    }
-    assert_eq!(table.live(), len);
-    let hash = table.hash_builder.hash_one(keys);
-    assert_eq!(table.insert(keys, 1, hash), None);
-    assert_eq!(table.live(), len + 1);
-    assert_eq!(table.find_value(&keys, hash), Some(&1));
-}
-
+/// Reinserting each key of a filled table replaces its value in place, on a
+/// table that reduces generally and on a shifted one flagged exceptional.
 #[test]
-fn reinsert_replaces_the_value_on_a_general_reduction_table() {
+fn reinsert_replaces_the_value() {
     const KEYS: u64 = 600;
-    let mut table = table_with_slots(1_000, fixed_hasher());
-    assert_eq!(table.levels[0].index_shift(), GENERAL_REDUCTION);
-    for key in 0..KEYS {
-        let hash = table.hash_builder.hash_one(key);
-        assert_eq!(table.insert(key, key, hash), None);
+    for (slots, flagged) in [(1_000, false), (1_024, true)] {
+        let mut table = table_with_slots(slots, fixed_hasher());
+        assert_eq!(table.levels[0].index_shift() != GENERAL_REDUCTION, flagged);
+        insert_new(&mut table, 0..KEYS);
+        if flagged {
+            // The flag only widens a lookup, so raising it by hand is a valid
+            // state.
+            table.probe_high_water |= EXCEPTIONAL_PLACEMENT_FLAG | WALK_UNRESOLVED_FLAG;
+        }
+        let len = table.live();
+        for key in 0..KEYS {
+            let hash = table.hash_builder.hash_one(key);
+            assert_eq!(table.insert(key, key ^ 0xff, hash), Some(key));
+            assert_eq!(table.find_value(&key, hash), Some(&(key ^ 0xff)));
+        }
+        assert_eq!(table.live(), len);
+        let hash = table.hash_builder.hash_one(KEYS);
+        assert_eq!(table.insert(KEYS, 1, hash), None);
+        assert_eq!(table.live(), len + 1);
+        assert_eq!(table.find_value(&KEYS, hash), Some(&1));
     }
-    assert_reinsert_replaces(&mut table, KEYS);
-}
-
-#[test]
-fn reinsert_replaces_the_value_on_a_table_flagged_exceptional() {
-    const KEYS: u64 = 600;
-    let mut table = table_with_slots(1_024, fixed_hasher());
-    assert_ne!(table.levels[0].index_shift(), GENERAL_REDUCTION);
-    for key in 0..KEYS {
-        let hash = table.hash_builder.hash_one(key);
-        assert_eq!(table.insert(key, key, hash), None);
-    }
-    // The flag only widens a lookup, so raising it by hand is a valid state.
-    table.probe_high_water |= EXCEPTIONAL_PLACEMENT_FLAG | WALK_UNRESOLVED_FLAG;
-    assert_reinsert_replaces(&mut table, KEYS);
 }
 
 #[test]
@@ -1604,25 +1501,19 @@ fn schedule_lookup_agrees_with_the_general_walk_and_the_full_scan() {
             shifted_tables += 1;
         }
         let budget = table.max_insertions as u64;
-        for key in 0..budget {
-            let hash = table.hash_builder.hash_one(key);
-            assert_eq!(table.insert(key, key, hash), None);
-        }
+        insert_new(&mut table, 0..budget);
         for key in (0..budget).step_by(3) {
             let hash = table.hash_builder.hash_one(key);
             let location = table.find(&key, hash).unwrap();
             assert_eq!(table.remove(location), (key, key));
         }
-        for key in (0..budget).step_by(6) {
-            let hash = table.hash_builder.hash_one(key);
-            assert_eq!(table.insert(key, key, hash), None);
-        }
+        insert_new(&mut table, (0..budget).step_by(6));
         assert!(table.probe_schedule.addresses(&table.levels));
         for key in 0..2 * budget {
             let hash = table.hash_builder.hash_one(key);
             let prepared = PreparedElasticRoute::new(hash);
             let fingerprint = control::control_fingerprint_low(hash);
-            let scheduled = table.find_slot_indices_prepared(&key, prepared, fingerprint);
+            let scheduled = table.find(&key, hash);
             let scanned =
                 table.find_by_full_scan(&key, fingerprint, |level, slot, _| (level, slot));
             assert_eq!(scheduled, scanned);
@@ -1760,7 +1651,7 @@ fn assert_cached_state_matches<S>(table: &ElasticTable<u64, u64, S>) {
         assert!(table.scheduler.batch_ends.len() <= table.levels.len());
         assert_ne!(table.membership.words, 0);
     }
-    let exceptional = table.probe_high_water & EXCEPTIONAL_PLACEMENT_FLAG != 0;
+    let exceptional = flagged_exceptional(table);
     assert_eq!(
         table.probe_high_water & WALK_UNRESOLVED_FLAG != 0,
         settled_limit == 0 || exceptional
@@ -1816,8 +1707,7 @@ fn schedule_addresses_the_levels_of_every_table_it_serves() {
         // Twice the budget takes the table through a growth.
         let keys = 2 * table.max_insertions as u64;
         for key in 0..keys {
-            let hash = table.hash_builder.hash_one(key);
-            assert_eq!(table.insert(key, key, hash), None);
+            insert_new(&mut table, [key]);
             seen.push(check(&table));
         }
         let cloned = map::TableBackend::clone_table(&table);
@@ -1925,10 +1815,7 @@ fn lookup_and_insert_paths_hold_on_every_small_table_shape() {
 
         map::TableBackend::clear(&mut table);
         assert_holds(&table, |_| false, keys);
-        for key in 0..4 {
-            let hash = table.hash_builder.hash_one(key);
-            assert_eq!(table.insert(key, key, hash), None);
-        }
+        insert_new(&mut table, 0..4);
         assert_holds(&table, |key| key < 4, keys);
     }
     assert!(settled > 0 && general_tables > 0 && shifted_tables > 0);
@@ -1941,10 +1828,7 @@ fn lookups_resolve_on_the_smallest_tables() {
         let mut table = table_with_slots(slots, fixed_hasher());
         single_slot_first_levels += usize::from(table.levels[0].capacity() == 1);
         let budget = table.max_insertions as u64;
-        for key in 0..budget {
-            let hash = table.hash_builder.hash_one(key);
-            assert_eq!(table.insert(key, key, hash), None);
-        }
+        insert_new(&mut table, 0..budget);
         for key in 0..64 {
             let hash = table.hash_builder.hash_one(key);
             assert_eq!(table.find(&key, hash).is_some(), key < budget);
@@ -2084,11 +1968,7 @@ fn all_zero_and_all_one_hashes_place_inside_their_active_pair() {
         &[256, 2_048, 16_384]
     };
     for &capacity in capacities {
-        let mut map =
-            crate::ElasticHashMap::<u64, u64, IdentityBuildHasher>::with_capacity_and_hasher(
-                capacity,
-                IdentityBuildHasher,
-            );
+        let mut map = identity_map(capacity);
         let limit = map.capacity();
         for filler in 1..limit as u64 {
             if filler % (limit as u64 / 32) == 1 {
@@ -2104,7 +1984,7 @@ fn all_zero_and_all_one_hashes_place_inside_their_active_pair() {
                         "hash {special:#x} after {} of {limit} keys: level {level}, {target:?}",
                         filler - 1
                     );
-                    assert_eq!(table.probe_high_water & EXCEPTIONAL_PLACEMENT_FLAG, 0);
+                    assert!(!flagged_exceptional(table));
                     assert_eq!(probed.epoch().placement_recoveries, 0);
                 }
             }
@@ -2123,11 +2003,7 @@ fn the_fold_multiplier_as_a_hash_stays_findable_and_unflagged() {
         &[16, 256, 2_048]
     };
     for &capacity in capacities {
-        let mut map =
-            crate::ElasticHashMap::<u64, u64, IdentityBuildHasher>::with_capacity_and_hasher(
-                capacity,
-                IdentityBuildHasher,
-            );
+        let mut map = identity_map(capacity);
         let limit = map.capacity();
         for filler in 1..limit as u64 {
             let mut probed = map.clone();
@@ -2138,10 +2014,7 @@ fn the_fold_multiplier_as_a_hash_stays_findable_and_unflagged() {
             for present in 1..filler {
                 assert_eq!(probed.get(&present), Some(&present));
             }
-            assert_eq!(
-                probed.table().probe_high_water & EXCEPTIONAL_PLACEMENT_FLAG,
-                0
-            );
+            assert!(!flagged_exceptional(probed.table()));
             assert_eq!(probed.epoch().placement_recoveries, 0);
             assert_eq!(probed.remove(&KEY), Some(2));
             assert_eq!(probed.get(&KEY), None);
@@ -2216,11 +2089,7 @@ fn settled_inserts_match_an_ordered_map_model() {
                 if settles {
                     settled += 1;
                     reused += usize::from(tombstones(&table) < before);
-                    assert!(
-                        table
-                            .route_filter(PreparedElasticRoute::new(hash))
-                            .maybe_present
-                    );
+                    assert!(filter_passes(&table, hash));
                 }
             } else if roll < 85 {
                 let removed = table
@@ -2442,10 +2311,7 @@ fn take_agrees_with_find_then_remove() {
         assert!(maintained, "removals never reached maintenance");
 
         assert_eq!(fused.epoch_snapshot(), split.epoch_snapshot());
-        for (taken, removed) in fused.levels.iter().zip(&split.levels) {
-            assert_eq!(fused.live_in(taken), split.live_in(removed));
-            assert_eq!(taken.tombstones(), removed.tombstones());
-        }
+        assert_levels_match(&fused, &split);
         for key in 0..universe {
             let hash = fused.hash_builder.hash_one(key);
             assert_eq!(fused.find(&key, hash), split.find(&key, hash));
@@ -2582,20 +2448,14 @@ fn schedule_lookup_agrees_past_the_summary_width() {
     const ABSENT: u64 = 1 << 63;
     // A thin reserve lets the fill reach the levels that share the
     // summary's last bit, and the ones past it.
-    let mut table = ElasticTable::<u64, u64, FixedHashBuilder>::
-        try_with_slots_and_reserve_fraction_and_hasher_in(
-            1 << 18,
-            ReserveFraction::from_exponent(17).unwrap(),
-            fixed_hasher(),
-            Global,
-        )
-        .unwrap();
+    let mut table = table_of(
+        1 << 18,
+        ReserveFraction::from_exponent(17).unwrap(),
+        fixed_hasher(),
+    );
     assert!(table.levels.len() > ROUTE_SUMMARY_LEVELS);
     let budget = table.max_insertions as u64;
-    for key in 0..budget {
-        let hash = table.hash_builder.hash_one(key);
-        assert_eq!(table.insert(key, key, hash), None);
-    }
+    insert_new(&mut table, 0..budget);
     assert!(table.probe_schedule.addresses(&table.levels));
     // Otherwise every lookup below is the full scan.
     assert_eq!(table.probe_high_water & HIGH_WATER_FLAGS, 0);
@@ -2620,7 +2480,7 @@ fn schedule_lookup_agrees_past_the_summary_width() {
         let hash = table.hash_builder.hash_one(key);
         let prepared = PreparedElasticRoute::new(hash);
         let fingerprint = control::control_fingerprint_low(hash);
-        let scheduled = table.find_slot_indices_prepared(&key, prepared, fingerprint);
+        let scheduled = table.find(&key, hash);
         assert_eq!(scheduled.is_some(), index < budget, "key {key}");
         let filter = table.route_filter(prepared);
         let mask = filter.expanded_level_mask();
@@ -2693,17 +2553,7 @@ fn settled_plan_places_every_key_where_the_general_insert_does() {
                 inserts += u64::from(absent);
                 let previous = model.insert(key, step);
                 assert_eq!(settled.insert(key, step, hash), previous);
-                if let Some(location) = general.find(&key, hash) {
-                    assert_eq!(Some(general.replace_value(location, step)), previous);
-                } else {
-                    let prepared = PreparedElasticRoute::new(hash);
-                    general.insert_for_vacant_entry_prepared(
-                        key,
-                        step,
-                        prepared,
-                        control::control_fingerprint_low(hash),
-                    );
-                }
+                assert_eq!(general_insert(&mut general, key, step, hash), previous);
                 assert_open_gate_is_the_plan(&settled);
                 assert_open_gate_is_the_plan(&general);
                 if absent {
@@ -2725,11 +2575,7 @@ fn settled_plan_places_every_key_where_the_general_insert_does() {
         );
 
         assert_eq!(settled.epoch_snapshot(), general.epoch_snapshot());
-        for (ours, theirs) in settled.levels.iter().zip(&general.levels) {
-            assert_eq!(settled.live_in(ours), general.live_in(theirs));
-            assert_eq!(ours.tombstones(), theirs.tombstones());
-            assert_eq!(ours.scheduled_probes, theirs.scheduled_probes);
-        }
+        assert_levels_match(&settled, &general);
         for key in 0..universe {
             let hash = settled.hash_builder.hash_one(key);
             assert_eq!(settled.find(&key, hash), general.find(&key, hash));
@@ -2773,16 +2619,7 @@ fn late_counted_settled_inserts_read_as_counted_at_once() {
         if roll < 600 {
             let previous = model.insert(key, step);
             assert_eq!(late.insert(key, step, hash), previous);
-            if let Some(location) = eager.find(&key, hash) {
-                assert_eq!(Some(eager.replace_value(location, step)), previous);
-            } else {
-                eager.insert_for_vacant_entry_prepared(
-                    key,
-                    step,
-                    PreparedElasticRoute::new(hash),
-                    control::control_fingerprint_low(hash),
-                );
-            }
+            assert_eq!(general_insert(&mut eager, key, step, hash), previous);
         } else if roll < 990 {
             removed_under += u32::from(uncounted(&late) != 0 && model.contains_key(&key));
             let removed = model.remove(&key);
@@ -2807,10 +2644,7 @@ fn late_counted_settled_inserts_read_as_counted_at_once() {
         assert_eq!(late.total_slots, eager.total_slots);
         assert_eq!(late.epoch_snapshot(), eager.epoch_snapshot());
         assert_eq!(late.find(&key, hash), eager.find(&key, hash));
-        for (ours, theirs) in late.levels.iter().zip(&eager.levels) {
-            assert_eq!(late.live_in(ours), eager.live_in(theirs));
-            assert_eq!(ours.tombstones(), theirs.tombstones());
-        }
+        assert_levels_match(&late, &eager);
         if step % 64 == 0 || step + 1 == STEPS {
             assert_counters_match_controls(&late);
             for (&key, &value) in &model {
@@ -2839,12 +2673,7 @@ type FallbackTable = ElasticTable<u64, u64, FixedHashBuilder>;
 fn insert_settled_and_general(settled: &mut FallbackTable, general: &mut FallbackTable, key: u64) {
     let hash = fixed_hasher().hash_one(key);
     assert_eq!(settled.insert(key, key, hash), None);
-    general.insert_for_vacant_entry_prepared(
-        key,
-        key,
-        PreparedElasticRoute::new(hash),
-        control::control_fingerprint_low(hash),
-    );
+    assert_eq!(general_insert(general, key, key, hash), None);
     assert_eq!(
         settled.find(&key, hash),
         general.find(&key, hash),
@@ -2993,10 +2822,7 @@ fn settled_fallback_bound_holds_where_its_level_recrosses_a_quarter_free() {
 #[test]
 fn settled_plan_stays_readable_past_a_replaced_value() {
     let mut table = table_with_slots(1 << 8, fixed_hasher());
-    for key in 0..20_u64 {
-        let hash = table.hash_builder.hash_one(key);
-        assert_eq!(table.insert(key, key, hash), None);
-    }
+    insert_new(&mut table, 0..20);
     assert!(table.scheduler.settles(table.placed));
     let hash = table.hash_builder.hash_one(3_u64);
     let location = table.find(&3, hash).unwrap();
@@ -3004,10 +2830,7 @@ fn settled_plan_stays_readable_past_a_replaced_value() {
     // Replacing a value borrows the levels and leaves the gate open on the
     // plan the next inserts read.
     assert!(table.scheduler.settles(table.placed));
-    for key in 100..110_u64 {
-        let hash = table.hash_builder.hash_one(key);
-        assert_eq!(table.insert(key, key, hash), None);
-    }
+    insert_new(&mut table, 100..110);
     assert_eq!(table.find(&3, hash).map(|_| ()), Some(()));
 }
 
@@ -3077,14 +2900,11 @@ fn levels_joining_past_the_grouped_ones_write_no_group_route_again() {
 #[test]
 fn levels_joining_the_schedule_leave_it_as_a_rebuild_does() {
     for (slots, exponent) in [(64, 3), (1 << 11, 5), (1 << 15, 3), (1 << 15, 10)] {
-        let mut table = ElasticTable::<u64, u64, IdentityBuildHasher>::
-            try_with_slots_and_reserve_fraction_and_hasher_in(
-                slots,
-                ReserveFraction::from_exponent(exponent).unwrap(),
-                IdentityBuildHasher,
-                Global,
-            )
-            .unwrap();
+        let mut table: ElasticTable<u64, u64, _> = table_of(
+            slots,
+            ReserveFraction::from_exponent(exponent).unwrap(),
+            IdentityBuildHasher,
+        );
         let level_count = table.levels.len();
         let state = |table: &ElasticTable<u64, u64, IdentityBuildHasher>| {
             let probes = table.levels.iter().map(|level| level.scheduled_probes);
@@ -3570,11 +3390,7 @@ fn the_filter_keeps_its_rate_for_hashes_without_low_bits() {
     const SAMPLE: u64 = 4 * CAPACITY;
     let passes = |low_bits: u32| {
         let key_at = |index: u64| scattered(index) & !((1 << low_bits) - 1);
-        let mut map: ElasticHashMap<u64, u64, IdentityBuildHasher> =
-            ElasticHashMap::with_capacity_and_hasher(
-                usize::try_from(CAPACITY).unwrap(),
-                IdentityBuildHasher,
-            );
+        let mut map = identity_map(usize::try_from(CAPACITY).unwrap());
         for index in 0..CAPACITY {
             assert_eq!(map.insert(key_at(index), index), None);
         }
@@ -3586,8 +3402,7 @@ fn the_filter_keeps_its_rate_for_hashes_without_low_bits() {
         for index in CAPACITY..CAPACITY + SAMPLE {
             let key = key_at(index);
             assert!(!map.contains_key(&key));
-            let filter = table.route_filter(PreparedElasticRoute::new(key));
-            passes += u64::from(filter.maybe_present);
+            passes += u64::from(filter_passes(table, key));
         }
         let excess = passes.saturating_sub(mean);
         assert!(
@@ -3759,14 +3574,7 @@ fn assert_lookup_off_the_schedule_returns_the_stored_value<K, V>(
 ) where
     K: Eq + Hash + Copy,
 {
-    let mut table =
-        ElasticTable::<K, V, FixedHashBuilder>::try_with_slots_and_reserve_fraction_and_hasher_in(
-            1_024,
-            ReserveFraction::DEFAULT,
-            fixed_hasher(),
-            Global,
-        )
-        .unwrap();
+    let mut table = table_of::<K, V, _>(1_024, ReserveFraction::DEFAULT, fixed_hasher());
     assert_ne!(table.levels[0].index_shift(), GENERAL_REDUCTION);
     let mut placed = Vec::new();
     for key in keys {
@@ -3911,11 +3719,11 @@ fn rebuild_places_a_key_its_target_fails_on_another_target() {
             .sum::<u32>()
     };
     assert_eq!(off_target(&table), 40);
-    assert_eq!(table.probe_high_water & EXCEPTIONAL_PLACEMENT_FLAG, 0);
+    assert!(!flagged_exceptional(&table));
 
     map::TableBackend::resize(&mut table, 4_096);
     assert_eq!(off_target(&table), 40);
-    assert_eq!(table.probe_high_water & EXCEPTIONAL_PLACEMENT_FLAG, 0);
+    assert!(!flagged_exceptional(&table));
     assert_eq!(table.epoch.snapshot(table.live()).placement_recoveries, 0);
     for key in 0..keys {
         assert_eq!(TableBackend::find_value(&table, &key, 0), Some(&key));
@@ -3938,7 +3746,7 @@ fn a_recovery_rebuild_tries_every_target_before_placing_off_the_probes() {
         hash ^ (hash >> 31)
     };
     let shared = |id: u64| HashedKey { hash: SHARED, id };
-    let mut map: ElasticHashMap<HashedKey, u64, IdentityBuildHasher> =
+    let mut map: ElasticHashMap<HashedKey, u64, _> =
         ElasticHashMap::with_capacity_and_hasher(256, IdentityBuildHasher);
     let slots = map.table().total_slots;
     // A rebuild moves the keys of their own probes.
@@ -3966,7 +3774,7 @@ fn a_recovery_rebuild_tries_every_target_before_placing_off_the_probes() {
         next += 1;
     }
     assert!(map.len() < map.capacity());
-    assert_eq!(map.table().probe_high_water & EXCEPTIONAL_PLACEMENT_FLAG, 0);
+    assert!(!flagged_exceptional(map.table()));
 
     // What the rebuild leaves the next key: no slot on the active target,
     // one on another.
@@ -3987,9 +3795,8 @@ fn a_recovery_rebuild_tries_every_target_before_placing_off_the_probes() {
     assert_eq!(after.placement_recoveries, before.placement_recoveries + 1);
     assert_eq!(after.transition, EpochTransition::PlacementRecovery);
     assert_eq!(map.table().total_slots, slots);
-    assert_eq!(
-        map.table().probe_high_water & EXCEPTIONAL_PLACEMENT_FLAG,
-        0,
+    assert!(
+        !flagged_exceptional(map.table()),
         "the key was placed off its probes with a slot left on them"
     );
     for id in SPREAD..=next {
@@ -4011,7 +3818,7 @@ fn a_removal_finds_a_key_placed_off_its_probes() {
         hash: 0x9e37_79b9_7f4a_7c15,
         id,
     };
-    let mut map: ElasticHashMap<HashedKey, u64, IdentityBuildHasher> =
+    let mut map: ElasticHashMap<HashedKey, u64, _> =
         ElasticHashMap::with_capacity_and_hasher(256, IdentityBuildHasher);
     let keys = map.capacity() as u64;
     // One hash for every key: its probes run out of slots before the
@@ -4072,8 +3879,7 @@ fn a_removal_takes_an_entry_placed_off_the_schedule() {
 fn a_removal_keeps_a_bit_whose_pair_is_set() {
     let new_map = || -> FixedElasticHashMap<u64, u64> { FixedElasticHashMap::with_capacity(64) };
     let passes = |map: &FixedElasticHashMap<u64, u64>, key: u64| {
-        let prepared = PreparedElasticRoute::new(map.table().hash_builder.hash_one(key));
-        map.table().route_filter(prepared).maybe_present
+        filter_passes(map.table(), map.table().hash_builder.hash_one(key))
     };
     let empty = new_map();
     let place = |key: u64| {
@@ -4132,8 +3938,7 @@ fn a_removal_forgets_only_a_bit_no_live_key_holds() {
     };
     let mut map: FixedElasticHashMap<u64, u64> = FixedElasticHashMap::with_capacity(512);
     let passes = |map: &FixedElasticHashMap<u64, u64>, key: u64| {
-        let prepared = PreparedElasticRoute::new(map.table().hash_builder.hash_one(key));
-        map.table().route_filter(prepared).maybe_present
+        filter_passes(map.table(), map.table().hash_builder.hash_one(key))
     };
     let mut live = [false; KEYS];
     let mut forgotten = 0_usize;

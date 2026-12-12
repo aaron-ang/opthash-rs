@@ -51,42 +51,6 @@ where
     S: BuildHasher,
     A: Allocator + Clone,
 {
-    #[cfg(test)]
-    pub(super) fn find_slot_indices_prepared<Q>(
-        &self,
-        key: &Q,
-        prepared: PreparedElasticRoute,
-        key_fingerprint: u8,
-    ) -> Option<(usize, usize)>
-    where
-        Q: Equivalent<K> + ?Sized,
-    {
-        self.find_by_exact_schedule(
-            key,
-            prepared,
-            |_| key_fingerprint,
-            |level, slot, _entry| (level, slot),
-        )
-    }
-
-    #[cfg(test)]
-    pub(super) fn find_entry_prepared<'a, Q>(
-        &'a self,
-        key: &Q,
-        prepared: PreparedElasticRoute,
-        key_fingerprint: u8,
-    ) -> Option<&'a SlotEntry<K, V>>
-    where
-        Q: Equivalent<K> + ?Sized,
-    {
-        self.find_by_exact_schedule(
-            key,
-            prepared,
-            |_| key_fingerprint,
-            |_level, _slot, entry| entry,
-        )
-    }
-
     /// Looks the key up along its schedule. The filter is tested where the
     /// caller is, so a key it rejects costs no call and derives no
     /// fingerprint.
