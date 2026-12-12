@@ -68,9 +68,8 @@ const KIND_MASK: usize = 0b11;
 /// Owning hashable wrapper for a `Py<PyAny>` map key. Caches `__hash__`
 /// and tag-packs `HashKind` into the pointer's low 2 bits; 16B on 64-bit.
 struct HashedAny {
-    /// `PyObject*` OR'd with `HashKind`. `Drop` calls `Py_DECREF` on the masked pointer.
+    /// `PyObject*` OR'd with `HashKind`.
     tagged: NonNull<ffi::PyObject>,
-    /// Cached `__hash__` result.
     hash: isize,
 }
 
@@ -148,8 +147,6 @@ impl HashedAny {
         ((self.tagged.as_ptr() as usize) & !KIND_MASK) as *mut ffi::PyObject
     }
 
-    /// Decoded `HashKind`. Exhaustive arms (not catch-all) so a new variant
-    /// can't silently alias `Other`.
     #[inline]
     fn kind(&self) -> HashKind {
         match (self.tagged.as_ptr() as usize) & KIND_MASK {
@@ -199,9 +196,7 @@ struct ProbeKey<'a> {
 }
 
 impl<'a> ProbeKey<'a> {
-    /// Borrow `ob`'s `PyObject*` and cached hash without bumping refcount.
-    /// The probe borrows `ob`, so the borrow checker keeps it from outliving
-    /// the live object — no `unsafe` at the call site.
+    /// Hash `ob` and borrow it without a refcount bump.
     fn from_bound(ob: &'a Bound<PyAny>) -> PyResult<Self> {
         let hash = ob.hash()?;
         let kind = HashedAny::detect_kind(ob);
@@ -487,6 +482,27 @@ fn locked_peer<T: PyTypeCheck, R>(other: &Bound<'_, PyAny>, f: impl FnOnce() -> 
     } else {
         f()
     }
+}
+
+/// `len(ob)`, read inside its critical section.
+fn locked_len<C: PyClass + Keyed>(ob: &Bound<C>) -> PyResult<usize> {
+    locked(ob, || Ok(ob.try_borrow()?.table().len()))
+}
+
+/// Empty `ob` with `drain`. Dropping an entry can run `__del__`, so the
+/// drained entries drop with the borrow released.
+fn locked_clear<C: PyClass<Frozen = False> + Keyed, E>(
+    ob: &Bound<C>,
+    drain: impl FnOnce(&mut C) -> E,
+) -> PyResult<()> {
+    locked(ob, || {
+        let mut me = ob.try_borrow_mut()?;
+        let entries = drain(&mut me);
+        me.bump();
+        drop(me);
+        drop(entries);
+        Ok(())
+    })
 }
 
 /// Read access to the collection an operation works on, for an operation
@@ -1073,8 +1089,6 @@ where
     A: Write<Coll: Keyed<Table = MapTable<P>>>,
 {
     let len = dict.0.len();
-    // Before 3.13, `dict.update` raises once an entry is added to `dict`;
-    // from 3.13, once its size changes.
     let end = update_stops_at_added(dict.0.py()).then(|| dict.end());
     let mut copy = acc.write(|m| {
         m.table_mut().reserve(len);
@@ -1712,8 +1726,7 @@ macro_rules! define_pyclass_state {
 }
 
 /// Emits one Python-facing map surface (class + iterators + views) per
-/// backend; invoked once each for `Elastic` and `Funnel` to keep behavior in
-/// sync. State and bump helpers come from [`define_pyclass_state!`].
+/// backend, so both backends share one implementation.
 macro_rules! define_map_classes {
     (
         py_map = $PyMap:ident,
@@ -1861,8 +1874,7 @@ macro_rules! define_map_classes {
                 Ok(me)
             }
 
-            /// Runtime support for `Cls[K, V]` syntax via `types.GenericAlias`
-            /// — parity with the `Generic[K, V]` typing stub.
+            /// Runtime support for `Cls[K, V]` via `types.GenericAlias`.
             #[classmethod]
             fn __class_getitem__<'py>(
                 cls: &Bound<'py, PyType>,
@@ -1872,7 +1884,7 @@ macro_rules! define_map_classes {
             }
 
             fn __len__(slf: &Bound<Self>) -> PyResult<usize> {
-                locked(slf, || Ok(slf.try_borrow()?.inner.len()))
+                locked_len(slf)
             }
 
             #[getter]
@@ -1938,16 +1950,7 @@ macro_rules! define_map_classes {
             }
 
             fn clear(slf: &Bound<Self>) -> PyResult<()> {
-                locked(slf, || {
-                    let mut me = slf.try_borrow_mut()?;
-                    // Dropping an entry can run `__del__`, so drop them with
-                    // the borrow released.
-                    let entries: Vec<_> = me.inner.drain().collect();
-                    me.bump();
-                    drop(me);
-                    drop(entries);
-                    Ok(())
-                })
+                locked_clear(slf, |me| me.inner.drain().collect::<Vec<_>>())
             }
 
             /// `Name({k: v, ...})`, as a `dict` subclass names itself.
@@ -1998,9 +2001,6 @@ macro_rules! define_map_classes {
                 map_view::<$ItemsView>(slf.as_any(), &CLASS, "items")
             }
 
-            /// Mirror of `dict.update`; see [`map_update`] for the branch logic.
-            /// Bumps only on a new key, so an `update()` that only replaces
-            /// values keeps iterators valid.
             #[pyo3(signature = (other = None, **kwargs))]
             fn update(
                 slf: &Bound<Self>,
@@ -2138,8 +2138,7 @@ macro_rules! define_map_classes {
                 $PyMap::__iter__(self.map.bind(py))
             }
             fn __len__(&self, py: Python) -> PyResult<usize> {
-                let map = self.map.bind(py);
-                locked(map, || Ok(map.try_borrow()?.inner.len()))
+                locked_len(self.map.bind(py))
             }
             fn __contains__(&self, key: &Bound<PyAny>, py: Python) -> PyResult<bool> {
                 let probe = ProbeKey::from_bound(key)?;
@@ -2171,8 +2170,7 @@ macro_rules! define_map_classes {
                 $ValueIter::new(self.map.bind(py))
             }
             fn __len__(&self, py: Python) -> PyResult<usize> {
-                let map = self.map.bind(py);
-                locked(map, || Ok(map.try_borrow()?.inner.len()))
+                locked_len(self.map.bind(py))
             }
             /// Searches as `dict` does, comparing each current value in turn.
             /// A comparison that may run Python code runs after the borrow is
@@ -2252,8 +2250,7 @@ macro_rules! define_map_classes {
                 $ItemIter::new(self.map.bind(py))
             }
             fn __len__(&self, py: Python) -> PyResult<usize> {
-                let map = self.map.bind(py);
-                locked(map, || Ok(map.try_borrow()?.inner.len()))
+                locked_len(self.map.bind(py))
             }
             fn __contains__(&self, item: &Bound<PyAny>, py: Python) -> PyResult<bool> {
                 let Ok(tup) = item.cast::<PyTuple>() else {
@@ -2277,13 +2274,10 @@ macro_rules! define_map_classes {
     };
 }
 
-/// One iterator pyclass. `snapshot` is materialized eagerly at `__iter__`
-/// (trades memory for no self-referencing borrow). `__next__` checks
-/// `expected_gen` against the map's `generation` and raises on mismatch.
-///
-/// Slot type is `Option<Py<PyAny>>` (niche-packed, same size as `Py`); each
-/// `__next__` `.take()`s the slot rather than cloning — saves one atomic
-/// refcount bump per yield.
+/// A key iterator pyclass over a snapshot taken at `__iter__`, so it holds no
+/// borrow of its collection. `__next__` raises once the collection's
+/// generation moves past `expected_gen`, and takes each slot rather than
+/// cloning it, saving a refcount bump per yield.
 macro_rules! define_iter {
     ($Iter:ident, $iter_name:literal, $PyMap:ident) => {
         #[pyclass(name = $iter_name, module = "opthash")]
@@ -3128,9 +3122,8 @@ where
     }
 }
 
-/// Emits one Python-facing set surface (class + element iterator) per backend.
-/// Mirrors `define_map_classes!`: invoked once each for `Elastic` and `Funnel`;
-/// state and bump helpers come from [`define_pyclass_state!`].
+/// Emits one Python-facing set surface (class + element iterator) per
+/// backend, as [`define_map_classes!`] does for maps.
 macro_rules! define_set_classes {
     (
         py_set = $PySet:ident,
@@ -3339,7 +3332,7 @@ macro_rules! define_set_classes {
             }
 
             fn __len__(slf: &Bound<Self>) -> PyResult<usize> {
-                locked(slf, || Ok(slf.try_borrow()?.inner.len()))
+                locked_len(slf)
             }
 
             #[getter]
@@ -3432,16 +3425,7 @@ macro_rules! define_set_classes {
             }
 
             fn clear(slf: &Bound<Self>) -> PyResult<()> {
-                locked(slf, || {
-                    let mut me = slf.try_borrow_mut()?;
-                    // Dropping an entry can run `__del__`, so drop them with
-                    // the borrow released.
-                    let entries: Vec<_> = me.inner.drain().collect();
-                    me.bump();
-                    drop(me);
-                    drop(entries);
-                    Ok(())
-                })
+                locked_clear(slf, |me| me.inner.drain().collect::<Vec<_>>())
             }
 
             fn isdisjoint(slf: &Bound<Self>, other: &Bound<PyAny>) -> PyResult<bool> {
