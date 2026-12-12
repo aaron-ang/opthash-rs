@@ -16,7 +16,7 @@ use super::head::HeadLevel;
 use super::shape::FunnelShape;
 use super::{FunnelTable, bucket, filter};
 use crate::exact::probe::{self, PreparedFastFunnelProbe};
-use crate::raw::arena::{ArenaSlots, SlotEntry};
+use crate::raw::arena::{self, ArenaSlots, SlotEntry};
 use crate::raw::bitmask::{BitMask, LEAD_ORIGIN};
 use crate::raw::control::CTRL_EMPTY;
 use crate::raw::hint;
@@ -449,12 +449,8 @@ where
     where
         Q: Equivalent<K> + ?Sized,
     {
-        // SAFETY: `slot < slots`, the storage capacity, and a fingerprint match
-        // means the slot is occupied.
-        (0..self.shape.slots).find(|&slot| unsafe {
-            self.storage.control_at(slot) == key_fingerprint
-                && key.equivalent(&self.storage.get_ref(slot).key)
-        })
+        arena::find_by_fingerprint(core::slice::from_ref(&self.storage), key_fingerprint, key)
+            .map(|(_, slot, _)| slot)
     }
 
     /// The filter gate and exceptional full scan around the tombstone-blind

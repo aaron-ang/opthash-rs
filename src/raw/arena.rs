@@ -3,6 +3,7 @@ use core::mem::{self, MaybeUninit};
 use core::ptr;
 
 use allocator_api2::alloc::{Allocator, Layout};
+use equivalent::Equivalent;
 
 use super::config::CACHE_LINE;
 use super::control::{self, CTRL_TOMBSTONE};
@@ -344,6 +345,36 @@ pub(crate) fn drop_values<T, R: ArenaSlots<T>>(regions: &mut [R]) {
         marker: PhantomData,
     }
     .drop_rest();
+}
+
+/// The first entry across `regions` whose control byte is `fingerprint` and
+/// whose key `key` matches, with its region and slot index. A scan of every
+/// slot, for keys placed off their probe routes.
+pub(crate) fn find_by_fingerprint<'a, K, V, Q, R>(
+    regions: &'a [R],
+    fingerprint: u8,
+    key: &Q,
+) -> Option<(usize, usize, &'a SlotEntry<K, V>)>
+where
+    Q: Equivalent<K> + ?Sized,
+    R: ArenaSlots<SlotEntry<K, V>>,
+{
+    if !control::is_occupied(fingerprint) {
+        return None;
+    }
+    regions.iter().enumerate().find_map(|(index, region)| {
+        (0..region.capacity()).find_map(|slot| {
+            // SAFETY: `slot` is in bounds, and a control byte equal to an
+            // occupied one marks an initialized slot.
+            unsafe {
+                if region.control_at(slot) != fingerprint {
+                    return None;
+                }
+                let entry = region.get_ref(slot);
+                key.equivalent(&entry.key).then_some((index, slot, entry))
+            }
+        })
+    })
 }
 
 /// One slot's `(key, value)` pair. Co-located so `read`/`drop_in_place`
