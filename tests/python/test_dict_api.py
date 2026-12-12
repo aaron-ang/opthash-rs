@@ -7,6 +7,23 @@ import pytest
 import opthash
 
 
+class _Reentrant:
+    """Reads the collection it is dropped from."""
+
+    def __init__(self, coll, seen):
+        self.coll, self.seen = coll, seen
+
+    def __del__(self):
+        self.seen.append(len(self.coll))
+
+
+def test_clear_drops_entries_after_releasing_the_map(map_cls):
+    m, seen = map_cls(), []
+    m["k"] = _Reentrant(m, seen)
+    m.clear()
+    assert seen == [0]
+
+
 def _populate(m, n=10):
     for i in range(n):
         m[f"k{i}"] = i

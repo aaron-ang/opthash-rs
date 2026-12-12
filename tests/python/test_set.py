@@ -3,6 +3,31 @@ from collections import abc
 import pytest
 
 
+class _Reentrant:
+    """Reads the set it is dropped from."""
+
+    def __init__(self, s, seen):
+        self.s, self.seen = s, seen
+
+    def __del__(self):
+        self.seen.append(len(self.s))
+
+
+@pytest.mark.parametrize(
+    "clear",
+    [
+        pytest.param(lambda s: s.clear(), id="clear"),
+        pytest.param(lambda s: s.__isub__(s), id="isub"),
+        pytest.param(lambda s: s.__ixor__(s), id="ixor"),
+    ],
+)
+def test_clear_drops_elements_after_releasing_the_set(set_cls, clear):
+    s, seen = set_cls(), []
+    s.add(_Reentrant(s, seen))
+    clear(s)
+    assert seen == [0]
+
+
 def test_registered_as_mutable_set(set_cls):
     assert issubclass(set_cls, abc.MutableSet)
     assert isinstance(set_cls(), abc.MutableSet)

@@ -16,6 +16,7 @@ use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::pyclass::boolean_struct::False;
 use pyo3::sync::PyOnceLock;
+use pyo3::type_object::PyTypeCheck;
 use pyo3::types::{PyDict, PyFrozenSet, PyList, PySet, PyString, PyTuple, PyType};
 use pyo3::{Borrowed, PyClass};
 
@@ -436,6 +437,44 @@ trait Keyed {
     /// Invalidate active iterator snapshots. Call after every change to the
     /// key set.
     fn bump(&mut self);
+}
+
+/// Run `f` inside `ob`'s critical section. A free-threaded build serializes
+/// operations on one collection this way, as it does for `dict`, so threads
+/// sharing it wait for each other instead of failing to borrow it. A no-op
+/// on a GIL build.
+///
+/// Take it before any borrow: a thread that blocks inside a critical section
+/// suspends it, and a borrow held across that would fail in the next thread.
+fn locked<T, R>(ob: &Bound<'_, T>, f: impl FnOnce() -> R) -> R {
+    pyo3::sync::critical_section::with_critical_section(ob.as_any(), f)
+}
+
+/// [`locked`] over `slf` and, if it is a collection of the same type,
+/// `other`, for an operation reading both. Any other operand is left to
+/// lock itself as each call reads it, as `dict` and `set` operations leave
+/// it: inside a section that holds it, its own locking would block.
+fn locked_with<T: PyTypeCheck, R>(
+    slf: &Bound<'_, T>,
+    other: &Bound<'_, PyAny>,
+    f: impl FnOnce() -> R,
+) -> R {
+    if other.is_instance_of::<T>() {
+        pyo3::sync::critical_section::with_critical_section2(slf.as_any(), other, f)
+    } else {
+        locked(slf, f)
+    }
+}
+
+/// [`locked`] on `other` if it is a collection of type `T`, else `f()`:
+/// the operation reads it by borrowing, which needs the lock, while any
+/// other operand locks itself as each call reads it.
+fn locked_peer<T: PyTypeCheck, R>(other: &Bound<'_, PyAny>, f: impl FnOnce() -> R) -> R {
+    if other.is_instance_of::<T>() {
+        locked(other, f)
+    } else {
+        f()
+    }
 }
 
 /// Read access to the collection an operation works on, for an operation
@@ -1020,13 +1059,25 @@ where
     P: TableBackend<HashedAny, Py<PyAny>>,
     A: Write<Coll: Keyed<Table = MapTable<P>>>,
 {
-    let len = dict.len();
+    // `dict` stays locked for the walk, as `dict.update` locks its operand.
+    // The lock is taken before the borrow: taking it could block.
+    acc.release();
+    LockedDict::with(dict, |dict| map_put_dict_locked(acc, dict))
+}
+
+/// [`map_put_dict`] once `dict` is locked.
+fn map_put_dict_locked<P, A>(acc: &mut A, dict: &LockedDict) -> PyResult<()>
+where
+    P: TableBackend<HashedAny, Py<PyAny>>,
+    A: Write<Coll: Keyed<Table = MapTable<P>>>,
+{
+    let len = dict.0.len();
     let mut copy = acc.write(|m| {
         m.table_mut().reserve(len);
         DistinctCopy::start(m)
     })?;
     let mut pos = 0;
-    while let Some((k, v)) = dict_next(dict, &mut pos) {
+    while let Some((k, v)) = dict.next(&mut pos) {
         let key = probe_key(acc, &k)?;
         let copied = acc.write(|m| {
             copy.insert(m, |table| {
@@ -1036,7 +1087,7 @@ where
         if !copied {
             map_insert(acc, key.as_key(), &v)?;
         }
-        if dict.len() != len {
+        if dict.0.len() != len {
             return Err(PyRuntimeError::new_err("dict mutated during update"));
         }
     }
@@ -1328,31 +1379,38 @@ where
     }
 }
 
-/// The entry of `dict` at or after `pos`, advancing `pos` past it. Like
-/// `dict.update`'s walk, an entry index stays valid when Python code changes
-/// `dict` between calls.
-fn dict_next<'py>(
-    dict: &Bound<'py, PyDict>,
-    pos: &mut ffi::Py_ssize_t,
-) -> Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
-    pyo3::sync::critical_section::with_critical_section(dict.as_any(), || {
+/// A `dict` inside its critical section, lent only to the closure of
+/// [`LockedDict::with`]. Python code run meanwhile can still change it.
+struct LockedDict<'a, 'py>(&'a Bound<'py, PyDict>);
+
+impl<'py> LockedDict<'_, 'py> {
+    /// `f` on `dict` inside its critical section.
+    fn with<R>(dict: &Bound<'py, PyDict>, f: impl FnOnce(&LockedDict<'_, 'py>) -> R) -> R {
+        locked(dict, || f(&LockedDict(dict)))
+    }
+
+    /// The entry at or after `pos`, advancing `pos` past it. Like
+    /// `dict.update`'s walk, an entry index stays valid when Python code
+    /// changes the dict between calls.
+    fn next(&self, pos: &mut ffi::Py_ssize_t) -> Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+        let (dict, py) = (self.0, self.0.py());
         let (mut key, mut value) = (ptr::null_mut(), ptr::null_mut());
-        // SAFETY: `dict` is live and, inside its critical section, unchanged;
-        // the borrowed `key` and `value` are owned before the section ends.
+        // SAFETY: `dict` is live and, inside its critical section, unchanged
+        // during the call; the borrowed `key` and `value` are owned at once.
         unsafe {
             (ffi::PyDict_Next(dict.as_ptr(), pos, &mut key, &mut value) != 0).then(|| {
                 (
-                    Borrowed::from_ptr(dict.py(), key).to_owned(),
-                    Borrowed::from_ptr(dict.py(), value).to_owned(),
+                    Borrowed::from_ptr(py, key).to_owned(),
+                    Borrowed::from_ptr(py, value).to_owned(),
                 )
             })
         }
-    })
+    }
 }
 
 /// Whether every key of `dict` is a [plain scalar](is_plain_scalar).
 fn dict_keys_plain(dict: &Bound<PyDict>) -> bool {
-    pyo3::sync::critical_section::with_critical_section(dict.as_any(), || {
+    locked(dict, || {
         let (mut pos, mut key, mut value) = (0, ptr::null_mut(), ptr::null_mut());
         // SAFETY: `dict` is live and, inside its critical section, unchanged;
         // `PyDict_Next` lends references that live as long as the entry.
@@ -1458,17 +1516,12 @@ type Detached<'py> = (Bound<'py, PyAny>, Option<PyErr>);
 /// `other` in a form an in-place op can read while its receiver is mutably
 /// borrowed. Builtin containers and same-type collections (`same_type`) pass
 /// through, since iterating them runs no user code; their elements are hashed
-/// and compared with the borrow released. Anything else (a view or iterator
-/// over the receiver, a generator) is collected into a list first. Items yielded before an iteration error are kept, and the
-/// error is returned with them so the caller decides whether to apply them.
+/// and compared with the borrow released. Anything else (a view or iterator over the receiver, a generator) is
+/// collected into a list first. Items yielded before an iteration error are
+/// kept, and the error is returned with them so the caller decides whether to
+/// apply them.
 fn detach<'py>(other: &Bound<'py, PyAny>, same_type: bool) -> PyResult<Detached<'py>> {
-    if same_type
-        || other.is_exact_instance_of::<PyDict>()
-        || other.is_exact_instance_of::<PySet>()
-        || other.is_exact_instance_of::<PyFrozenSet>()
-        || other.is_exact_instance_of::<PyList>()
-        || other.is_exact_instance_of::<PyTuple>()
-    {
+    if same_type || is_builtin_container(other) {
         return Ok((other.clone(), None));
     }
     let items = PyList::empty(other.py());
@@ -1629,18 +1682,24 @@ macro_rules! define_map_classes {
                 other_first: bool,
                 py: Python,
             ) -> PyResult<Self> {
-                let other_len = other.len().unwrap_or(0);
-                let cap = slf.try_borrow()?.inner.len().saturating_add(other_len);
-                let mut new = Self::from_inner($Inner::with_capacity(cap));
-                let mut acc = Private(&mut new);
-                if other_first {
-                    map_update(&mut acc, Some(other), None, py)?;
-                    map_merge(&mut acc, slf, py)?;
-                } else {
-                    map_merge(&mut acc, slf, py)?;
-                    map_update(&mut acc, Some(other), None, py)?;
-                }
-                Ok(new)
+                locked_with(slf, other, || {
+                    // A peer is already locked; its `__len__` would lock it again.
+                    let other_len = match other.cast::<Self>() {
+                        Ok(peer) => peer.try_borrow()?.inner.len(),
+                        Err(_) => other.len().unwrap_or(0),
+                    };
+                    let cap = slf.try_borrow()?.inner.len().saturating_add(other_len);
+                    let mut new = Self::from_inner($Inner::with_capacity(cap));
+                    let mut acc = Private(&mut new);
+                    if other_first {
+                        map_update(&mut acc, Some(other), None, py)?;
+                        map_merge(&mut acc, slf, py)?;
+                    } else {
+                        map_merge(&mut acc, slf, py)?;
+                        map_update(&mut acc, Some(other), None, py)?;
+                    }
+                    Ok(new)
+                })
             }
 
             /// `value`, a snapshot of `key`'s value, or the map's current
@@ -1686,7 +1745,11 @@ macro_rules! define_map_classes {
                 py: Python,
             ) -> PyResult<Self> {
                 let mut me = Self::from_inner($Inner::with_capacity(capacity));
-                map_update(&mut Private(&mut me), other, kwargs, py)?;
+                let mut fill = || map_update(&mut Private(&mut me), other, kwargs, py);
+                match other {
+                    Some(o) => locked_peer::<Self, _>(o, fill)?,
+                    None => fill()?,
+                }
                 Ok(me)
             }
 
@@ -1730,18 +1793,20 @@ macro_rules! define_map_classes {
                 generic_alias(cls, item)
             }
 
-            fn __len__(&self) -> usize {
-                self.inner.len()
+            fn __len__(slf: &Bound<Self>) -> PyResult<usize> {
+                locked(slf, || Ok(slf.try_borrow()?.inner.len()))
             }
 
             #[getter]
-            fn capacity(&self) -> usize {
-                self.inner.capacity()
+            fn capacity(slf: &Bound<Self>) -> PyResult<usize> {
+                locked(slf, || Ok(slf.try_borrow()?.inner.capacity()))
             }
 
             fn __contains__(slf: &Bound<Self>, key: &Bound<PyAny>) -> PyResult<bool> {
                 let probe = ProbeKey::from_bound(key)?;
-                map_contains(&mut Reader::new(slf), probe.as_key(), key.py())
+                locked(slf, || {
+                    map_contains(&mut Reader::new(slf), probe.as_key(), key.py())
+                })
             }
 
             fn __getitem__(
@@ -1750,7 +1815,8 @@ macro_rules! define_map_classes {
                 py: Python,
             ) -> PyResult<Py<PyAny>> {
                 let probe = ProbeKey::from_bound(key)?;
-                map_get(&mut Reader::new(slf), probe.as_key(), py)?.ok_or_else(|| missing_key(key))
+                locked(slf, || map_get(&mut Reader::new(slf), probe.as_key(), py))?
+                    .ok_or_else(|| missing_key(key))
             }
 
             fn __setitem__(
@@ -1759,16 +1825,20 @@ macro_rules! define_map_classes {
                 value: &Bound<PyAny>,
             ) -> PyResult<()> {
                 let probe = ProbeKey::from_bound(key)?;
-                let mut me = Writer::new(slf);
-                if !map_insert(&mut me, probe.as_key(), value)? {
-                    me.write(|m| m.value_writes = m.value_writes.wrapping_add(1))?;
-                }
-                Ok(())
+                locked(slf, || {
+                    let mut me = Writer::new(slf);
+                    if !map_insert(&mut me, probe.as_key(), value)? {
+                        me.write(|m| m.value_writes = m.value_writes.wrapping_add(1))?;
+                    }
+                    Ok(())
+                })
             }
 
             fn __delitem__(slf: &Bound<Self>, key: &Bound<PyAny>) -> PyResult<()> {
                 let probe = ProbeKey::from_bound(key)?;
-                let removed = map_remove(&mut Writer::new(slf), probe.as_key(), key.py())?;
+                let removed = locked(slf, || {
+                    map_remove(&mut Writer::new(slf), probe.as_key(), key.py())
+                })?;
                 match removed {
                     Some(_) => Ok(()),
                     None => Err(missing_key(key)),
@@ -1783,26 +1853,37 @@ macro_rules! define_map_classes {
                 py: Python,
             ) -> PyResult<Py<PyAny>> {
                 let probe = ProbeKey::from_bound(key)?;
-                Ok(map_get(&mut Reader::new(slf), probe.as_key(), py)?
-                    .unwrap_or_else(|| default.unwrap_or_else(|| py.None())))
+                Ok(
+                    locked(slf, || map_get(&mut Reader::new(slf), probe.as_key(), py))?
+                        .unwrap_or_else(|| default.unwrap_or_else(|| py.None())),
+                )
             }
 
-            fn clear(&mut self) {
-                // One outer attach so per-entry `HashedAny::drop` hits the
-                // cheap already-attached path instead of re-acquiring GIL state.
-                Python::attach(|_py| self.inner.clear());
-                self.bump();
+            fn clear(slf: &Bound<Self>) -> PyResult<()> {
+                locked(slf, || {
+                    let mut me = slf.try_borrow_mut()?;
+                    // Dropping an entry can run `__del__`, so drop them with
+                    // the borrow released.
+                    let entries: Vec<_> = me.inner.drain().collect();
+                    me.bump();
+                    drop(me);
+                    drop(entries);
+                    Ok(())
+                })
             }
 
             /// `Name({k: v, ...})`, as a `dict` subclass names itself.
             fn __repr__(slf: &Bound<Self>) -> PyResult<String> {
                 let py = slf.py();
-                let entries: Vec<(Py<PyAny>, Py<PyAny>)> = slf
-                    .try_borrow()?
-                    .inner
-                    .iter()
-                    .map(|(k, v)| (k.obj_clone_ref(py), v.clone_ref(py)))
-                    .collect();
+                let entries: Vec<(Py<PyAny>, Py<PyAny>)> = locked(slf, || {
+                    let me = slf.try_borrow()?;
+                    PyResult::Ok(
+                        me.inner
+                            .iter()
+                            .map(|(k, v)| (k.obj_clone_ref(py), v.clone_ref(py)))
+                            .collect(),
+                    )
+                })?;
                 container_repr(slf.as_any(), entries, |out, (k, v)| {
                     out.push_str(&k.bind(py).repr()?.to_cow()?);
                     out.push_str(": ");
@@ -1813,13 +1894,15 @@ macro_rules! define_map_classes {
 
             fn __iter__(slf: &Bound<Self>) -> PyResult<$KeyIter> {
                 let py = slf.py();
-                let snapshot = slf
-                    .try_borrow()?
-                    .inner
-                    .iter()
-                    .map(|(k, _)| Some(k.obj_clone_ref(py)))
-                    .collect();
-                $KeyIter::new(slf, snapshot)
+                locked(slf, || {
+                    let snapshot = slf
+                        .try_borrow()?
+                        .inner
+                        .iter()
+                        .map(|(k, _)| Some(k.obj_clone_ref(py)))
+                        .collect();
+                    $KeyIter::new(slf, snapshot)
+                })
             }
 
             fn keys<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
@@ -1849,18 +1932,25 @@ macro_rules! define_map_classes {
             ) -> PyResult<()> {
                 // Updating from itself only adds `kwargs`; `slf` can't be
                 // borrowed as `other` while it is mutably borrowed.
-                let (other, pending) = match other.filter(|o| !o.is(slf)) {
-                    Some(o) => {
-                        let (o, pending) = detach_mapping(o, o.is_instance_of::<Self>())?;
-                        (Some(o), pending)
-                    }
-                    None => (None, None),
+                let other = other.filter(|o| !o.is(slf));
+                let update = || {
+                    let (other, pending) = match other {
+                        Some(o) => {
+                            let (o, pending) = detach_mapping(o, o.is_instance_of::<Self>())?;
+                            (Some(o), pending)
+                        }
+                        None => (None, None),
+                    };
+                    // Like `dict.update`, keyword arguments apply only once
+                    // `other` has been read in full.
+                    let kwargs = kwargs.filter(|_| pending.is_none());
+                    Self::update_from(slf, other.as_ref(), kwargs, py)?;
+                    pending.map_or(Ok(()), Err)
                 };
-                // Like `dict.update`, keyword arguments apply only once `other`
-                // has been read in full.
-                let kwargs = kwargs.filter(|_| pending.is_none());
-                Self::update_from(slf, other.as_ref(), kwargs, py)?;
-                pending.map_or(Ok(()), Err)
+                match other {
+                    Some(o) => locked_with(slf, o, update),
+                    None => locked(slf, update),
+                }
             }
 
             /// `default` is variadic, as in `dict.pop`, so an explicit `None`
@@ -1878,7 +1968,9 @@ macro_rules! define_map_classes {
                     )));
                 }
                 let probe = ProbeKey::from_bound(key)?;
-                let removed = map_remove(&mut Writer::new(slf), probe.as_key(), key.py())?;
+                let removed = locked(slf, || {
+                    map_remove(&mut Writer::new(slf), probe.as_key(), key.py())
+                })?;
                 match removed {
                     Some(v) => Ok(v),
                     None => match default.get_borrowed_item(0) {
@@ -1888,11 +1980,16 @@ macro_rules! define_map_classes {
                 }
             }
 
-            fn popitem<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-                let Some((k, v)) = self.inner.extract_if(|_, _| true).next() else {
-                    return Err(PyKeyError::new_err("popitem(): map is empty"));
-                };
-                self.bump();
+            fn popitem<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {
+                let py = slf.py();
+                let (k, v) = locked(slf, || {
+                    let mut me = slf.try_borrow_mut()?;
+                    let Some(entry) = me.inner.extract_if(|_, _| true).next() else {
+                        return Err(PyKeyError::new_err("popitem(): map is empty"));
+                    };
+                    me.bump();
+                    Ok(entry)
+                })?;
                 PyTuple::new(py, [k.obj_clone_ref(py), v])
             }
 
@@ -1905,17 +2002,22 @@ macro_rules! define_map_classes {
             ) -> PyResult<Py<PyAny>> {
                 let probe = ProbeKey::from_bound(key)?;
                 let default = default.unwrap_or_else(|| py.None()).into_bound(py);
-                map_setdefault(&mut Writer::new(slf), probe.as_key(), &default)
+                locked(slf, || {
+                    map_setdefault(&mut Writer::new(slf), probe.as_key(), &default)
+                })
             }
 
-            fn copy(&self, py: Python) -> Self {
-                let mut new = $Inner::with_capacity(self.inner.len());
-                map_copy_into(&mut new, &self.inner, py);
-                Self::from_inner(new)
+            fn copy(slf: &Bound<Self>) -> PyResult<Self> {
+                locked(slf, || {
+                    let me = slf.try_borrow()?;
+                    let mut new = $Inner::with_capacity(me.inner.len());
+                    map_copy_into(&mut new, &me.inner, slf.py());
+                    Ok(Self::from_inner(new))
+                })
             }
 
             fn __eq__(slf: &Bound<Self>, other: &Bound<PyAny>) -> PyResult<bool> {
-                map_eq(slf, other)
+                locked_with(slf, other, || map_eq(slf, other))
             }
 
             fn __or__(slf: &Bound<Self>, other: &Bound<PyAny>, py: Python) -> PyResult<Self> {
@@ -1958,11 +2060,15 @@ macro_rules! define_map_classes {
                 $PyMap::__iter__(self.map.bind(py))
             }
             fn __len__(&self, py: Python) -> PyResult<usize> {
-                Ok(self.map.try_borrow(py)?.inner.len())
+                let map = self.map.bind(py);
+                locked(map, || Ok(map.try_borrow()?.inner.len()))
             }
             fn __contains__(&self, key: &Bound<PyAny>, py: Python) -> PyResult<bool> {
                 let probe = ProbeKey::from_bound(key)?;
-                map_contains(&mut Reader::new(self.map.bind(py)), probe.as_key(), py)
+                let map = self.map.bind(py);
+                locked(map, || {
+                    map_contains(&mut Reader::new(map), probe.as_key(), py)
+                })
             }
         }
 
@@ -1987,7 +2093,8 @@ macro_rules! define_map_classes {
                 $ValueIter::new(self.map.bind(py))
             }
             fn __len__(&self, py: Python) -> PyResult<usize> {
-                Ok(self.map.try_borrow(py)?.inner.len())
+                let map = self.map.bind(py);
+                locked(map, || Ok(map.try_borrow()?.inner.len()))
             }
             /// Searches as `dict` does, comparing each current value in turn.
             /// A comparison that may run Python code runs after the borrow is
@@ -1995,6 +2102,17 @@ macro_rules! define_map_classes {
             /// iteration it raises if the keys change before the next one.
             fn __contains__(&self, value: &Bound<PyAny>, py: Python) -> PyResult<bool> {
                 let map = self.map.bind(py);
+                locked(map, || self.contains(map, value, py))
+            }
+        }
+
+        impl $ValuesView {
+            fn contains(
+                &self,
+                map: &Bound<$PyMap>,
+                value: &Bound<PyAny>,
+                py: Python,
+            ) -> PyResult<bool> {
                 let plain_value = is_plain_scalar(value);
                 let (rest, generation, writes) = {
                     let m = map.try_borrow()?;
@@ -2056,7 +2174,8 @@ macro_rules! define_map_classes {
                 $ItemIter::new(self.map.bind(py))
             }
             fn __len__(&self, py: Python) -> PyResult<usize> {
-                Ok(self.map.try_borrow(py)?.inner.len())
+                let map = self.map.bind(py);
+                locked(map, || Ok(map.try_borrow()?.inner.len()))
             }
             fn __contains__(&self, item: &Bound<PyAny>, py: Python) -> PyResult<bool> {
                 let Ok(tup) = item.cast::<PyTuple>() else {
@@ -2069,7 +2188,8 @@ macro_rules! define_map_classes {
                 let v = tup.get_item(1)?;
                 let probe = ProbeKey::from_bound(&k)?;
                 // Bound first, so the map's borrow ends before `==` runs.
-                let stored = map_get(&mut Reader::new(self.map.bind(py)), probe.as_key(), py)?;
+                let map = self.map.bind(py);
+                let stored = locked(map, || map_get(&mut Reader::new(map), probe.as_key(), py))?;
                 match stored {
                     Some(stored_v) => same_or_equal(stored_v.bind(py), &v),
                     None => Ok(false),
@@ -2114,7 +2234,8 @@ macro_rules! define_iter {
                 slf
             }
             fn __next__(&mut self, py: Python) -> PyResult<Option<Py<PyAny>>> {
-                if self.map.try_borrow(py)?.generation != self.expected_gen {
+                let map = self.map.bind(py);
+                if locked(map, || map.try_borrow().map(|m| m.generation))? != self.expected_gen {
                     return Err(PyRuntimeError::new_err(
                         "dictionary changed size during iteration",
                     ));
@@ -2157,6 +2278,10 @@ macro_rules! define_entry_iter {
 
         impl $Iter {
             fn new(owner: &Bound<$PyMap>) -> PyResult<Self> {
+                locked(owner, || Self::new_locked(owner))
+            }
+
+            fn new_locked(owner: &Bound<$PyMap>) -> PyResult<Self> {
                 let py = owner.py();
                 let map = owner.try_borrow()?;
                 Ok(Self {
@@ -2179,19 +2304,25 @@ macro_rules! define_entry_iter {
                 slf
             }
             fn __next__(&mut self, py: Python) -> PyResult<Option<Py<PyAny>>> {
-                let map = self.map.try_borrow(py)?;
-                if map.generation != self.expected_gen {
-                    return Err(PyRuntimeError::new_err(
-                        "dictionary changed size during iteration",
-                    ));
-                }
-                let Some((key, value)) = self.snapshot.get_mut(self.pos).and_then(Option::take)
-                else {
+                let owner = self.map.clone_ref(py).into_bound(py);
+                let next = locked(&owner, || {
+                    let map = owner.try_borrow()?;
+                    if map.generation != self.expected_gen {
+                        return Err(PyRuntimeError::new_err(
+                            "dictionary changed size during iteration",
+                        ));
+                    }
+                    let Some((key, value)) = self.snapshot.get_mut(self.pos).and_then(Option::take)
+                    else {
+                        return Ok(None);
+                    };
+                    self.pos += 1;
+                    let value = map.current_value(&key, value, self.expected_writes, py);
+                    Ok(Some((key, value)))
+                })?;
+                let Some((key, value)) = next else {
                     return Ok(None);
                 };
-                self.pos += 1;
-                let value = map.current_value(&key, value, self.expected_writes, py);
-                drop(map);
                 let ($py, $k, $v) = (py, key.into_obj(py), value);
                 $yield_entry.map(Some)
             }
@@ -2276,10 +2407,25 @@ fn is_builtin_container(ob: &Bound<PyAny>) -> bool {
 fn for_each_key<A: Read>(
     acc: &mut A,
     other: &Bound<PyAny>,
+    op: impl FnMut(&mut A, &HashedAny) -> PyResult<bool>,
+) -> PyResult<bool> {
+    acc.release();
+    if is_builtin_container(other) {
+        // Iterating it runs no Python code, so the borrow can stay held. Its
+        // iterator locks it per item, which could block with the borrow held,
+        // unless this thread already holds that lock.
+        return locked(other, || walk_keys(acc, other, true, op));
+    }
+    walk_keys(acc, other, false, op)
+}
+
+/// [`for_each_key`]'s walk; `builtin` keeps the borrow across items.
+fn walk_keys<A: Read>(
+    acc: &mut A,
+    other: &Bound<PyAny>,
+    builtin: bool,
     mut op: impl FnMut(&mut A, &HashedAny) -> PyResult<bool>,
 ) -> PyResult<bool> {
-    let builtin = is_builtin_container(other);
-    acc.release();
     let mut items = other.try_iter()?;
     loop {
         if !builtin {
@@ -2768,15 +2914,30 @@ macro_rules! define_set_classes {
                 keeps_prefix: bool,
                 op: impl FnOnce(&mut Writer<'_, '_, Self>, &Bound<PyAny>) -> PyResult<()>,
             ) -> PyResult<()> {
+                locked_with(slf, other, || {
+                    Self::apply_in_place_locked(slf, other, clears_self, keeps_prefix, op)
+                })
+            }
+
+            fn apply_in_place_locked(
+                slf: &Bound<Self>,
+                other: &Bound<PyAny>,
+                clears_self: bool,
+                keeps_prefix: bool,
+                op: impl FnOnce(&mut Writer<'_, '_, Self>, &Bound<PyAny>) -> PyResult<()>,
+            ) -> PyResult<()> {
                 let mut me = Writer::new(slf);
                 if other.as_ptr() == slf.as_ptr() {
                     if clears_self {
-                        me.write(|s| {
-                            if !s.inner.is_empty() {
-                                s.inner.clear();
+                        let elements = me.write(|s| {
+                            let elements: Vec<_> = s.inner.drain().collect();
+                            if !elements.is_empty() {
                                 s.bump();
                             }
+                            elements
                         })?;
+                        drop(me);
+                        drop(elements);
                     }
                     return Ok(());
                 }
@@ -2815,18 +2976,24 @@ macro_rules! define_set_classes {
                 py: Python<'py>,
             ) -> PyResult<Self> {
                 let copy = || -> PyResult<Self> {
-                    let me = slf.try_borrow()?;
-                    let mut copy = me.empty_like();
-                    copy.inner.reserve(me.inner.len());
-                    set_copy_into(&mut copy.inner, &me.inner, py);
-                    Ok(copy)
+                    locked(slf, || {
+                        let me = slf.try_borrow()?;
+                        let mut copy = me.empty_like();
+                        copy.inner.reserve(me.inner.len());
+                        set_copy_into(&mut copy.inner, &me.inner, py);
+                        Ok(copy)
+                    })
                 };
                 let mut result: Option<Self> = None;
                 for other in others {
                     result = Some(match &mut result {
                         None if other.as_ptr() == slf.as_ptr() => copy()?,
-                        None => Self::intersect_with(&mut Reader::new(slf), &other, py)?,
-                        Some(prev) => Self::intersect_with(&mut Private(prev), &other, py)?,
+                        None => locked_with(slf, &other, || {
+                            Self::intersect_with(&mut Reader::new(slf), &other, py)
+                        })?,
+                        Some(prev) => locked_peer::<Self, _>(&other, || {
+                            Self::intersect_with(&mut Private(prev), &other, py)
+                        })?,
                     });
                 }
                 result.map_or_else(copy, Ok)
@@ -2841,7 +3008,13 @@ macro_rules! define_set_classes {
                 others: impl IntoIterator<Item = Bound<'py, PyAny>>,
                 py: Python<'py>,
             ) -> PyResult<()> {
-                let mut result = Self::intersect_all(slf, others, py)?;
+                let result = Self::intersect_all(slf, others, py)?;
+                locked(slf, || Self::replace_elements(slf, result))
+            }
+
+            /// Replace `slf`'s elements with `result`'s; `slf` keeps its own
+            /// options.
+            fn replace_elements(slf: &Bound<Self>, mut result: Self) -> PyResult<()> {
                 let mut me = slf.try_borrow_mut()?;
                 if me.inner.len() != result.inner.len() {
                     me.bump();
@@ -2873,9 +3046,9 @@ macro_rules! define_set_classes {
                 others: impl IntoIterator<Item = Bound<'py, PyAny>>,
                 mut op: impl FnMut(&mut Private<'_, Self>, &Bound<PyAny>) -> PyResult<()>,
             ) -> PyResult<Self> {
-                let mut new = slf.try_borrow()?.copy(slf.py());
+                let mut new = Self::copy(slf)?;
                 for other in others {
-                    op(&mut Private(&mut new), &other)?;
+                    locked_peer::<Self, _>(&other, || op(&mut Private(&mut new), &other))?;
                 }
                 Ok(new)
             }
@@ -2888,7 +3061,9 @@ macro_rules! define_set_classes {
             fn new(iterable: Option<&Bound<PyAny>>, capacity: usize, py: Python) -> PyResult<Self> {
                 let mut me = Self::from_inner($Inner::with_capacity(capacity));
                 if let Some(iterable) = iterable {
-                    set_add_all(&mut Private(&mut me), iterable, py)?;
+                    locked_peer::<Self, _>(iterable, || {
+                        set_add_all(&mut Private(&mut me), iterable, py)
+                    })?;
                 }
                 Ok(me)
             }
@@ -2915,65 +3090,78 @@ macro_rules! define_set_classes {
                 generic_alias(cls, item)
             }
 
-            fn __len__(&self) -> usize {
-                self.inner.len()
+            fn __len__(slf: &Bound<Self>) -> PyResult<usize> {
+                locked(slf, || Ok(slf.try_borrow()?.inner.len()))
             }
 
             #[getter]
-            fn capacity(&self) -> usize {
-                self.inner.capacity()
+            fn capacity(slf: &Bound<Self>) -> PyResult<usize> {
+                locked(slf, || Ok(slf.try_borrow()?.inner.capacity()))
             }
 
             fn __contains__(slf: &Bound<Self>, value: &Bound<PyAny>) -> PyResult<bool> {
                 let probe = ProbeKey::from_bound(value)?;
-                set_contains(&mut Reader::new(slf), probe.as_key(), value.py())
+                locked(slf, || {
+                    set_contains(&mut Reader::new(slf), probe.as_key(), value.py())
+                })
             }
 
             fn __iter__(slf: &Bound<Self>) -> PyResult<$KeyIter> {
                 let py = slf.py();
-                let snapshot = slf
-                    .try_borrow()?
-                    .inner
-                    .iter()
-                    .map(|k| Some(k.obj_clone_ref(py)))
-                    .collect();
-                $KeyIter::new(slf, snapshot)
+                locked(slf, || {
+                    let snapshot = slf
+                        .try_borrow()?
+                        .inner
+                        .iter()
+                        .map(|k| Some(k.obj_clone_ref(py)))
+                        .collect();
+                    $KeyIter::new(slf, snapshot)
+                })
             }
 
             /// `Name({x, ...})`, as a `set` subclass names itself.
             fn __repr__(slf: &Bound<Self>) -> PyResult<String> {
                 let py = slf.py();
-                let elements: Vec<Py<PyAny>> = slf
-                    .try_borrow()?
-                    .inner
-                    .iter()
-                    .map(|x| x.obj_clone_ref(py))
-                    .collect();
+                let elements: Vec<Py<PyAny>> = locked(slf, || {
+                    let me = slf.try_borrow()?;
+                    PyResult::Ok(me.inner.iter().map(|x| x.obj_clone_ref(py)).collect())
+                })?;
                 container_repr(slf.as_any(), elements, |out, x| {
                     out.push_str(&x.bind(py).repr()?.to_cow()?);
                     Ok(())
                 })
             }
 
-            fn copy(&self, py: Python) -> Self {
-                let mut new = $Inner::with_capacity(self.inner.len());
-                set_copy_into(&mut new, &self.inner, py);
-                Self::from_inner(new)
+            fn copy(slf: &Bound<Self>) -> PyResult<Self> {
+                locked(slf, || {
+                    let me = slf.try_borrow()?;
+                    let mut new = $Inner::with_capacity(me.inner.len());
+                    set_copy_into(&mut new, &me.inner, slf.py());
+                    Ok(Self::from_inner(new))
+                })
             }
 
             fn add(slf: &Bound<Self>, value: &Bound<PyAny>) -> PyResult<()> {
                 let probe = ProbeKey::from_bound(value)?;
-                set_add(&mut Writer::new(slf), probe.as_key(), value.py()).map(drop)
+                locked(slf, || {
+                    set_add(&mut Writer::new(slf), probe.as_key(), value.py())
+                })
+                .map(drop)
             }
 
             fn discard(slf: &Bound<Self>, value: &Bound<PyAny>) -> PyResult<()> {
                 let probe = ProbeKey::from_bound(value)?;
-                set_discard(&mut Writer::new(slf), probe.as_key(), value.py()).map(drop)
+                locked(slf, || {
+                    set_discard(&mut Writer::new(slf), probe.as_key(), value.py())
+                })
+                .map(drop)
             }
 
             fn remove(slf: &Bound<Self>, value: &Bound<PyAny>) -> PyResult<()> {
                 let probe = ProbeKey::from_bound(value)?;
-                let removed = set_discard(&mut Writer::new(slf), probe.as_key(), value.py())?;
+                let removed = locked(slf, || {
+                    set_discard(&mut Writer::new(slf), probe.as_key(), value.py())
+                })?;
                 if removed {
                     Ok(())
                 } else {
@@ -2981,33 +3169,43 @@ macro_rules! define_set_classes {
                 }
             }
 
-            fn pop(&mut self, py: Python) -> PyResult<Py<PyAny>> {
-                if self.inner.is_empty() {
-                    return Err(PyKeyError::new_err("pop from an empty set"));
-                }
-                // `extract_if` removes only the elements it yields, so taking
-                // one leaves the rest intact.
-                let value = self.inner.extract_if(|_| true).next().expect("len > 0");
-                let obj = value.obj_clone_ref(py);
-                self.bump();
-                Ok(obj)
+            fn pop(slf: &Bound<Self>) -> PyResult<Py<PyAny>> {
+                let value = locked(slf, || {
+                    let mut me = slf.try_borrow_mut()?;
+                    // `extract_if` removes only the elements it yields, so
+                    // taking one leaves the rest intact.
+                    let Some(value) = me.inner.extract_if(|_| true).next() else {
+                        return Err(PyKeyError::new_err("pop from an empty set"));
+                    };
+                    me.bump();
+                    Ok(value)
+                })?;
+                Ok(value.obj_clone_ref(slf.py()))
             }
 
-            fn clear(&mut self) {
-                Python::attach(|_py| self.inner.clear());
-                self.bump();
+            fn clear(slf: &Bound<Self>) -> PyResult<()> {
+                locked(slf, || {
+                    let mut me = slf.try_borrow_mut()?;
+                    // Dropping an entry can run `__del__`, so drop them with
+                    // the borrow released.
+                    let entries: Vec<_> = me.inner.drain().collect();
+                    me.bump();
+                    drop(me);
+                    drop(entries);
+                    Ok(())
+                })
             }
 
             fn isdisjoint(slf: &Bound<Self>, other: &Bound<PyAny>) -> PyResult<bool> {
-                set_isdisjoint(slf, other, slf.py())
+                locked_with(slf, other, || set_isdisjoint(slf, other, slf.py()))
             }
 
             fn issubset(slf: &Bound<Self>, other: &Bound<PyAny>) -> PyResult<bool> {
-                set_issubset(slf, other, slf.py())
+                locked_with(slf, other, || set_issubset(slf, other, slf.py()))
             }
 
             fn issuperset(slf: &Bound<Self>, other: &Bound<PyAny>) -> PyResult<bool> {
-                set_issuperset(slf, other, slf.py())
+                locked_with(slf, other, || set_issuperset(slf, other, slf.py()))
             }
 
             #[pyo3(signature = (*others))]
@@ -3051,7 +3249,10 @@ macro_rules! define_set_classes {
                 others: &Bound<PyTuple>,
                 py: Python,
             ) -> PyResult<()> {
-                Self::intersect_in_place(slf, others, py)
+                match others.as_slice() {
+                    [other] => Self::__iand__(slf, other, py),
+                    _ => Self::intersect_in_place(slf, others, py),
+                }
             }
 
             #[pyo3(signature = (*others))]
@@ -3069,7 +3270,7 @@ macro_rules! define_set_classes {
             }
 
             fn __eq__(slf: &Bound<Self>, other: &Bound<PyAny>) -> PyResult<bool> {
-                set_eq(slf, other, slf.py())
+                locked_with(slf, other, || set_eq(slf, other, slf.py()))
             }
 
             fn __or__(slf: &Bound<Self>, other: &Bound<PyAny>) -> PyResult<Self> {
@@ -3101,8 +3302,8 @@ macro_rules! define_set_classes {
                 let py = slf.py();
                 let mut new = Self::from_inner($Inner::new());
                 let mut acc = Private(&mut new);
-                set_add_all(&mut acc, other, py)?;
-                set_remove_all(&mut acc, slf.as_any(), py)?;
+                locked_peer::<Self, _>(other, || set_add_all(&mut acc, other, py))?;
+                locked(slf, || set_remove_all(&mut acc, slf.as_any(), py))?;
                 Ok(new)
             }
 
@@ -3118,8 +3319,17 @@ macro_rules! define_set_classes {
                 Self::apply_in_place(slf, other, false, true, |s, o| set_add_all(s, o, o.py()))
             }
 
+            /// Holds the lock from the first read to the swap, as
+            /// `set.__iand__` does. Python code run meanwhile can suspend it,
+            /// as it can `set`'s.
             fn __iand__(slf: &Bound<Self>, other: &Bound<PyAny>, py: Python) -> PyResult<()> {
-                Self::intersect_in_place(slf, [other.clone()], py)
+                locked_with(slf, other, || {
+                    if other.is(slf) {
+                        return Ok(());
+                    }
+                    let result = Self::intersect_with(&mut Reader::new(slf), other, py)?;
+                    Self::replace_elements(slf, result)
+                })
             }
 
             fn __isub__(slf: &Bound<Self>, other: &Bound<PyAny>) -> PyResult<()> {
