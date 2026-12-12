@@ -9,6 +9,7 @@ on:
   pull_request:
     paths:
       - "src/python.rs"
+      - "src/python/**"
       - "python/**"
       - "Cargo.toml"
       - "Cargo.lock"
