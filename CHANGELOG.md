@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0](https://github.com/aaron-ang/opthash-rs/compare/v0.13.0...v0.14.0) - 2026-12-12
+
+### Added
+
+- *(python)* order sets with <, <=, > and >=
+- *(python)* [**breaking**] show contents in map and set repr
+- *(python)* add mapping to map views
+- *(bench)* [**breaking**] measure CPU cycles instead of wall time
+
+### Fixed
+
+- *(python)* cache the interpreter version in a std OnceLock
+- *(python)* stop update at an added dict entry before Python 3.13
+- *(python)* build intersection_update on the limited API
+- *(python)* [**breaking**] read a dict subclass as dict.update does
+- *(python)* lock a dict or set operand with the receiver
+- *(python)* [**breaking**] read a set subclass operand as set does
+- *(python)* wait for a collection another thread is using
+- *(python)* [**breaking**] run key __eq__ outside the borrow, in dict's order
+- *(python)* compare map values outside the borrow in ==
+- *(python)* hash keys before borrowing the map, and honor pop(key, None)
+- *(python)* [**breaking**] make map views and iterators behave like dict's
+
+### Other
+
+- codebase sweep — prune duplicated docs, share test scaffolding ([#199](https://github.com/aaron-ang/opthash-rs/pull/199))
+- *(funnel)* move backend code into child modules
+- *(elastic)* move backend code into child modules
+- split Elastic and Funnel support code into child modules
+- share duplicated backend, Python binding, and test code
+
 ## [0.13.0](https://github.com/aaron-ang/opthash-rs/compare/v0.12.1...v0.13.0) - 2026-11-29
 
 ### Fixed
