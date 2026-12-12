@@ -683,6 +683,21 @@ impl PreparedProbeRange {
             rejection_threshold: upper_word.wrapping_neg() % upper_word,
         })
     }
+
+    /// The multiply-high reduction of `word` to `[0, upper)`, or `None` when
+    /// the low half of the product falls in the rejection interval.
+    // The low-half cast deliberately selects the low 64 bits. The high half
+    // is strictly below `upper`, a `usize`, so it fits on 32-bit targets.
+    #[allow(clippy::cast_possible_truncation)]
+    #[inline]
+    const fn reduce(self, word: u64) -> Option<usize> {
+        let product = word as u128 * self.upper as u128;
+        if product as u64 >= self.rejection_threshold {
+            Some((product >> u64::BITS) as usize)
+        } else {
+            None
+        }
+    }
 }
 
 /// One exact range-reduction result: the index in `[0, upper)` and the
@@ -788,7 +803,6 @@ pub(crate) const fn masked_shift_elastic_index(word: u64, index_shift: u32) -> u
     word.wrapping_shr(index_shift) as usize
 }
 
-#[allow(clippy::cast_possible_truncation)]
 #[inline]
 pub(crate) fn unbiased_prepared_funnel_probe_index_in_range(
     probe: &PreparedFastFunnelDomainProbe,
@@ -796,23 +810,17 @@ pub(crate) fn unbiased_prepared_funnel_probe_index_in_range(
     range: PreparedProbeRange,
     max_random_words: u32,
 ) -> Result<ProbeIndex, RangeReductionError> {
-    if max_random_words == 0 {
-        return Err(RangeReductionError::RejectionLimitExceeded {
-            random_word_count: 0,
-        });
-    }
-    let Ok(last_rejection_index) = u8::try_from(max_random_words - 1) else {
+    let Some(last_rejection_index) = max_random_words
+        .checked_sub(1)
+        .and_then(|last| u8::try_from(last).ok())
+    else {
         return Err(RangeReductionError::RejectionLimitExceeded {
             random_word_count: 0,
         });
     };
-
-    let upper_word = range.upper as u64;
-    let product =
-        u128::from(probe.word_from_indices(logical_probe_index, 0)) * u128::from(upper_word);
-    if product as u64 >= range.rejection_threshold {
+    if let Some(index) = range.reduce(probe.word_from_indices(logical_probe_index, 0)) {
         return Ok(ProbeIndex {
-            index: (product >> u64::BITS) as usize,
+            index,
             random_word_count: 1,
         });
     }
@@ -849,20 +857,17 @@ pub(crate) const fn ordinary_bucket_of_word(word: u64, buckets: usize) -> usize 
 
 #[cold]
 #[inline(never)]
-#[allow(clippy::cast_possible_truncation)]
 fn reduce_prepared_funnel_retries(
     probe: &PreparedFastFunnelDomainProbe,
     logical_probe_index: u8,
     range: PreparedProbeRange,
     last_rejection_index: u8,
 ) -> Result<ProbeIndex, RangeReductionError> {
-    let upper_word = range.upper as u64;
     for rejection_index in 1..=last_rejection_index {
-        let product = u128::from(probe.word_from_indices(logical_probe_index, rejection_index))
-            * u128::from(upper_word);
-        if product as u64 >= range.rejection_threshold {
+        let word = probe.word_from_indices(logical_probe_index, rejection_index);
+        if let Some(index) = range.reduce(word) {
             return Ok(ProbeIndex {
-                index: (product >> u64::BITS) as usize,
+                index,
                 random_word_count: u32::from(rejection_index) + 1,
             });
         }
@@ -884,28 +889,17 @@ fn reduce_prepared_elastic_non_power(
     })
 }
 
-// The low-half cast deliberately selects the low 64 bits. The high-half value
-// is strictly below `upper`, which originated as a `usize`, so it is also
-// representable on 32-bit targets.
-#[allow(clippy::cast_possible_truncation)]
 #[inline]
 fn reduce_probe_words(
     upper: usize,
     max_random_words: u32,
     mut word: impl FnMut(u32) -> u64,
 ) -> Result<ProbeIndex, RangeReductionError> {
-    if upper == 0 {
-        return Err(RangeReductionError::ZeroUpperBound);
-    }
-
-    let upper_word = upper as u64;
-    let rejection_threshold = upper_word.wrapping_neg() % upper_word;
+    let range = PreparedProbeRange::new(upper)?;
     for rejection_index in 0..max_random_words {
-        let product = u128::from(word(rejection_index)) * u128::from(upper_word);
-        let low = product as u64;
-        if low >= rejection_threshold {
+        if let Some(index) = range.reduce(word(rejection_index)) {
             return Ok(ProbeIndex {
-                index: (product >> u64::BITS) as usize,
+                index,
                 random_word_count: rejection_index + 1,
             });
         }
