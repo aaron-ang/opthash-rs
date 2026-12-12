@@ -753,19 +753,10 @@ where
     /// # Errors
     /// [`OccupiedError`] when `key` is already present.
     pub fn try_insert(&mut self, key: K, value: V) -> Result<&mut V, OccupiedError<'_, K, V, P>> {
-        let hash = self.table.hash(&key);
-        let vacant = match self.table.find_for_entry(&key, hash) {
-            Ok(loc) => {
-                return Err(OccupiedError {
-                    entry: OccupiedEntry { map: self, loc },
-                    value,
-                });
-            }
-            Err(vacant) => vacant,
-        };
-        let loc = self.table.insert_for_vacant(key, value, vacant);
-        // SAFETY: `loc` was just inserted into this table.
-        Ok(unsafe { &mut self.slot_entry_mut(loc).value })
+        match self.entry(key) {
+            Entry::Occupied(entry) => Err(OccupiedError { entry, value }),
+            Entry::Vacant(entry) => Ok(entry.insert(value)),
+        }
     }
 
     /// Gets the [`Entry`] for `key` for in-place manipulation.
