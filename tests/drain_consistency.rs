@@ -285,9 +285,7 @@ macro_rules! drain_consistency_suite {
                     let ledger = Arc::new(Ledger::default());
                     let mut map = full_map(&ledger);
                     let mut drain = map.drain();
-                    for _ in 0..taken {
-                        assert!(drain.next().is_some());
-                    }
+                    assert_eq!(drain.by_ref().take(taken).count(), taken);
                     assert_eq!(drain.len(), ENTRIES - taken);
                     mem::forget(drain);
 
@@ -306,9 +304,7 @@ macro_rules! drain_consistency_suite {
                     let mut map = full_map(&ledger);
                     let capacity = map.capacity();
                     let mut drain = map.drain();
-                    for _ in 0..taken {
-                        assert!(drain.next().is_some());
-                    }
+                    assert_eq!(drain.by_ref().take(taken).count(), taken);
                     drop(drain);
 
                     assert_empty(&map);
@@ -360,9 +356,7 @@ macro_rules! drain_consistency_suite {
                     let mut map = full_map(&ledger);
                     let capacity = map.capacity();
                     let mut drain = map.drain();
-                    for _ in 0..taken {
-                        assert!(drain.next().is_some());
-                    }
+                    assert_eq!(drain.by_ref().take(taken).count(), taken);
                     ledger.drop_bomb.store(true, Ordering::SeqCst);
                     assert!(catch_unwind(AssertUnwindSafe(|| drop(drain))).is_err());
 
@@ -503,9 +497,7 @@ macro_rules! drain_consistency_suite {
                     let ledger = Arc::new(Ledger::default());
                     let mut set = full_set(&ledger);
                     let mut drain = set.drain();
-                    for _ in 0..taken {
-                        assert!(drain.next().is_some());
-                    }
+                    assert_eq!(drain.by_ref().take(taken).count(), taken);
                     mem::forget(drain);
 
                     assert!(set.is_empty());
@@ -523,9 +515,7 @@ macro_rules! drain_consistency_suite {
                     let mut set = full_set(&ledger);
                     let capacity = set.capacity();
                     let mut drain = set.drain();
-                    for _ in 0..taken {
-                        assert!(drain.next().is_some());
-                    }
+                    assert_eq!(drain.by_ref().take(taken).count(), taken);
                     drop(drain);
 
                     assert_eq!(set.capacity(), capacity);
@@ -592,9 +582,7 @@ macro_rules! drain_consistency_suite {
                 let mut set = full_set(&ledger);
                 let capacity = set.capacity();
                 let mut drain = set.drain();
-                for _ in 0..5 {
-                    assert!(drain.next().is_some());
-                }
+                assert_eq!(drain.by_ref().take(5).count(), 5);
                 ledger.drop_bomb.store(true, Ordering::SeqCst);
                 assert!(catch_unwind(AssertUnwindSafe(|| drop(drain))).is_err());
 
@@ -608,9 +596,7 @@ macro_rules! drain_consistency_suite {
                     let ledger = Arc::new(Ledger::default());
                     let mut map = full_map(&ledger);
                     let mut extract = map.extract_if(|_, _| true);
-                    for _ in 0..taken {
-                        assert!(extract.next().is_some());
-                    }
+                    assert_eq!(extract.by_ref().take(taken).count(), taken);
                     mem::forget(extract);
                     assert_consistent_and_usable(map, ENTRIES - taken, &ledger);
                 }
@@ -660,9 +646,7 @@ macro_rules! drain_consistency_suite {
                     assert!(visited != 6, "predicate");
                     true
                 });
-                for _ in 0..5 {
-                    assert!(extract.next().is_some());
-                }
+                assert_eq!(extract.by_ref().take(5).count(), 5);
                 assert!(catch_unwind(AssertUnwindSafe(|| extract.next())).is_err());
                 assert_eq!(extract.by_ref().count(), ENTRIES - 6);
                 assert!(extract.next().is_none());
@@ -707,9 +691,7 @@ macro_rules! drain_consistency_suite {
             fn value_drop_panic_while_dropping_into_iter_drops_the_rest() {
                 let ledger = Arc::new(Ledger::default());
                 let mut iter = full_map(&ledger).into_iter();
-                for _ in 0..5 {
-                    assert!(iter.next().is_some());
-                }
+                assert_eq!(iter.by_ref().take(5).count(), 5);
                 ledger.drop_bomb.store(true, Ordering::SeqCst);
                 assert!(catch_unwind(AssertUnwindSafe(|| drop(iter))).is_err());
                 assert_eq!(ledger.live(), 0);
