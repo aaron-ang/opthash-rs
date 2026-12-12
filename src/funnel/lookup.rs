@@ -104,29 +104,6 @@ where
         probe::ordinary_funnel_bucket(probe, level.multiplier, level.buckets)
     }
 
-    /// # Safety
-    ///
-    /// `slot < self.shape.slots`.
-    #[inline]
-    unsafe fn inspect_slot<Q>(&self, slot: usize, key_fingerprint: u8, key: &Q) -> Option<bool>
-    where
-        Q: Equivalent<K> + ?Sized,
-    {
-        // SAFETY: caller keeps `slot` in bounds.
-        let ctrl = unsafe { self.storage.control_at(slot) };
-        if ctrl == CTRL_EMPTY {
-            return Some(false);
-        }
-        if ctrl == key_fingerprint {
-            // SAFETY: a fingerprint control is occupied, so the slot is initialized.
-            let entry = unsafe { self.storage.get_ref(slot) };
-            if key.equivalent(&entry.key) {
-                return Some(true);
-            }
-        }
-        None
-    }
-
     /// The ordered walk, read-only: the buckets of [`Self::search_vacancy`]
     /// in the same order, restricted to the levels set in the key's bin
     /// `levels`, shallowest first. It stops only at a real EMPTY and skips
@@ -462,7 +439,17 @@ where
 
         self.shape.find_special_slot(probe, |slot| {
             // SAFETY: the shape visits only slots inside its special arrays.
-            unsafe { self.inspect_slot(slot, key_fingerprint, key) }
+            let ctrl = unsafe { self.storage.control_at(slot) };
+            if ctrl == CTRL_EMPTY {
+                return Some(false);
+            }
+            if ctrl != key_fingerprint {
+                return None;
+            }
+            // SAFETY: a fingerprint control is occupied, so the slot is
+            // initialized.
+            let entry = unsafe { self.storage.get_ref(slot) };
+            key.equivalent(&entry.key).then_some(true)
         })
     }
 
