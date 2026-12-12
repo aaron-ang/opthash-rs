@@ -1327,14 +1327,8 @@ fn delete_churn_does_not_target_saturated_levels() {
     // space settle the table near three fifths full while the live count
     // keeps crossing batch boundaries.
     let mut map: FixedElasticHashMap<u64, u64> = FixedElasticHashMap::with_capacity(0);
-    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
-    let mut next = || {
-        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    };
+    let mut draws = (0..).map(scattered);
+    let mut next = || draws.next().unwrap();
 
     let mut recoveries = 0;
     let mut generation = map.epoch().generation;
@@ -3362,12 +3356,16 @@ fn walks_from_their_starts_probe_what_walks_from_the_direct_route_do() {
     assert_ne!(cleanups, 0);
 }
 
-/// Splitmix64 of `index`: keys with no structure in any bit.
-fn scattered(index: u64) -> u64 {
-    let mut word = index.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+/// The splitmix64 output function.
+fn splitmix_mix(mut word: u64) -> u64 {
     word = (word ^ (word >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     word = (word ^ (word >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     word ^ (word >> 31)
+}
+
+/// Splitmix64 of `index`: keys with no structure in any bit.
+fn scattered(index: u64) -> u64 {
+    splitmix_mix(index.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
 }
 
 /// A hasher with nothing in its low bits leaves the filter as selective as
@@ -3739,12 +3737,7 @@ fn a_recovery_rebuild_tries_every_target_before_placing_off_the_probes() {
     // table's budget. The asserts on the rebuilt copy below hold the count
     // to that.
     const SPREAD: u64 = 44;
-    let spread_hash = |id: u64| {
-        let mut hash = id.wrapping_add(SHARED);
-        hash = (hash ^ (hash >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        hash ^ (hash >> 31)
-    };
+    let spread_hash = |id: u64| splitmix_mix(id.wrapping_add(SHARED));
     let shared = |id: u64| HashedKey { hash: SHARED, id };
     let mut map: ElasticHashMap<HashedKey, u64, _> =
         ElasticHashMap::with_capacity_and_hasher(256, IdentityBuildHasher);
