@@ -1,28 +1,26 @@
 //! Panic-safe resize shared by both tables: build the new generation from
 //! bitwise copies, and free the old arena only once every entry has moved.
 
+use core::hash::Hash;
+use core::marker::PhantomData;
 use core::{mem, ptr};
 
 use super::arena::{ArenaSlots, SlotEntry};
 use super::iter::OccupiedIndices;
+use crate::map::TableBackend;
 
-/// A table whose storage a resize replaces as one unit, a generation.
-pub(crate) trait Rebuildable {
-    type Key;
-    type Value;
-    type Region: ArenaSlots<SlotEntry<Self::Key, Self::Value>>;
-    /// The fields a resize replaces, holding an arena and its regions.
-    type Generation;
+/// A table whose storage a resize replaces as one unit, a generation: its
+/// [`Storage`](TableBackend::Storage), holding an arena and its regions.
+pub(crate) trait Rebuildable<K, V>: TableBackend<K, V> {
+    type Region: ArenaSlots<SlotEntry<K, V>>;
 
     /// Exchanges the table's storage fields with `other`.
-    fn swap_generation(&mut self, other: &mut Self::Generation);
+    fn swap_generation(&mut self, other: &mut Self::Storage);
 
-    fn regions(generation: &Self::Generation) -> &[Self::Region];
+    fn regions(generation: &Self::Storage) -> &[Self::Region];
 
     /// Frees `generation`'s arena without dropping any entry in it.
-    fn release(&self, generation: Self::Generation);
-
-    fn hash_key(&self, key: &Self::Key) -> u64;
+    fn release(&self, generation: Self::Storage);
 
     /// Prefetches the lines a later [`place_unique`](Self::place_unique) of
     /// `key_hash` will write. A hint: it must not change table state.
@@ -34,7 +32,7 @@ pub(crate) trait Rebuildable {
     /// leave the state [`swap_generation`](Self::swap_generation) does not
     /// swap as it found it: a rollback swaps the old generation back under
     /// that state.
-    fn place_unique(&mut self, entry: SlotEntry<Self::Key, Self::Value>, key_hash: u64) -> bool;
+    fn place_unique(&mut self, entry: SlotEntry<K, V>, key_hash: u64) -> bool;
 }
 
 /// Entries hashed and prefetched ahead of the one being placed, so their
@@ -56,15 +54,16 @@ pub(crate) const PREFETCH_MIN_BYTES: usize = 1 << 22;
 /// hashed in place before its entry is copied, so a panicking hasher
 /// leaves `table` exactly as it was. Returns `true` if any entry needed
 /// exceptional placement.
-pub(crate) fn rebuild<T: Rebuildable>(table: &mut T, next: T::Generation) -> bool {
+pub(crate) fn rebuild<K: Hash, V, T: Rebuildable<K, V>>(table: &mut T, next: T::Storage) -> bool {
     let mut rebuild = Rebuild::start(table, next);
     let mut exceptional = false;
-    let Rebuild { table, previous } = &mut rebuild;
+    let Rebuild {
+        table, previous, ..
+    } = &mut rebuild;
     let previous = previous.as_ref().expect("rebuild not yet committed");
     let regions = T::regions(previous);
     let slots: usize = regions.iter().map(ArenaSlots::capacity).sum();
-    let prefetch =
-        slots.saturating_mul(mem::size_of::<SlotEntry<T::Key, T::Value>>()) >= PREFETCH_MIN_BYTES;
+    let prefetch = slots.saturating_mul(mem::size_of::<SlotEntry<K, V>>()) >= PREFETCH_MIN_BYTES;
     if prefetch {
         for region in regions {
             exceptional |= place_region_prefetched(&mut **table, region);
@@ -80,13 +79,13 @@ pub(crate) fn rebuild<T: Rebuildable>(table: &mut T, next: T::Generation) -> boo
 
 /// Places every entry of `region` into `table` in slot order.
 #[inline]
-fn place_region<T: Rebuildable>(table: &mut T, region: &T::Region) -> bool {
+fn place_region<K: Hash, V, T: Rebuildable<K, V>>(table: &mut T, region: &T::Region) -> bool {
     let mut exceptional = false;
     let mut scan = OccupiedIndices::new();
     while let Some(slot) = scan.step(region) {
         // SAFETY: `step` yields occupied in-bounds slots.
         let entry = unsafe { region.get_ref(slot) };
-        let key_hash = table.hash_key(&entry.key);
+        let key_hash = table.hash(&entry.key);
         // SAFETY: the copy becomes the live entry; `previous` keeps the
         // original only until `commit` frees its arena without drops.
         let entry = unsafe { ptr::read(entry) };
@@ -99,7 +98,10 @@ fn place_region<T: Rebuildable>(table: &mut T, region: &T::Region) -> bool {
 /// [`PREFETCH_DISTANCE`] entries ahead. Placement order is unchanged. Out of
 /// line so the plain loop compiles as if this one did not exist.
 #[inline(never)]
-fn place_region_prefetched<T: Rebuildable>(table: &mut T, region: &T::Region) -> bool {
+fn place_region_prefetched<K: Hash, V, T: Rebuildable<K, V>>(
+    table: &mut T,
+    region: &T::Region,
+) -> bool {
     let mut exceptional = false;
     let mut scan = OccupiedIndices::new();
     // A ring of `(slot, key_hash)` waiting to be placed, oldest at `head`.
@@ -112,7 +114,7 @@ fn place_region_prefetched<T: Rebuildable>(table: &mut T, region: &T::Region) ->
                 break;
             };
             // SAFETY: `step` yields occupied in-bounds slots.
-            let key_hash = table.hash_key(unsafe { &region.get_ref(slot).key });
+            let key_hash = table.hash(unsafe { &region.get_ref(slot).key });
             table.prefetch_placement(key_hash);
             pending[(head + queued) % PREFETCH_DISTANCE] = (slot, key_hash);
             queued += 1;
@@ -135,17 +137,19 @@ fn place_region_prefetched<T: Rebuildable>(table: &mut T, region: &T::Region) ->
 /// holds the old one, whose entries it still owns. Dropping an uncommitted
 /// rebuild puts the old generation back and frees the new arena without
 /// dropping its entries, which are bitwise copies.
-struct Rebuild<'a, T: Rebuildable> {
+struct Rebuild<'a, K, V, T: Rebuildable<K, V>> {
     table: &'a mut T,
-    previous: Option<T::Generation>,
+    previous: Option<T::Storage>,
+    marker: PhantomData<fn(K, V)>,
 }
 
-impl<'a, T: Rebuildable> Rebuild<'a, T> {
-    fn start(table: &'a mut T, mut next: T::Generation) -> Self {
+impl<'a, K, V, T: Rebuildable<K, V>> Rebuild<'a, K, V, T> {
+    fn start(table: &'a mut T, mut next: T::Storage) -> Self {
         table.swap_generation(&mut next);
         Self {
             table,
             previous: Some(next),
+            marker: PhantomData,
         }
     }
 
@@ -156,7 +160,7 @@ impl<'a, T: Rebuildable> Rebuild<'a, T> {
     }
 }
 
-impl<T: Rebuildable> Drop for Rebuild<'_, T> {
+impl<K, V, T: Rebuildable<K, V>> Drop for Rebuild<'_, K, V, T> {
     fn drop(&mut self) {
         if let Some(mut previous) = self.previous.take() {
             self.table.swap_generation(&mut previous);

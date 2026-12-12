@@ -671,16 +671,13 @@ where
     }
 }
 
-impl<K, V, S, A> Rebuildable for ElasticTable<K, V, S, A>
+impl<K, V, S, A> Rebuildable<K, V> for ElasticTable<K, V, S, A>
 where
     K: Eq + Hash,
     S: BuildHasher,
     A: Allocator + Clone,
 {
-    type Key = K;
-    type Value = V;
     type Region = Level<SlotEntry<K, V>>;
-    type Generation = ElasticGeneration<K, V>;
 
     fn swap_generation(&mut self, other: &mut ElasticGeneration<K, V>) {
         mem::swap(&mut self.levels, &mut other.levels);
@@ -718,10 +715,6 @@ where
 
     fn release(&self, generation: ElasticGeneration<K, V>) {
         generation.arena.deallocate(&self.alloc);
-    }
-
-    fn hash_key(&self, key: &K) -> u64 {
-        self.hash_builder.hash_one(key)
     }
 
     #[inline]

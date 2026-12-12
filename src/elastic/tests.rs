@@ -761,7 +761,7 @@ fn level_counters_sit_ahead_of_their_control_bytes_without_overlap() {
         // Filling every level leaves each count equal to its occupancy, so
         // no control byte or entry was written over a counter.
         for key in 0..capacity as u64 {
-            let hash = table.hash_key(&key);
+            let hash = table.hash(&key);
             table.insert(key, key, hash);
         }
         for level in &table.levels {
@@ -773,7 +773,7 @@ fn level_counters_sit_ahead_of_their_control_bytes_without_overlap() {
             assert_eq!(level.tombstones(), 0);
         }
         for key in 0..capacity as u64 {
-            let hash = table.hash_key(&key);
+            let hash = table.hash(&key);
             assert!(table.find(&key, hash).is_some());
         }
     }

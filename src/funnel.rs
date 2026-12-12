@@ -191,16 +191,13 @@ macros::declare_backend_aliases! {
     },
 }
 
-impl<K, V, S, A> Rebuildable for FunnelTable<K, V, S, A>
+impl<K, V, S, A> Rebuildable<K, V> for FunnelTable<K, V, S, A>
 where
     K: Eq + Hash,
     S: BuildHasher,
     A: Allocator + Clone,
 {
-    type Key = K;
-    type Value = V;
     type Region = FlatStorage<SlotEntry<K, V>>;
-    type Generation = FunnelGeneration<K, V>;
 
     fn swap_generation(&mut self, other: &mut FunnelGeneration<K, V>) {
         mem::swap(&mut self.shape, &mut other.shape);
@@ -228,10 +225,6 @@ where
 
     fn release(&self, generation: FunnelGeneration<K, V>) {
         generation.arena.deallocate(&self.alloc);
-    }
-
-    fn hash_key(&self, key: &K) -> u64 {
-        self.hash_builder.hash_one(key)
     }
 
     #[inline]
