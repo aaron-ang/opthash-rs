@@ -230,8 +230,8 @@ where
     }
 
     /// Places a key the caller has proven absent by the placement walk,
-    /// after the growth the table is due. Apart from its callers,
-    /// whose own placement then keeps nothing across a call.
+    /// after the growth the table is due. Out of line, so its callers' own
+    /// placement keeps nothing across a call.
     #[inline(never)]
     pub(super) fn insert_for_vacant_by_walk(&mut self, key: K, value: V, hash: u64) -> usize {
         self.prepare_vacant_insert();

@@ -78,7 +78,7 @@ where
         tombstones + self.shape.slots / GROUP_SIZE > threshold
     }
 
-    /// The rest of a removal that [`TableBackend::take`] does not
+    /// The rest of a removal that [`TableBackend::take`](crate::map::TableBackend::take) does not
     /// finish itself, which is every call a removal makes. `unlinked` is the
     /// entry of a key already tombstoned and counted, whose count needs
     /// settling; `None` leaves the key to the walk past the head. Returns the

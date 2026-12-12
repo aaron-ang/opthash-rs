@@ -392,9 +392,6 @@ where
     /// level holding a live key always has its bit set, as bits only
     /// accumulate and a refresh re-records every live entry. Entries placed
     /// outside their funnel are the caller's full scan's concern.
-    ///
-    /// The first-match lookup hands every key it cannot settle to this
-    /// walk, which therefore decides them all.
     fn lookup_past_head<Q>(
         &self,
         key: &Q,
@@ -484,9 +481,8 @@ where
         })
     }
 
-    /// The filter gate and exceptional full scan around the
-    /// tombstone-blind lookup walk, which
-    /// visits only the levels the key's bin has recorded.
+    /// The filter gate and exceptional full scan around the tombstone-blind
+    /// lookup walk, which visits only the levels the key's bin has recorded.
     ///
     /// Forced inline down from the shell's lookups, as the walk behind the
     /// gate is: a lookup that finds its key then runs in its caller, which

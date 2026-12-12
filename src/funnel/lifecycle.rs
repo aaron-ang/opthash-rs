@@ -15,8 +15,7 @@ use crate::exact::probe::{self, FunnelPrf};
 use crate::raw::arena::ArenaSlots;
 use crate::raw::rebuild;
 
-/// Initial probe seed; each placement-recovery rebuild advances it by
-/// [`FUNNEL_RESEED_STEP`].
+/// Initial probe seed.
 pub(super) const FUNNEL_PROBE_SEED: u64 = probe::WYHASH_DEFAULT_SECRET[3];
 /// Added to the probe seed by each placement-recovery rebuild. The seed is
 /// added to the key hash ahead of the fold, so a reseed translates every hash

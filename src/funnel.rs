@@ -46,9 +46,9 @@ use storage::{DenseScan, FlatStorage, FunnelGeneration, FunnelScan, FunnelScanMo
 #[repr(C)]
 pub struct FunnelTable<K, V, S = DefaultHashBuilder, A: Allocator + Clone = Global> {
     storage: FlatStorage<SlotEntry<K, V>>,
-    /// Seeds every probe sequence. Starts at [`FUNNEL_PROBE_SEED`](lifecycle::FUNNEL_PROBE_SEED); a
-    /// placement-recovery rebuild advances it, because survivors of slot-order
-    /// deletes are skewed toward the buckets the old seed left full.
+    /// Seeds every probe sequence. A placement-recovery rebuild advances it,
+    /// because survivors of slot-order deletes are skewed toward the buckets
+    /// the old seed left full.
     prf: FunnelPrf,
     /// Cached location of the membership filter tail. Lookups load one word
     /// from it before probing; see [`crate::membership`].
@@ -454,8 +454,8 @@ where
         K: Hash + Eq,
     {
         // A key the filter never recorded is absent, so it needs no duplicate
-        // search. That common insert calls nothing; every
-        // other case is the general insert's.
+        // search. That common insert calls nothing; every other case is the
+        // general insert's.
         let membership = self.membership_slot(hash);
         // SAFETY: as in `membership_gate_at`.
         let unit = unsafe { *self.membership_ptr().add(membership.index) };
