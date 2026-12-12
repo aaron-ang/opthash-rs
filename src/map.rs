@@ -1346,7 +1346,8 @@ impl<K, V, P: TableBackend<K, V>> HashMap<K, V, P> {
 
     /// Removes and yields the entries for which `f` returns `true`. Entries
     /// not yielded stay, including any unvisited when the iterator is dropped
-    /// early.
+    /// early. Exhausting or dropping the iterator may clean up tombstones,
+    /// which can hash keys and allocate.
     pub fn extract_if<F>(&mut self, f: F) -> ExtractIf<'_, K, V, P, F>
     where
         F: FnMut(&K, &mut V) -> bool,

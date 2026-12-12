@@ -83,8 +83,8 @@ pub struct ElasticTable<K, V, S = DefaultHashBuilder, A: Allocator + Clone = Glo
     arena: Arena,
     /// The level a settled insert searches, with that level's settled
     /// budget, while the scheduler's gate is open; [`Self::reopen_settled`]
-    /// sets both as it opens the gate. It is
-    /// [`Levels::level_ptr`](level::Levels::level_ptr) of the level, so
+    /// sets both as it opens the gate. Not read while the gate is closed. It
+    /// is [`Levels::level_ptr`](level::Levels::level_ptr) of the level, so
     /// borrows of the levels leave it good to read through.
     settled_level: *mut Level<SlotEntry<K, V>>,
     /// [`probe::ELASTIC_FOLD_MULTIPLIER`], kept in the table so the hot

@@ -829,7 +829,8 @@ pub(crate) fn unbiased_prepared_funnel_probe_index_in_range(
 /// The random word is the folded key times the level's
 /// [`FunnelPrf::ordinary_multiplier`], not a counter word: the folded word
 /// already carries every bit of the key, and a distinct odd multiplier per
-/// level decorrelates the levels with one multiply.
+/// level decorrelates the levels with one multiply. The key whose folded
+/// word is zero draws bucket zero in every level.
 #[inline]
 pub(crate) fn ordinary_funnel_bucket(
     probe: PreparedFastFunnelProbe,

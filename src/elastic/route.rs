@@ -89,11 +89,14 @@ pub(super) const PROBE_SCHEDULE_CAPACITY: [usize; MAX_LEVELS + 1] = {
 };
 
 /// Paper probes a lookup can reach in each level: those with
-/// `phi <= QUERY_POSITION_CAP`.
+/// `phi <= QUERY_POSITION_CAP`. Placement stops there, so a vacancy past the
+/// cap counts as a failed probe.
 pub(super) const LEVEL_PROBE_LIMIT: [u64; MAX_LEVELS] = {
     let mut limits = [0; MAX_LEVELS];
     let mut level = 0;
     while level < MAX_LEVELS {
+        // `level_route_count` skips level 0's first probe, which the
+        // direct-slot fast path covers.
         let first_probe_skipped = if level == 0 { 1 } else { 0 };
         limits[level] = (level_route_count(level) + first_probe_skipped) as u64;
         level += 1;

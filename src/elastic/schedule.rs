@@ -748,10 +748,11 @@ const fn lone_level_summary(levels: usize, level: usize) -> Option<SummaryBin> {
 /// loads a route.
 #[repr(C)]
 pub(super) struct ProbeSchedule {
-    /// The direct route's reduction word and control bytes,
-    /// written only by [`ProbeScheduleRoom::schedule`]. The word's top bits
-    /// ([`SPECULATED_SHIFT`]), which a shift by it does not read, hold the
-    /// summary a walk speculates on, set by [`speculating`].
+    /// The direct route's reduction word and control bytes, held beside its
+    /// level's entries and written by [`ProbeScheduleRoom::schedule`]. The
+    /// word's top bits ([`SPECULATED_SHIFT`]), which a shift by it does not
+    /// read, hold the summary a walk speculates on, set by [`speculating`]:
+    /// [`Self::open`] writes them and [`Self::clone_onto`] copies them.
     direct_reduction: u64,
     direct_control: *const u8,
     /// Level zero's first entry, or null for a table without levels.

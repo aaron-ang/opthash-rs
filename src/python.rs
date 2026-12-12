@@ -1156,7 +1156,8 @@ fn plain_dict<'a, 'py>(other: &'a Bound<'py, PyAny>) -> Option<&'a Bound<'py, Py
 
 /// Apply `dict.update` semantics to the map behind `acc`: a map of its own
 /// type, then `PyDict`, `keys()` mapping, `(k, v)` iterable, and `kwargs`.
-/// `other` must not be the map itself.
+/// `other` must not be the map itself. Bumps the generation only on a new
+/// key, so an update that only replaces values keeps iterators valid.
 fn map_update<P, A>(
     acc: &mut A,
     other: Option<&Bound<PyAny>>,
