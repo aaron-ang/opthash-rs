@@ -1,3 +1,4 @@
+import operator
 from collections import abc
 
 import pytest
@@ -500,8 +501,9 @@ def test_element_eq_mutating_the_set_matches_set(set_cls, mutation, equal, on_st
 
 
 class _LyingSet(set):
-    """A `set` subclass whose `__contains__` and `__len__` lie; builtin set
-    operations read its table instead."""
+    """A `set` subclass whose `__contains__`, `__len__` and `__iter__` lie;
+    builtin set operations read its table instead, except `isdisjoint`,
+    which iterates it."""
 
     def __contains__(self, _item):
         return True
@@ -509,11 +511,60 @@ class _LyingSet(set):
     def __len__(self):
         return 0
 
+    def __iter__(self):
+        return iter([99])
 
-def test_set_ops_read_a_set_subclass_table(set_cls):
-    s = set_cls([1, 2])
-    other = _LyingSet([1])
-    assert sorted(s - other) == sorted({1, 2} - other)
-    assert sorted(s & other) == sorted({1, 2} & other)
-    assert (s == other) == ({1, 2} == other)
-    assert s.issubset(other) == {1, 2}.issubset(other)
+
+class _LyingFrozenSet(frozenset):
+    def __contains__(self, _item):
+        return True
+
+    def __len__(self):
+        return 0
+
+    def __iter__(self):
+        return iter([99])
+
+
+def _in_place(name):
+    def op(a, b):
+        getattr(a, name)(b)
+        return a
+
+    return op
+
+
+_SUBCLASS_OPS = [
+    operator.sub,
+    operator.and_,
+    operator.or_,
+    operator.xor,
+    operator.eq,
+    operator.isub,
+    operator.iand,
+    operator.ior,
+    operator.ixor,
+    lambda a, b: a.difference(b),
+    lambda a, b: a.intersection(b),
+    lambda a, b: a.union(b),
+    lambda a, b: a.symmetric_difference(b),
+    lambda a, b: a.issubset(b),
+    lambda a, b: a.issuperset(b),
+    lambda a, b: a.isdisjoint(b),
+    lambda a, b: type(a)(b),
+    _in_place("update"),
+    _in_place("difference_update"),
+    _in_place("intersection_update"),
+    _in_place("symmetric_difference_update"),
+]
+
+
+@pytest.mark.parametrize("lying", [_LyingSet, _LyingFrozenSet])
+@pytest.mark.parametrize("elements", [[1, 2], [1, 2, 3, 4, 5]])
+@pytest.mark.parametrize("op", _SUBCLASS_OPS)
+def test_set_ops_read_a_set_subclass_as_set_does(set_cls, lying, elements, op):
+    def outcome(result):
+        return result if isinstance(result, bool) else sorted(result)
+
+    other = lying([1, 3])
+    assert outcome(op(set_cls(elements), other)) == outcome(op(set(elements), other))

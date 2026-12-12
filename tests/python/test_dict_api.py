@@ -901,3 +901,24 @@ def test_update_from_dict_that_swaps_keys_matches_dict(map_cls):
     assert _update_from_dict_swapping_keys(map_cls) == _update_from_dict_swapping_keys(
         dict
     )
+
+
+class _PairsFrozenSet(frozenset):
+    """A `frozenset` subclass whose `__iter__` yields other pairs than its
+    table holds."""
+
+    def __iter__(self):
+        return iter([(1, 2)])
+
+
+def test_update_from_a_set_subclass_iterates_it_as_dict_does(map_cls):
+    other = _PairsFrozenSet({(3, 4)})
+    want = {}
+    want.update(other)
+    m = map_cls()
+    m.update(other)
+    assert dict(m) == want
+    m = map_cls()
+    m |= other
+    assert dict(m) == want
+    assert dict(map_cls(other)) == dict(other)

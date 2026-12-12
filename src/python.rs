@@ -17,7 +17,7 @@ use pyo3::prelude::*;
 use pyo3::pyclass::boolean_struct::False;
 use pyo3::sync::PyOnceLock;
 use pyo3::type_object::PyTypeCheck;
-use pyo3::types::{PyDict, PyFrozenSet, PyList, PySet, PyString, PyTuple, PyType};
+use pyo3::types::{PyDict, PyFrozenSet, PyIterator, PyList, PySet, PyString, PyTuple, PyType};
 use pyo3::{Borrowed, PyClass};
 
 use crate::map::{HashMap, TableBackend};
@@ -1516,12 +1516,21 @@ type Detached<'py> = (Bound<'py, PyAny>, Option<PyErr>);
 /// `other` in a form an in-place op can read while its receiver is mutably
 /// borrowed. Builtin containers and same-type collections (`same_type`) pass
 /// through, since iterating them runs no user code; their elements are hashed
-/// and compared with the borrow released. Anything else (a view or iterator over the receiver, a generator) is
+/// and compared with the borrow released. For a set operation (`set_op`), so
+/// does a `set` or `frozenset` subclass, whose table [`elements`] reads.
+/// Anything else (a view or iterator over the receiver, a generator) is
 /// collected into a list first. Items yielded before an iteration error are
 /// kept, and the error is returned with them so the caller decides whether to
 /// apply them.
-fn detach<'py>(other: &Bound<'py, PyAny>, same_type: bool) -> PyResult<Detached<'py>> {
-    if same_type || is_builtin_container(other) {
+fn detach<'py>(
+    other: &Bound<'py, PyAny>,
+    same_type: bool,
+    set_op: bool,
+) -> PyResult<Detached<'py>> {
+    if same_type
+        || is_builtin_container(other)
+        || (set_op && (other.is_instance_of::<PySet>() || other.is_instance_of::<PyFrozenSet>()))
+    {
         return Ok((other.clone(), None));
     }
     let items = PyList::empty(other.py());
@@ -1539,7 +1548,7 @@ fn detach<'py>(other: &Bound<'py, PyAny>, same_type: bool) -> PyResult<Detached<
 /// pairs, which [`map_update`] accepts as an iterable.
 fn detach_mapping<'py>(other: &Bound<'py, PyAny>, same_type: bool) -> PyResult<Detached<'py>> {
     if same_type || other.is_exact_instance_of::<PyDict>() || !other.hasattr("keys")? {
-        return detach(other, same_type);
+        return detach(other, same_type, false);
     }
     let py = other.py();
     // Like `dict.update`, read every key before any value, so a failing
@@ -2401,6 +2410,32 @@ fn is_builtin_container(ob: &Bound<PyAny>) -> bool {
         || ob.is_exact_instance_of::<PyDict>()
 }
 
+/// An iterator over `other`. A `set` or `frozenset` subclass yields its own
+/// elements whatever its `__iter__` does, as builtin set operations read
+/// such a set's table.
+fn elements<'py>(other: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyIterator>> {
+    let base =
+        if other.is_exact_instance_of::<PySet>() || other.is_exact_instance_of::<PyFrozenSet>() {
+            return other.try_iter();
+        } else if other.is_instance_of::<PySet>() {
+            &raw mut ffi::PySet_Type
+        } else if other.is_instance_of::<PyFrozenSet>() {
+            &raw mut ffi::PyFrozenSet_Type
+        } else {
+            return other.try_iter();
+        };
+    // SAFETY: `base` is a live static type whose `tp_iter` slot is set, and
+    // `other` is an instance of it.
+    unsafe {
+        let iter = std::mem::transmute::<*mut std::ffi::c_void, ffi::getiterfunc>(
+            ffi::PyType_GetSlot(base, ffi::Py_tp_iter),
+        );
+        Bound::from_owned_ptr_or_err(other.py(), iter(other.as_ptr()))?
+            .cast_into::<PyIterator>()
+            .map_err(Into::into)
+    }
+}
+
 /// Run `op` on each hashed element of `other` until it returns `true`;
 /// return whether one did. The borrow behind `acc` is given up before any
 /// Python code runs.
@@ -2410,7 +2445,10 @@ fn for_each_key<A: Read>(
     op: impl FnMut(&mut A, &HashedAny) -> PyResult<bool>,
 ) -> PyResult<bool> {
     acc.release();
-    if is_builtin_container(other) {
+    if is_builtin_container(other)
+        || other.is_instance_of::<PySet>()
+        || other.is_instance_of::<PyFrozenSet>()
+    {
         // Iterating it runs no Python code, so the borrow can stay held. Its
         // iterator locks it per item, which could block with the borrow held,
         // unless this thread already holds that lock.
@@ -2426,7 +2464,7 @@ fn walk_keys<A: Read>(
     builtin: bool,
     mut op: impl FnMut(&mut A, &HashedAny) -> PyResult<bool>,
 ) -> PyResult<bool> {
-    let mut items = other.try_iter()?;
+    let mut items = elements(other)?;
     loop {
         if !builtin {
             acc.release();
@@ -2494,14 +2532,12 @@ where
             |acc, v| set_add(acc, v, py).map(drop),
         );
     }
-    let hint = other.len().unwrap_or(0);
+    let hint = set_len_of(other).unwrap_or(0);
     let mut copy = acc.write(|s| {
         s.table_mut().reserve(hint);
         DistinctCopy::start(s)
     })?;
-    // A subclass may override `__iter__` to repeat elements.
-    let distinct =
-        other.is_exact_instance_of::<PySet>() || other.is_exact_instance_of::<PyFrozenSet>();
+    let distinct = other.is_instance_of::<PySet>() || other.is_instance_of::<PyFrozenSet>();
     for_each_key(acc, other, |acc, v| {
         let copied = distinct
             && acc.write(|s| {
@@ -2594,8 +2630,16 @@ fn lookup_set<'py>(other: &Bound<'py, PyAny>, py: Python<'py>) -> PyResult<Bound
         return Ok(other.clone());
     }
     let set = PySet::empty(py)?;
-    for item in other.try_iter()? {
-        set.add(item?)?;
+    let copy = || -> PyResult<()> {
+        for item in elements(other)? {
+            set.add(item?)?;
+        }
+        Ok(())
+    };
+    if other.is_instance_of::<PySet>() || other.is_instance_of::<PyFrozenSet>() {
+        locked(other, copy)?;
+    } else {
+        copy()?;
     }
     Ok(set.into_any())
 }
@@ -2789,6 +2833,17 @@ where
     {
         return Ok(disjoint);
     }
+    // Unlike the other set operations, `set.isdisjoint` reads a `set`
+    // subclass through its `__iter__`.
+    let iterated;
+    let other = if !is_builtin_container(other)
+        && (other.is_instance_of::<PySet>() || other.is_instance_of::<PyFrozenSet>())
+    {
+        iterated = other.try_iter()?.into_any();
+        &iterated
+    } else {
+        other
+    };
     Ok(!set_any_item(&mut Reader::new(set), other, true, py)?)
 }
 
@@ -2941,7 +2996,7 @@ macro_rules! define_set_classes {
                     }
                     return Ok(());
                 }
-                let (other, pending) = match detach(other, other.is_instance_of::<Self>())? {
+                let (other, pending) = match detach(other, other.is_instance_of::<Self>(), true)? {
                     (_, Some(err)) if !keeps_prefix => return Err(err),
                     detached => detached,
                 };
