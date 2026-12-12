@@ -1089,6 +1089,13 @@ struct DifferentialCoverage {
     uncounted_deletes: usize,
 }
 
+/// Asserts each condition, naming the one that fails and the coverage.
+macro_rules! assert_covered {
+    ($coverage:ident, $($check:expr),+ $(,)?) => {
+        $(assert!($check, "{}: {:?}", stringify!($check), $coverage);)+
+    };
+}
+
 /// Lengths, in operations, of the stretches one differential cycle runs in
 /// order, and how often the table is checked against the model.
 #[derive(Clone, Copy)]
@@ -1441,20 +1448,20 @@ fn operation_streams_agree_with_a_model_map_and_the_ordered_walk() {
             DifferentialStream::SMALL,
             0x2545_F491_4F6C_DD1D,
         );
-        assert!(
+        assert_covered!(
+            coverage,
             coverage.narrow_buckets && !coverage.wide_buckets,
-            "{coverage:?}"
+            coverage.growths >= 4,
+            coverage.full_budget_inserts > 0,
+            coverage.clears > 0,
+            coverage.overwrites > 0,
+            coverage.zero_word_keys,
+            !coverage.exceptional,
+            coverage.head_placements > 0,
+            coverage.tombstone_placements > 0,
+            coverage.reopened_head_inserts > 0,
+            coverage.uncounted_deletes > 0,
         );
-        assert!(coverage.growths >= 4, "{coverage:?}");
-        assert!(coverage.full_budget_inserts > 0, "{coverage:?}");
-        assert!(coverage.clears > 0, "{coverage:?}");
-        assert!(coverage.overwrites > 0, "{coverage:?}");
-        assert!(coverage.zero_word_keys, "{coverage:?}");
-        assert!(!coverage.exceptional, "{coverage:?}");
-        assert!(coverage.head_placements > 0, "{coverage:?}");
-        assert!(coverage.tombstone_placements > 0, "{coverage:?}");
-        assert!(coverage.reopened_head_inserts > 0, "{coverage:?}");
-        assert!(coverage.uncounted_deletes > 0, "{coverage:?}");
     }
 }
 
@@ -1479,15 +1486,15 @@ fn operation_streams_agree_with_a_model_map_in_wide_buckets() {
     };
     for (d, keys, stream) in [smallest, (10, 80_000, large)] {
         let coverage = run_differential(d, &spread_universe(keys), stream, SPREAD);
-        assert!(
+        assert_covered!(
+            coverage,
             coverage.wide_buckets && !coverage.narrow_buckets,
-            "{coverage:?}"
+            coverage.growths > 0,
+            coverage.full_budget_inserts > 0,
+            coverage.past_cleanup_threshold,
+            coverage.tombstone_cleanups > 0,
+            coverage.overwrites > 0,
         );
-        assert!(coverage.growths > 0, "{coverage:?}");
-        assert!(coverage.full_budget_inserts > 0, "{coverage:?}");
-        assert!(coverage.past_cleanup_threshold, "{coverage:?}");
-        assert!(coverage.tombstone_cleanups > 0, "{coverage:?}");
-        assert!(coverage.overwrites > 0, "{coverage:?}");
     }
 }
 
@@ -1516,14 +1523,20 @@ fn operation_streams_agree_with_a_model_map_under_colliding_hashes() {
             DifferentialStream::SMALL,
             0xD1B5_4A32_D192_ED03,
         );
-        assert_eq!(coverage.wide_buckets, d == wide, "{coverage:?}");
-        assert_eq!(coverage.narrow_buckets, d != wide, "{coverage:?}");
-        assert!(coverage.overflow_entries, "{coverage:?}");
+        assert_covered!(
+            coverage,
+            coverage.wide_buckets == (d == wide),
+            coverage.narrow_buckets == (d != wide),
+            coverage.overflow_entries,
+        );
         if d != wide || outgrown {
-            assert!(coverage.reseeds > 0, "{coverage:?}");
-            assert!(coverage.exceptional, "{coverage:?}");
-            assert!(coverage.past_cleanup_threshold, "{coverage:?}");
-            assert!(coverage.tombstone_cleanups > 0, "{coverage:?}");
+            assert_covered!(
+                coverage,
+                coverage.reseeds > 0,
+                coverage.exceptional,
+                coverage.past_cleanup_threshold,
+                coverage.tombstone_cleanups > 0,
+            );
         }
     }
 }
