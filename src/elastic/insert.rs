@@ -249,8 +249,6 @@ where
         if placement.paper_probe > u64::from(self.levels[placement.level].scheduled_probes) {
             self.schedule_placement(placement);
         }
-        // SAFETY: a placement names a slot of its level.
-        let prev_ctrl = unsafe { self.levels[placement.level].control_at(placement.slot) };
         self.write_new_entry(
             key,
             value,
@@ -258,7 +256,6 @@ where
             key_fingerprint,
             placement.level,
             placement.slot,
-            prev_ctrl,
         )
     }
 
@@ -274,17 +271,7 @@ where
             .first_free_slot()
             .expect("Elastic insertion limit must leave a free slot");
         self.probe_high_water |= EXCEPTIONAL_PLACEMENT_FLAG | WALK_UNRESOLVED_FLAG;
-        // SAFETY: the scan found `slot` within `level`.
-        let prev_ctrl = unsafe { self.levels[level].control_at(slot) };
-        self.write_new_entry(
-            key,
-            value,
-            prepared,
-            key_fingerprint,
-            level,
-            slot,
-            prev_ctrl,
-        )
+        self.write_new_entry(key, value, prepared, key_fingerprint, level, slot)
     }
 
     fn first_free_slot(&self) -> Option<(usize, usize)> {
@@ -300,8 +287,6 @@ where
     }
 
     /// Writes a new entry into the free slot `slot_idx` of `level_idx`.
-    /// `prev_ctrl` is the control byte the caller found the slot free by.
-    #[allow(clippy::too_many_arguments)]
     #[inline]
     fn write_new_entry(
         &mut self,
@@ -311,10 +296,11 @@ where
         key_fingerprint: u8,
         level_idx: usize,
         slot_idx: usize,
-        prev_ctrl: u8,
     ) -> (usize, usize) {
         debug_assert!(level_idx < self.levels.len());
         let level = self.levels.level_ptr(level_idx);
+        // SAFETY: callers pass a slot of the level.
+        let control = unsafe { self.levels[level_idx].control_at(slot_idx) };
         let read = self.route_filter(prepared).recording();
         // SAFETY: `level_ptr` checked the index, so the pointer is to a level.
         let found = unsafe {
@@ -324,7 +310,7 @@ where
                 data: (*level).data_ptr,
                 summary_bit: (*level).summary_bit(),
                 slot: slot_idx,
-                control: prev_ctrl,
+                control,
             }
         };
         // SAFETY: callers pass a free slot of the level they found it in.
