@@ -432,8 +432,7 @@ impl<K, V, P: TableBackend<K, V>> HashMap<K, V, P> {
         hash_builder: P::Hasher,
         alloc: P::Alloc,
     ) -> Result<Self, TryBuildError> {
-        let reserve = ReserveFraction::try_from(reserve_fraction)
-            .map_err(TryBuildError::InvalidReserveFraction)?;
+        let reserve = ReserveFraction::try_from(reserve_fraction)?;
         Self::try_with_capacity_and_reserve_and_hasher_in(capacity, reserve, hash_builder, alloc)
     }
 
@@ -695,14 +694,8 @@ where
     where
         Q: Hash + Equivalent<K> + ?Sized,
     {
-        let locations = self.locate_disjoint(keys);
-        arena::check_disjoint_aliasing(&locations);
-        core::array::from_fn(|i| {
-            locations[i].map(|loc| {
-                // SAFETY: locations are live and unique among the hits (asserted above).
-                unsafe { &mut self.slot_entry_mut(loc).value }
-            })
-        })
+        self.get_disjoint_key_value_mut(keys)
+            .map(|hit| hit.map(|(_, value)| value))
     }
 
     /// Like [`get_disjoint_mut`](Self::get_disjoint_mut) but yields `(&K, &mut V)`.
@@ -1457,12 +1450,7 @@ where
     P::Scan: Clone,
 {
     fn clone(&self) -> Self {
-        Self {
-            table: self.table,
-            scan: self.scan.clone(),
-            remaining: self.remaining,
-            _marker: PhantomData,
-        }
+        Self::remaining(self.table, &self.scan, self.remaining)
     }
 }
 

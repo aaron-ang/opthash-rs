@@ -655,7 +655,7 @@ where
     P: TableBackend<T, ()>,
 {
     fn eq(&self, other: &Self) -> bool {
-        self.len() == other.len() && self.iter().all(|value| other.contains(value))
+        self.len() == other.len() && self.is_subset(other)
     }
 }
 
