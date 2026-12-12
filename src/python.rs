@@ -425,7 +425,7 @@ trait VersionedMap: Keyed {
 }
 
 /// A Python collection's state: its table and the generation counter that
-/// changes with its key set. Implemented by [`define_pyclass_state!`].
+/// changes with its key set. Implemented by `define_pyclass_state!`.
 trait Keyed {
     type Table: StoredKey;
     fn table(&self) -> &Self::Table;

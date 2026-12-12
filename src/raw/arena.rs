@@ -197,8 +197,10 @@ impl<T> LayoutCursor<T> {
     }
 }
 
-/// O(N²) alias check for [`get_disjoint_mut`]-style APIs: panics if two
-/// `Some` locations collide. Generic over each backend's location type.
+/// O(N²) alias check for APIs like
+/// [`HashMap::get_disjoint_mut`](crate::hash_map::HashMap::get_disjoint_mut):
+/// panics if two `Some` locations collide. Generic over each backend's
+/// location type.
 #[inline]
 pub(crate) fn check_disjoint_aliasing<T: PartialEq, const N: usize>(locations: &[Option<T>; N]) {
     for (i, li) in locations.iter().enumerate() {

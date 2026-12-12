@@ -616,9 +616,10 @@ pub(crate) const fn elastic_sequence_coordinates(sequence_index: u32) -> (u32, u
     (level, ((sequence_index - first) / step) as u64)
 }
 
+#[allow(clippy::cast_possible_truncation)]
 #[inline]
 pub(crate) const fn elastic_counter_level(counter: u32) -> u32 {
-    (counter >> ELASTIC_LEVEL_SHIFT) & 0x1f
+    (counter >> ELASTIC_LEVEL_SHIFT) & (ELASTIC_LEVEL_LIMIT as u32 - 1)
 }
 
 /// Packs one Funnel request into a collision-free library counter.
@@ -1138,7 +1139,7 @@ pub(crate) const fn elastic_dyadic_probe_budget(
     Ok(budget)
 }
 
-/// [`elastic_dyadic_probe_budget`] of a level's own counters, for a caller
+/// `elastic_dyadic_probe_budget` of a level's own counters, for a caller
 /// that holds `0 < free_slots <= level_slots` already and so has no error
 /// to handle. Counters outside that range give some budget rather than a
 /// failure; the widths rule out overflow.
