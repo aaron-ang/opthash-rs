@@ -8,10 +8,9 @@ use alloc::vec::Vec;
 use core::mem::{ManuallyDrop, MaybeUninit};
 use core::ptr::{self, NonNull};
 
-use super::{
-    GENERAL_REDUCTION, Level, MAX_LEVELS, NO_LEVELS_OCCUPIED, PROBE_SCHEDULE_CAPACITY, SummaryBin,
-    summary_level,
-};
+use super::level::{GENERAL_REDUCTION, Level, MAX_LEVELS};
+use super::metadata::{self, NO_LEVELS_OCCUPIED, SummaryBin};
+use super::route::PROBE_SCHEDULE_CAPACITY;
 use crate::error::TryReserveError;
 use crate::exact::probe;
 use crate::raw::control::CTRL_EMPTY;
@@ -733,8 +732,8 @@ const fn group_summary(group: usize) -> SummaryBin {
 /// levels, if one does: a level past the summary's width shares its bit
 /// with every other such level.
 const fn lone_level_summary(levels: usize, level: usize) -> Option<SummaryBin> {
-    let bit = summary_level(level);
-    let shared = bit != level || (summary_level(level + 1) == bit && levels > level + 1);
+    let bit = metadata::summary_level(level);
+    let shared = bit != level || (metadata::summary_level(level + 1) == bit && levels > level + 1);
     if shared {
         None
     } else {

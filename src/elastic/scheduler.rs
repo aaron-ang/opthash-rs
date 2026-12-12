@@ -4,7 +4,7 @@ use core::mem;
 
 use alloc::boxed::Box;
 
-use super::Level;
+use super::level::Level;
 
 /// Schedule paper batches and allocation-epoch boundaries.
 ///
@@ -23,7 +23,7 @@ pub(crate) struct BatchScheduler {
     /// Exclusive bound of the cached batch's settled inserts, on the table's
     /// placed count: the lower of `batch_end` and `settled_limit` plus the
     /// removals the placed count still holds, or less where the
-    /// [`SettledPlan`](super::SettledPlan) it opened on ends sooner, or zero since a removal or
+    /// [`SettledPlan`](super::settled::SettledPlan) it opened on ends sooner, or zero since a removal or
     /// a re-sync. Every path that lowers the table's live count or changes
     /// those removals, and every insert that is not a settled one, closes it
     /// through [`Self::note_removal`] or [`Self::close`], or re-syncs the
@@ -39,7 +39,7 @@ pub(crate) struct BatchScheduler {
     /// it further down before the scan can settle.
     deletes_left: usize,
     /// Live count below which [`ElasticTable::settled_level_slot`](super::ElasticTable::settled_level_slot) can place: the
-    /// table's insertion limit, or zero where [`settled_limit()`](super::settled_limit) rules a
+    /// table's insertion limit, or zero where [`settled_limit()`](super::settled::settled_limit) rules a
     /// settled insert out.
     pub(super) settled_limit: usize,
     /// `batch_ends[current_batch_index - 1]`, or zero for the first batch.

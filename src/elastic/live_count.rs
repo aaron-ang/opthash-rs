@@ -5,6 +5,15 @@
 //! count the stored live counts cover, so the difference is the settled
 //! level's uncounted inserts. A [`LiveCount`] gives no value without it.
 
+use core::hash::{BuildHasher, Hash};
+use core::ptr;
+
+use allocator_api2::alloc::Allocator;
+
+use super::ElasticTable;
+use super::level::Level;
+use crate::raw::arena::SlotEntry;
+
 /// A level's live entries as stored: the settled level's lacks the settled
 /// inserts since the last [`Uncounted::count_into`].
 #[derive(Clone, Copy, Default)]
@@ -86,6 +95,44 @@ impl Uncounted {
     #[inline]
     pub(super) fn uncover_one(&mut self) {
         self.covered -= 1;
+    }
+}
+
+impl<K, V, S, A> ElasticTable<K, V, S, A>
+where
+    K: Eq + Hash,
+    S: BuildHasher,
+    A: Allocator + Clone,
+{
+    /// Live entries.
+    #[inline]
+    pub(super) fn live(&self) -> usize {
+        self.placed - self.stale_membership()
+    }
+
+    /// Live entries of `level`, one of this table's.
+    #[inline]
+    pub(super) fn live_in(&self, level: &Level<SlotEntry<K, V>>) -> u32 {
+        let settled = ptr::eq(level, self.settled_level);
+        let live = self
+            .uncounted
+            .live(self.placed, level.counters().len, settled);
+        debug_assert!(live <= level.capacity, "a live count fell below zero");
+        live
+    }
+
+    /// Moves the settled inserts into `settled_level`'s stored live count,
+    /// ahead of a change to the placed count or to the settled level that
+    /// is not a settled insert.
+    pub(super) fn count_settled(&mut self) {
+        if self.uncounted.pending(self.placed) != 0 {
+            // SAFETY: an insert goes uncounted only into the settled level
+            // of an open gate, which `reopen_settled` set to one of the
+            // levels. A generation swap moves the uncounted inserts with
+            // their levels and leaves the pointer on them.
+            let counters = unsafe { (*self.settled_level).counters_mut() };
+            self.uncounted.count_into(self.placed, &mut counters.len);
+        }
     }
 }
 

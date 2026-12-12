@@ -1,4 +1,16 @@
+use super::geometry::MAX_ELASTIC_SLOTS;
+use super::level::GENERAL_REDUCTION;
+use super::metadata::{
+    FILTER_SLOTS_PER_WORD, MEMBERSHIP_BITS, NO_LEVELS_OCCUPIED, PLACE_FRACTION_BITS,
+    ROUTE_SUMMARY_LEVELS, SUMMARY_BINS, SummaryBin,
+};
+use super::placement::ELASTIC_PROBE_BUDGET_C;
+use super::route::{ELASTIC_PROBE_SEED, H11_COUNTER_BASE, LEVEL_PROBE_LIMIT, QUERY_PROBE_LIMIT};
+use super::schedule::{PhiRoute, ProbeScheduleRoom, SENTINEL_BIT, SENTINEL_LEVEL};
 use super::*;
+use crate::capacity;
+use crate::exact::probe::{CounterPrf, PreparedElasticProbe};
+use crate::membership;
 
 use core::hash::{BuildHasher, Hasher};
 use core::mem::ManuallyDrop;
@@ -278,25 +290,28 @@ fn settled_limit_is_zero_without_the_bounds_a_settled_insert_assumes() {
     assert_ne!(levels[0].index_shift(), GENERAL_REDUCTION);
     assert_ne!(shifted.membership.words, 0);
     assert_eq!(
-        settled_limit(levels, levels.len(), shifted.membership, 7),
+        settled::settled_limit(levels, levels.len(), shifted.membership, 7),
         7
     );
     // A batch past the last level pair.
     assert_eq!(
-        settled_limit(levels, levels.len() + 1, shifted.membership, 7),
+        settled::settled_limit(levels, levels.len() + 1, shifted.membership, 7),
         0
     );
     // No filter word to record in.
     assert_eq!(
-        settled_limit(levels, levels.len(), MembershipRegion::EMPTY, 7),
+        settled::settled_limit(levels, levels.len(), MembershipRegion::EMPTY, 7),
         0
     );
     // No level zero.
-    assert_eq!(settled_limit(&levels[..0], 0, shifted.membership, 7), 0);
+    assert_eq!(
+        settled::settled_limit(&levels[..0], 0, shifted.membership, 7),
+        0
+    );
     let general = table(3);
     assert_eq!(general.levels[0].index_shift(), GENERAL_REDUCTION);
     assert_eq!(
-        settled_limit(&general.levels, general.levels.len(), general.membership, 7),
+        settled::settled_limit(&general.levels, general.levels.len(), general.membership, 7),
         0
     );
 }
@@ -717,7 +732,7 @@ fn elastic_metadata_is_appended_without_moving_control_or_data() {
     fn assert_layout<K, V>() {
         for &slots in &[0, 1, 7, 8, 31, 256] {
             let levels = if slots == 0 { 0 } else { 3 };
-            let extent = slots + counter_bytes(levels);
+            let extent = slots + level::counter_bytes(levels);
             let (base, data_offset) = arena::layout_for_extents::<K, V>(extent, extent).unwrap();
             let extended = geometry::elastic_arena_layout::<K, V>(slots, levels).unwrap();
             assert_eq!(extended.data_base_off, data_offset);
@@ -1694,10 +1709,10 @@ fn shifted_vacancy_search_agrees_with_the_general_one() {
                 if let Ok(budget @ 1..) = u16::try_from(budget) {
                     // SAFETY: as above, and the budget is not zero.
                     let settled = unsafe {
-                        first_settled_vacancy(
+                        settled::first_settled_vacancy(
                             probe.sequence(table.fold_multiplier),
                             ptr::from_ref(region).cast_mut(),
-                            settled_word(region.summary_bit(), budget),
+                            level::settled_word(region.summary_bit(), budget),
                         )
                     }
                     .map(|found| {
@@ -1725,7 +1740,7 @@ fn shifted_vacancy_search_agrees_with_the_general_one() {
 /// for, and the flag that leaves a walk unresolved.
 fn assert_cached_state_matches<S>(table: &ElasticTable<u64, u64, S>) {
     for (index, level) in table.levels.iter().enumerate() {
-        assert_eq!(level.summary_bit(), 2 << summary_level(index));
+        assert_eq!(level.summary_bit(), 2 << metadata::summary_level(index));
         assert_eq!(level.sequence_run, probe::elastic_level_run(index));
         assert_eq!(
             level.half_reserve as usize,
@@ -4077,7 +4092,7 @@ fn a_removal_keeps_a_bit_whose_pair_is_set() {
         .unwrap();
     let (word, bit) = place(first);
     let opposite = (0_u64..100_000)
-        .find(|&key| place(key) == (word, paired_bits(bit)))
+        .find(|&key| place(key) == (word, metadata::paired_bits(bit)))
         .unwrap();
 
     let mut map = new_map();

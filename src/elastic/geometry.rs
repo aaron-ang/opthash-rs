@@ -5,10 +5,8 @@ use core::mem::{self, MaybeUninit};
 use alloc::vec::Vec;
 use allocator_api2::alloc::{Allocator, Layout};
 
-use super::{
-    FILTER_SLOTS_PER_WORD, GENERAL_REDUCTION, Level, LevelCounters, LevelSlice, MAX_ELASTIC_SLOTS,
-    MAX_LEVELS, NO_LEVELS_OCCUPIED, SUMMARY_BINS, TailWord,
-};
+use super::level::{self, GENERAL_REDUCTION, Level, LevelCounters, LevelSlice, MAX_LEVELS};
+use super::metadata::{FILTER_SLOTS_PER_WORD, NO_LEVELS_OCCUPIED, SUMMARY_BINS, TailWord};
 use crate::ReserveFraction;
 use crate::capacity;
 use crate::error::TryReserveError;
@@ -17,6 +15,9 @@ use crate::exact::probe;
 use crate::membership::MembershipRegion;
 use crate::raw::arena::{self, Arena, SlotEntry};
 use crate::raw::config::INITIAL_CAPACITY;
+
+/// Largest table: slot positions and schedule bounds are stored as `u32`.
+pub(super) const MAX_ELASTIC_SLOTS: u64 = 1 << u32::BITS;
 
 /// A fresh arena, its level descriptors, and the metadata tail they share.
 pub(super) type ElasticArenaBuild<K, V> = (Arena, LevelSlice<K, V>, MembershipRegion);
@@ -32,7 +33,7 @@ pub(super) fn elastic_arena_layout<K, V>(
     levels: usize,
 ) -> Result<ElasticArenaLayout, TryReserveError> {
     let ctrl_bytes = total_slots
-        .checked_add(super::counter_bytes(levels))
+        .checked_add(level::counter_bytes(levels))
         .ok_or(TryReserveError::CapacityOverflow)?;
     let (base_layout, data_base_off) = arena::layout_for_extents::<K, V>(ctrl_bytes, ctrl_bytes)?;
     let (layout, membership) =
@@ -195,7 +196,7 @@ pub(super) fn try_alloc_elastic_arena<K, V, A: Allocator + Clone>(
     // Zeroed counters read as an empty level.
     let arena = Arena::try_allocate_with_ctrl_zeroed(
         arena_layout.layout,
-        total_ctrl + super::counter_bytes(level_capacities.len()),
+        total_ctrl + level::counter_bytes(level_capacities.len()),
         alloc,
     )?;
     let membership = arena_layout.membership;
