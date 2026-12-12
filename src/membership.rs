@@ -19,13 +19,6 @@ use crate::error::TryReserveError;
 use crate::raw::arena::{ArenaSlots, SlotEntry};
 use crate::raw::iter::OccupiedIndices;
 
-/// Filter words needed to cover `total_slots` logical slots at
-/// `slots_per_word` slots a word.
-#[inline]
-fn word_count(total_slots: usize, slots_per_word: usize) -> usize {
-    total_slots.div_ceil(slots_per_word)
-}
-
 /// Deletes a filter tolerates before it is re-recorded from the live entries.
 ///
 /// A departed key can leave its bits set, so departed keys raise the
@@ -106,7 +99,7 @@ impl MembershipRegion {
         total_slots: usize,
         slots_per_word: usize,
     ) -> Result<(Layout, Self), TryReserveError> {
-        Self::extend_words::<W>(base, word_count(total_slots, slots_per_word))
+        Self::extend_words::<W>(base, total_slots.div_ceil(slots_per_word))
     }
 
     /// [`Self::extend`] for a tail of `words` words.
