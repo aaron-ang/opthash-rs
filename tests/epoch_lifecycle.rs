@@ -1,7 +1,7 @@
 use std::hash::{BuildHasher, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use opthash::{EpochTransition, ReserveFraction};
+use opthash::{EpochSnapshot, EpochTransition, ReserveFraction};
 
 mod support;
 use support::{Deterministic, ElasticHashMap, ElasticHashSet, FunnelHashMap, FunnelHashSet};
@@ -67,6 +67,13 @@ macro_rules! assert_identity_present {
     };
 }
 
+/// Asserts `after` is the epoch right after `before`, entered by `transition`.
+#[track_caller]
+fn assert_next_epoch(before: EpochSnapshot, after: EpochSnapshot, transition: EpochTransition) {
+    assert_eq!(after.generation, before.generation + 1);
+    assert_eq!(after.transition, transition);
+}
+
 #[test]
 fn compact_observability_exposes_epoch_and_reserve() {
     let elastic = ElasticHashMap::<usize, usize>::new();
@@ -119,8 +126,7 @@ fn first_absent_insert_beyond_capacity_grows_once() {
     map.insert(capacity, capacity);
     let after = map.epoch();
     assert!(map.capacity() > capacity);
-    assert_eq!(after.generation, before.generation + 1);
-    assert_eq!(after.transition, EpochTransition::Growth);
+    assert_next_epoch(before, after, EpochTransition::Growth);
     assert_identity_present!(map, 0..=capacity);
 }
 
@@ -181,8 +187,7 @@ fn tombstone_cleanup_is_an_observable_same_size_epoch_boundary() {
 
     let after = map.epoch();
     assert_eq!(map.capacity(), capacity);
-    assert_eq!(after.generation, before.generation + 1);
-    assert_eq!(after.transition, EpochTransition::TombstoneCleanup);
+    assert_next_epoch(before, after, EpochTransition::TombstoneCleanup);
     assert!(inserted <= 2, "took {inserted} inserts");
     for key in 0..=inserted {
         assert_eq!(map.get(&key), Some(&key));
@@ -336,8 +341,7 @@ fn bulk_removal_cleans_tombstones_after_iteration_finishes() {
         assert_eq!(map.len(), 1);
         assert_eq!(map.get(&(capacity - 1)), Some(&(capacity - 1)));
         assert_eq!(map.capacity(), capacity);
-        assert_eq!(after.generation, before.generation + 1);
-        assert_eq!(after.transition, EpochTransition::TombstoneCleanup);
+        assert_next_epoch(before, after, EpochTransition::TombstoneCleanup);
     });
 }
 
@@ -359,8 +363,7 @@ fn partial_extract_drop_finishes_deferred_tombstone_cleanup() {
         let after = map.epoch();
         assert_eq!(map.len(), 1);
         assert_eq!(map.capacity(), capacity);
-        assert_eq!(after.generation, before.generation + 1);
-        assert_eq!(after.transition, EpochTransition::TombstoneCleanup);
+        assert_next_epoch(before, after, EpochTransition::TombstoneCleanup);
     });
 }
 
@@ -476,8 +479,7 @@ fn extract_drop_after_a_caught_predicate_panic_finishes_cleanup() {
         let after = map.epoch();
         assert_eq!(map.len(), 2);
         assert_eq!(map.capacity(), capacity);
-        assert_eq!(after.generation, before.generation + 1);
-        assert_eq!(after.transition, EpochTransition::TombstoneCleanup);
+        assert_next_epoch(before, after, EpochTransition::TombstoneCleanup);
     });
 }
 
@@ -493,8 +495,7 @@ fn drain_starts_one_clear_epoch_and_returns_the_allocation() {
         assert_eq!(map.drain().take(4).count(), 4);
         let after = map.epoch();
         assert_eq!(map.capacity(), capacity);
-        assert_eq!(after.generation, before.generation + 1);
-        assert_eq!(after.transition, EpochTransition::Clear);
+        assert_next_epoch(before, after, EpochTransition::Clear);
         assert_eq!(after.distinct_insertions, 0);
         assert!(!after.had_delete);
     });
@@ -510,8 +511,7 @@ fn clear_starts_a_fresh_epoch_in_the_same_allocation() {
     map.clear();
     let after = map.epoch();
     assert_eq!(map.capacity(), capacity);
-    assert_eq!(after.generation, before.generation + 1);
-    assert_eq!(after.transition, EpochTransition::Clear);
+    assert_next_epoch(before, after, EpochTransition::Clear);
     assert_eq!(after.distinct_insertions, 0);
     assert!(!after.had_delete);
 }
@@ -534,8 +534,7 @@ fn below_capacity_funnel_placement_recovery_is_observable() {
         next_key += 1;
         let after = map.epoch();
         if after.placement_recoveries > before.placement_recoveries {
-            assert_eq!(after.transition, EpochTransition::PlacementRecovery);
-            assert_eq!(after.generation, before.generation + 1);
+            assert_next_epoch(before, after, EpochTransition::PlacementRecovery);
             break after;
         }
     };
@@ -579,8 +578,11 @@ fn below_capacity_funnel_placement_recovery_is_observable() {
     rebuilt.reserve(additional);
     let after_reserve = rebuilt.epoch();
     assert!(rebuilt.capacity() > old_capacity);
-    assert_eq!(after_reserve.generation, before_reserve.generation + 1);
-    assert_eq!(after_reserve.transition, EpochTransition::ExplicitResize);
+    assert_next_epoch(
+        before_reserve,
+        after_reserve,
+        EpochTransition::ExplicitResize,
+    );
     assert!(after_reserve.placement_recoveries > before_reserve.placement_recoveries);
     assert!(!after_reserve.had_delete);
 
@@ -589,8 +591,7 @@ fn below_capacity_funnel_placement_recovery_is_observable() {
     rebuilt.shrink_to_fit();
     let after_shrink = rebuilt.epoch();
     assert!(rebuilt.capacity() < old_capacity);
-    assert_eq!(after_shrink.generation, before_shrink.generation + 1);
-    assert_eq!(after_shrink.transition, EpochTransition::ExplicitResize);
+    assert_next_epoch(before_shrink, after_shrink, EpochTransition::ExplicitResize);
     assert!(after_shrink.placement_recoveries > before_shrink.placement_recoveries);
 
     assert_identity_present!(rebuilt, 0..recovered_key);
