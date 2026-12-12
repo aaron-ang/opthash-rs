@@ -960,33 +960,18 @@ pub(crate) const fn elastic_phi(i: u128, j: u128) -> Result<u128, PhiError> {
         });
     }
 
+    let j_bits = u128::BITS - j.leading_zeros();
+    let i_bits = u128::BITS - i.leading_zeros();
+    if 2 * j_bits + 1 + i_bits > u128::BITS {
+        return Err(PhiError::Overflow);
+    }
     let mut encoded = 0;
-    let mut bit_index = u128::BITS - j.leading_zeros();
+    let mut bit_index = j_bits;
     while bit_index > 0 {
         bit_index -= 1;
-        encoded = match append_bit(encoded, 1) {
-            Some(value) => value,
-            None => return Err(PhiError::Overflow),
-        };
-        encoded = match append_bit(encoded, (j >> bit_index) & 1) {
-            Some(value) => value,
-            None => return Err(PhiError::Overflow),
-        };
+        encoded = (encoded << 2) | 0b10 | ((j >> bit_index) & 1);
     }
-    encoded = match append_bit(encoded, 0) {
-        Some(value) => value,
-        None => return Err(PhiError::Overflow),
-    };
-
-    bit_index = u128::BITS - i.leading_zeros();
-    while bit_index > 0 {
-        bit_index -= 1;
-        encoded = match append_bit(encoded, (i >> bit_index) & 1) {
-            Some(value) => value,
-            None => return Err(PhiError::Overflow),
-        };
-    }
-    Ok(encoded)
+    Ok((encoded << (1 + i_bits)) | i)
 }
 
 #[inline]
@@ -1214,13 +1199,6 @@ const fn mix64(mut value: u64) -> u64 {
 const fn folded_multiply(value: u64, multiplier: u64) -> u64 {
     let product = value as u128 * multiplier as u128;
     (product as u64) ^ ((product >> u64::BITS) as u64)
-}
-
-const fn append_bit(prefix: u128, bit: u128) -> Option<u128> {
-    match prefix.checked_mul(2) {
-        Some(value) => value.checked_add(bit),
-        None => None,
-    }
 }
 
 #[cfg(test)]

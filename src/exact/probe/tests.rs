@@ -95,6 +95,18 @@ fn bounded_elastic_phi_encodes_up_to_a_full_word() {
     assert_eq!(elastic_phi_bounded(1 << 31, widest_j), None);
 }
 
+/// An image of exactly 128 bits is encoded and inverted; one bit more
+/// overflows.
+#[test]
+fn elastic_phi_encodes_up_to_the_full_wide_word() {
+    let j = u128::from(u64::MAX >> 1);
+    let widest = elastic_phi(1, j).unwrap();
+    assert_eq!(widest.leading_zeros(), 0);
+    assert_eq!(elastic_phi_inverse(widest), Some((1, j)));
+    assert_eq!(elastic_phi(2, j), Err(PhiError::Overflow));
+    assert_eq!(elastic_phi(1, j + 1), Err(PhiError::Overflow));
+}
+
 #[test]
 fn bounded_elastic_phi_rejects_zero_and_unrepresentable_coordinates() {
     assert_eq!(elastic_phi_bounded(0, 1), None);
