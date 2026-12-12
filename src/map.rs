@@ -1490,7 +1490,7 @@ where
     P::Scan: Clone,
 {
     /// Shared view of the entries not yet yielded.
-    pub(crate) fn view(&self) -> Iter<'_, K, V, P> {
+    fn view(&self) -> Iter<'_, K, V, P> {
         // SAFETY: `&self` blocks `next`, and the cloned scan visits only
         // slots not yet yielded, so these shared borrows alias no handed-out
         // `&mut V`.
