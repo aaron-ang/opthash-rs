@@ -178,26 +178,34 @@ mod sse2 {
         BitMask(u64::from(bits))
     }
 
-    /// `byte` in every lane. The byte is spread across one 32-bit word by a
-    /// multiply and the word across the vector by one shuffle, which baseline
-    /// SSE2 has no single broadcast for.
+    /// Copies a byte to each byte of a 32-bit word when multiplied by it.
+    const BYTE_LANES: u32 = 0x0101_0101;
+
+    /// Lanes whose control byte equals the matching byte of `spread`, a
+    /// 32-bit word repeated across the vector by one shuffle, as baseline
+    /// SSE2 has no single byte broadcast.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must be valid to read 16 bytes.
     #[inline]
     #[must_use]
-    fn splat(byte: u8) -> __m128i {
-        let word = u32::from(byte) * 0x0101_0101;
-        // SAFETY: SSE2 is baseline on x86_64.
-        unsafe { x86_64::_mm_shuffle_epi32::<0>(x86_64::_mm_cvtsi32_si128(word.cast_signed())) }
+    unsafe fn eq_spread_group(ptr: *const u8, spread: u32) -> BitMask {
+        // SAFETY: SSE2 is baseline on x86_64; caller guarantees 16 readable
+        // bytes and `loadu` has no alignment requirement.
+        unsafe {
+            let data = x86_64::_mm_loadu_si128(ptr.cast::<__m128i>());
+            let target =
+                x86_64::_mm_shuffle_epi32::<0>(x86_64::_mm_cvtsi32_si128(spread.cast_signed()));
+            lane_mask(x86_64::_mm_cmpeq_epi8(data, target))
+        }
     }
 
     #[inline]
     #[must_use]
     pub(crate) unsafe fn eq_mask_group(ptr: *const u8, target: u8) -> BitMask {
-        // SAFETY: SSE2 is baseline on x86_64; caller guarantees 16 readable
-        // bytes and `loadu` has no alignment requirement.
-        unsafe {
-            let data = x86_64::_mm_loadu_si128(ptr.cast::<__m128i>());
-            lane_mask(x86_64::_mm_cmpeq_epi8(data, splat(target)))
-        }
+        // SAFETY: caller guarantees 16 readable bytes.
+        unsafe { eq_spread_group(ptr, u32::from(target) * BYTE_LANES) }
     }
 
     /// Lanes whose control byte is `control_fingerprint_low(word)`. The low
@@ -207,16 +215,9 @@ mod sse2 {
     #[must_use]
     pub(crate) unsafe fn eq_fingerprint_group(ptr: *const u8, word: u64) -> BitMask {
         #[allow(clippy::cast_possible_truncation)]
-        let spread =
-            (u32::from(word as u8) * 0x0101_0101) | (u32::from(OCCUPIED_BIT) * 0x0101_0101);
-        // SAFETY: SSE2 is baseline on x86_64; caller guarantees 16 readable
-        // bytes and `loadu` has no alignment requirement.
-        unsafe {
-            let data = x86_64::_mm_loadu_si128(ptr.cast::<__m128i>());
-            let target =
-                x86_64::_mm_shuffle_epi32::<0>(x86_64::_mm_cvtsi32_si128(spread.cast_signed()));
-            lane_mask(x86_64::_mm_cmpeq_epi8(data, target))
-        }
+        let spread = (u32::from(word as u8) * BYTE_LANES) | (u32::from(OCCUPIED_BIT) * BYTE_LANES);
+        // SAFETY: caller guarantees 16 readable bytes.
+        unsafe { eq_spread_group(ptr, spread) }
     }
 
     /// The slot bits of `lanes` whose control is free.
