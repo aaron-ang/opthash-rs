@@ -77,9 +77,9 @@ impl Arena {
         unsafe { alloc.deallocate(self.ptr, self.layout) };
     }
 
-    /// Tear down the arena from a map's `Drop`: swap it out, drop live values via
-    /// `drop_values`, free the allocation. A [`DeallocGuard`] still frees on an
-    /// unwinding value `Drop` — `Arena` has none of its own.
+    /// Tears down the arena from a map's `Drop`: swaps it out, drops live
+    /// values via `drop_values`, and frees the allocation even if a value's
+    /// `Drop` unwinds.
     #[inline]
     pub(crate) fn drop_table<A: Allocator>(&mut self, alloc: &A, drop_values: impl FnOnce()) {
         let arena = mem::replace(self, Arena::empty());
@@ -212,8 +212,8 @@ pub(crate) fn check_disjoint_aliasing<T: PartialEq, const N: usize>(locations: &
     }
 }
 
-/// Drop-guard: deallocates the arena on drop, so `V::drop` panics in the
-/// map's Drop still free the allocation.
+/// Deallocates the arena on drop, so a value `Drop` that panics still frees
+/// the allocation.
 struct DeallocGuard<'a, A: Allocator> {
     arena: Option<Arena>,
     alloc: &'a A,
@@ -237,9 +237,8 @@ impl<A: Allocator> Drop for DeallocGuard<'_, A> {
     }
 }
 
-/// A map's complete set of arena regions, for panic-safe teardown. Each
-/// backend's region collection implements it so [`ArenaDropGuard`] can drop
-/// every region's live values from one place.
+/// A map's complete set of arena regions, whose live values
+/// [`ArenaDropGuard`] drops on unwind.
 pub(crate) trait RegionSet {
     /// Drops the value in every occupied slot across all regions.
     fn drop_all_values(&mut self);
@@ -247,8 +246,8 @@ pub(crate) trait RegionSet {
 
 /// Owns a half-built (clone) or being-rehashed (resize) arena and its regions.
 /// If a `clone`/`insert` unwinds, [`Drop`] drops the regions' live values then
-/// deallocates — `Arena` has no `Drop`, so this is what prevents the leak. On
-/// the success path call [`disarm`](Self::disarm) to reclaim both.
+/// deallocates. On the success path call [`disarm`](Self::disarm) to reclaim
+/// both.
 pub(crate) struct ArenaDropGuard<RS: RegionSet, A: Allocator> {
     arena: Option<Arena>,
     regions: Option<RS>,
