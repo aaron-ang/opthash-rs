@@ -6,8 +6,8 @@ use allocator_api2::alloc::{Allocator, Layout};
 
 use super::config::CACHE_LINE;
 use super::control::{self, CTRL_TOMBSTONE};
+use super::hint;
 use super::iter::OccupiedIndices;
-use super::prefetch;
 use crate::error::TryReserveError;
 
 /// Owns one allocation backing a map's ctrl bytes + slot data.
@@ -402,8 +402,8 @@ pub(crate) unsafe trait ArenaSlots<T> {
     /// hint.
     #[inline]
     fn prefetch_slot(&self, idx: usize) {
-        prefetch::prefetch_write(self.ctrl_ptr().wrapping_add(idx));
-        prefetch::prefetch_write(self.data_ptr().wrapping_add(idx));
+        hint::prefetch_write(self.ctrl_ptr().wrapping_add(idx));
+        hint::prefetch_write(self.data_ptr().wrapping_add(idx));
     }
 
     /// Bounds-checked [`control_at`](Self::control_at) for test assertions.

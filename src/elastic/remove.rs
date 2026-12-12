@@ -8,11 +8,12 @@ use equivalent::Equivalent;
 use crate::map;
 use crate::membership;
 use crate::raw::control;
+use crate::raw::hint;
 
 use super::ElasticTable;
 use super::level;
 use super::live_count::Uncounted;
-use super::lookup::{self, ScheduleSearch};
+use super::lookup::ScheduleSearch;
 use super::route::PreparedElasticRoute;
 
 impl<K, V, S, A> ElasticTable<K, V, S, A>
@@ -57,7 +58,7 @@ where
         let filter = self.route_filter(prepared);
         if !filter.maybe_present {
             // A removal mostly names a key the table holds.
-            lookup::unlikely_path();
+            hint::cold_path();
             return None;
         }
         let read = filter.read;

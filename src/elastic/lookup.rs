@@ -8,16 +8,12 @@ use equivalent::Equivalent;
 use crate::exact::probe;
 use crate::raw::arena::{ArenaSlots, SlotEntry};
 use crate::raw::control::CTRL_EMPTY;
+use crate::raw::hint;
 
 use super::metadata::ElasticRouteFilter;
 use super::route::{H11_COUNTER_BASE, PreparedElasticRoute};
 use super::schedule::{self, PhiRoute, ProbeSchedule, SENTINEL_BIT};
 use super::{EXCEPTIONAL_PLACEMENT_FLAG, ElasticTable, WALK_UNRESOLVED_FLAG};
-
-/// Marks the path that reaches it as the unlikely one of its branch.
-#[cold]
-#[inline]
-pub(super) const fn unlikely_path() {}
 
 /// The key of the entry a walk found at `entry`, read as an address that is
 /// not zero, so a caller that hands the entry on tests it for nothing.
@@ -202,7 +198,7 @@ where
                             level_control,
                         ));
                     }
-                    unlikely_path();
+                    hint::cold_path();
                     false
                 } else {
                     control == CTRL_EMPTY

@@ -1,4 +1,11 @@
-//! Cache-line prefetch hints for writes the caller is about to make.
+//! Hints to the CPU and the compiler that change no result: cache-line
+//! prefetches and branch-layout marks.
+
+/// Marks the path that calls it as rarely taken, so the paths around it are
+/// laid out to fall through.
+#[cold]
+#[inline]
+pub(crate) const fn cold_path() {}
 
 /// Asks the CPU to start loading `ptr`'s cache line ahead of a write, with a
 /// write-intent hint where the target's baseline instruction set has one. A

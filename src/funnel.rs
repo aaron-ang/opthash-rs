@@ -13,8 +13,8 @@ use crate::exact::probe::FunnelPrf;
 use crate::hasher::DefaultHashBuilder;
 use crate::raw::arena::{self, Arena, ArenaSlots, SlotEntry};
 use crate::raw::control::CTRL_TOMBSTONE;
+use crate::raw::hint;
 use crate::raw::iter::OccupiedIndices;
-use crate::raw::prefetch;
 use crate::raw::rebuild::Rebuildable;
 use crate::{macros, map};
 
@@ -240,7 +240,7 @@ where
     fn prefetch_placement(&self, key_hash: u64) {
         let membership = self.membership_slot(key_hash);
         if self.membership.region.words != 0 {
-            prefetch::prefetch_write(self.membership_ptr().wrapping_add(membership.index));
+            hint::prefetch_write(self.membership_ptr().wrapping_add(membership.index));
         }
         let Some(level) = self.shape.levels.first() else {
             return;

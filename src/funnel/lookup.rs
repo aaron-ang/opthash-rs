@@ -19,13 +19,8 @@ use crate::exact::probe::{self, PreparedFastFunnelProbe};
 use crate::raw::arena::{ArenaSlots, SlotEntry};
 use crate::raw::bitmask::{BitMask, LEAD_ORIGIN};
 use crate::raw::control::CTRL_EMPTY;
+use crate::raw::hint;
 use crate::raw::simd;
-
-/// Marks the path that calls it as rarely taken, so the paths around it are
-/// laid out to fall through.
-#[cold]
-#[inline]
-const fn rarely_taken() {}
 
 /// A live entry and its control byte. Lookups return both, so no caller
 /// re-derives one address from the other.
@@ -252,7 +247,7 @@ where
                         break Some(found);
                     }
                     // Another key shares the fingerprint.
-                    rarely_taken();
+                    hint::cold_path();
                     // SAFETY: the test above: the set is not empty, and it
                     // is the scan's mask less whole lanes.
                     matches = unsafe { BitMask(matches).without_lead() }.0;

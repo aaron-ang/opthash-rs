@@ -14,8 +14,8 @@ use crate::map;
 use crate::membership::MembershipRegion;
 use crate::raw::arena::{self, Arena, ArenaSlots, SlotEntry};
 use crate::raw::control;
+use crate::raw::hint;
 use crate::raw::iter::OccupiedIndices;
-use crate::raw::prefetch;
 use crate::raw::rebuild::Rebuildable;
 
 mod geometry;
@@ -731,7 +731,7 @@ where
         let prepared = PreparedElasticRoute::new(key_hash);
         if self.metadata_scale != 0 {
             let place = MetadataPlace::new(prepared.signature(), self.metadata_scale);
-            prefetch::prefetch_write(self.metadata_words.wrapping_add(place.word()));
+            hint::prefetch_write(self.metadata_words.wrapping_add(place.word()));
         }
         // The level whose first probe `choose_slot` reads, judged
         // from the cached batch; a stale batch only misdirects the hint.
