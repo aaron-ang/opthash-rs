@@ -2,6 +2,8 @@
 #![allow(dead_code)]
 
 use std::hash::Hash;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Seeded foldhash state: every integration test hashes the same key stream
 /// on every run, so nothing depends on the process's random seed.
@@ -50,3 +52,20 @@ macro_rules! impl_deterministic {
 }
 
 impl_deterministic!(maps: ElasticHashMap, FunnelHashMap; sets: ElasticHashSet, FunnelHashSet);
+
+/// Value whose drop bumps a shared counter, so a test can prove every
+/// element is dropped exactly once. A clone shares the counter.
+#[derive(Clone)]
+pub struct DropCounter(Arc<AtomicUsize>);
+
+impl DropCounter {
+    pub fn new(counter: &Arc<AtomicUsize>) -> Self {
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for DropCounter {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}

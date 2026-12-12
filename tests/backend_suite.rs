@@ -8,28 +8,8 @@ macro_rules! backend_suite {
             use std::sync::Arc;
             use std::sync::atomic::{AtomicUsize, Ordering};
 
-            use crate::support::{Deterministic, $TestMap as HashMap};
+            use crate::support::{Deterministic, DropCounter, $TestMap as HashMap};
             use opthash::$Entry as Entry;
-
-            /// Value whose drop bumps a shared counter; used by the
-            /// consuming-iterator tests to prove every element is dropped once.
-            struct DropCounter {
-                counter: Arc<AtomicUsize>,
-            }
-
-            impl DropCounter {
-                fn new(counter: &Arc<AtomicUsize>) -> Self {
-                    Self {
-                        counter: Arc::clone(counter),
-                    }
-                }
-            }
-
-            impl Drop for DropCounter {
-                fn drop(&mut self) {
-                    self.counter.fetch_add(1, Ordering::SeqCst);
-                }
-            }
 
             #[test]
             fn entry_and_modify_runs_on_occupied() {

@@ -8,41 +8,8 @@
 
 mod support;
 
-macro_rules! send_sync_suite {
-    ($name:ident, $Map:ident, $Set:ident) => {
-        #[test]
-        fn $name() {
-            fn assert_send_sync<T: Send + Sync>(_: T) {}
-            let mut map = <support::$Map<u64, u64> as support::Deterministic>::with_capacity(64);
-            map.insert(1, 2);
-            assert_send_sync(map.iter());
-            assert_send_sync(map.keys());
-            assert_send_sync(map.values());
-            assert_send_sync(map.iter_mut());
-            assert_send_sync(map.values_mut());
-            assert_send_sync(map.extract_if(|_, _| false));
-            assert_send_sync(map.drain());
-            assert_send_sync(map.into_iter());
-            let mut set = <support::$Set<u64> as support::Deterministic>::with_capacity(64);
-            assert_send_sync(set.extract_if(|_| false));
-            assert_send_sync(set.drain());
-        }
-    };
-}
-
-send_sync_suite!(
-    elastic_iterators_are_send_and_sync,
-    ElasticHashMap,
-    ElasticHashSet
-);
-send_sync_suite!(
-    funnel_iterators_are_send_and_sync,
-    FunnelHashMap,
-    FunnelHashSet
-);
-
 macro_rules! parity_suite {
-    ($mod_name:ident, $TestMap:ident, $Entry:ident) => {
+    ($mod_name:ident, $TestMap:ident, $TestSet:ident, $Entry:ident) => {
         mod $mod_name {
             #![allow(
                 clippy::cognitive_complexity,
@@ -85,6 +52,34 @@ macro_rules! parity_suite {
                 fn clone(&self) -> Self {
                     Droppable::new(self.k)
                 }
+            }
+
+            fn drop_count(k: usize) -> i32 {
+                DROP_VECTOR.with(|v| v.borrow()[k])
+            }
+
+            fn assert_drop_counts(keys: std::ops::Range<usize>, expected: i32) {
+                for k in keys {
+                    assert_eq!(drop_count(k), expected, "key {k}");
+                }
+            }
+
+            #[test]
+            fn iterators_are_send_and_sync() {
+                fn assert_send_sync<T: Send + Sync>(_: T) {}
+                let mut map = HashMap::<u64, u64>::with_capacity(64);
+                map.insert(1, 2);
+                assert_send_sync(map.iter());
+                assert_send_sync(map.keys());
+                assert_send_sync(map.values());
+                assert_send_sync(map.iter_mut());
+                assert_send_sync(map.values_mut());
+                assert_send_sync(map.extract_if(|_, _| false));
+                assert_send_sync(map.drain());
+                assert_send_sync(map.into_iter());
+                let mut set = crate::support::$TestSet::<u64>::with_capacity(64);
+                assert_send_sync(set.extract_if(|_| false));
+                assert_send_sync(set.drain());
             }
 
             #[test]
@@ -183,55 +178,30 @@ macro_rules! parity_suite {
 
                 {
                     let mut m = HashMap::new();
-
-                    DROP_VECTOR.with(|v| {
-                        for i in 0..200 {
-                            assert_eq!(v.borrow()[i], 0);
-                        }
-                    });
+                    assert_drop_counts(0..200, 0);
 
                     for i in 0..100 {
                         let d1 = Droppable::new(i);
                         let d2 = Droppable::new(i + 100);
                         m.insert(d1, d2);
                     }
-
-                    DROP_VECTOR.with(|v| {
-                        for i in 0..200 {
-                            assert_eq!(v.borrow()[i], 1);
-                        }
-                    });
+                    assert_drop_counts(0..200, 1);
 
                     for i in 0..50 {
                         let k = Droppable::new(i);
                         let v = m.remove(&k);
 
                         assert!(v.is_some());
-
-                        DROP_VECTOR.with(|v| {
-                            assert_eq!(v.borrow()[i], 1);
-                            assert_eq!(v.borrow()[i + 100], 1);
-                        });
+                        assert_eq!((drop_count(i), drop_count(i + 100)), (1, 1));
                     }
 
-                    DROP_VECTOR.with(|v| {
-                        for i in 0..50 {
-                            assert_eq!(v.borrow()[i], 0);
-                            assert_eq!(v.borrow()[i + 100], 0);
-                        }
-
-                        for i in 50..100 {
-                            assert_eq!(v.borrow()[i], 1);
-                            assert_eq!(v.borrow()[i + 100], 1);
-                        }
-                    });
+                    assert_drop_counts(0..50, 0);
+                    assert_drop_counts(100..150, 0);
+                    assert_drop_counts(50..100, 1);
+                    assert_drop_counts(150..200, 1);
                 }
 
-                DROP_VECTOR.with(|v| {
-                    for i in 0..200 {
-                        assert_eq!(v.borrow()[i], 0);
-                    }
-                });
+                assert_drop_counts(0..200, 0);
             }
 
             #[test]
@@ -242,24 +212,14 @@ macro_rules! parity_suite {
 
                 let hm = {
                     let mut hm = HashMap::new();
-
-                    DROP_VECTOR.with(|v| {
-                        for i in 0..200 {
-                            assert_eq!(v.borrow()[i], 0);
-                        }
-                    });
+                    assert_drop_counts(0..200, 0);
 
                     for i in 0..100 {
                         let d1 = Droppable::new(i);
                         let d2 = Droppable::new(i + 100);
                         hm.insert(d1, d2);
                     }
-
-                    DROP_VECTOR.with(|v| {
-                        for i in 0..200 {
-                            assert_eq!(v.borrow()[i], 1);
-                        }
-                    });
+                    assert_drop_counts(0..200, 1);
 
                     hm
                 };
@@ -269,28 +229,17 @@ macro_rules! parity_suite {
 
                 {
                     let mut half = hm.into_iter().take(50);
-
-                    DROP_VECTOR.with(|v| {
-                        for i in 0..200 {
-                            assert_eq!(v.borrow()[i], 1);
-                        }
-                    });
+                    assert_drop_counts(0..200, 1);
 
                     for _ in half.by_ref() {}
 
-                    DROP_VECTOR.with(|v| {
-                        let nk = (0..100).filter(|&i| v.borrow()[i] == 1).count();
-                        let nv = (0..100).filter(|&i| v.borrow()[i + 100] == 1).count();
-                        assert_eq!(nk, 50);
-                        assert_eq!(nv, 50);
-                    });
+                    let nk = (0..100).filter(|&i| drop_count(i) == 1).count();
+                    let nv = (100..200).filter(|&i| drop_count(i) == 1).count();
+                    assert_eq!(nk, 50);
+                    assert_eq!(nv, 50);
                 }
 
-                DROP_VECTOR.with(|v| {
-                    for i in 0..200 {
-                        assert_eq!(v.borrow()[i], 0);
-                    }
-                });
+                assert_drop_counts(0..200, 0);
             }
 
             #[test]
@@ -1068,25 +1017,14 @@ macro_rules! parity_suite {
 
             #[test]
             fn test_clone_drops_each_value_exactly_once() {
+                use crate::support::DropCounter;
                 use std::sync::Arc;
                 use std::sync::atomic::{AtomicUsize, Ordering};
-
-                struct DropCounter(Arc<AtomicUsize>);
-                impl Clone for DropCounter {
-                    fn clone(&self) -> Self {
-                        Self(Arc::clone(&self.0))
-                    }
-                }
-                impl Drop for DropCounter {
-                    fn drop(&mut self) {
-                        self.0.fetch_add(1, Ordering::SeqCst);
-                    }
-                }
 
                 let counter = Arc::new(AtomicUsize::new(0));
                 let mut map: HashMap<i32, DropCounter> = HashMap::with_capacity(32);
                 for i in 0..16 {
-                    map.insert(i, DropCounter(Arc::clone(&counter)));
+                    map.insert(i, DropCounter::new(&counter));
                 }
                 let cloned = map.clone();
                 drop(map);
@@ -1255,261 +1193,254 @@ macro_rules! parity_suite {
                 let occupied = vacant.insert_entry(10);
                 assert_eq!((occupied.key(), occupied.get()), (&1, &10));
             }
-        }
-    };
-}
 
-parity_suite!(elastic_parity, ElasticHashMap, ElasticEntry);
-parity_suite!(funnel_parity, FunnelHashMap, FunnelEntry);
+            /// Clone tests with a custom allocator whose Drop count we observe, so
+            /// leaks of the allocator value itself show up as a non-zero counter.
+            mod clone_alloc {
+                use std::hash::Hash;
+                use std::ptr::NonNull;
+                use std::sync::Arc;
+                use std::sync::atomic::{AtomicI8, Ordering};
 
-/// Clone tests with a custom allocator whose Drop count we observe, so
-/// leaks of the allocator value itself show up as a non-zero counter.
-macro_rules! clone_alloc_suite {
-    ($mod_name:ident, $TestMap:ident) => {
-        mod $mod_name {
-            use std::hash::Hash;
-            use std::ptr::NonNull;
-            use std::sync::Arc;
-            use std::sync::atomic::{AtomicI8, Ordering};
+                use allocator_api2::alloc::{AllocError, Allocator, Global, Layout};
+                use opthash::ReserveFraction;
 
-            use allocator_api2::alloc::{AllocError, Allocator, Global, Layout};
-            use opthash::ReserveFraction;
+                use crate::support::{FixedHashBuilder, fixed_hasher};
 
-            use crate::support::{FixedHashBuilder, fixed_hasher};
+                type HashMap<K, V, A = Global> = opthash::$TestMap<K, V, FixedHashBuilder, A>;
 
-            type HashMap<K, V, A = Global> = opthash::$TestMap<K, V, FixedHashBuilder, A>;
+                fn with_capacity_in<K: Eq + Hash, V>(
+                    capacity: usize,
+                    alloc: MyAlloc,
+                ) -> HashMap<K, V, MyAlloc> {
+                    HashMap::with_capacity_and_reserve_and_hasher_in(
+                        capacity,
+                        ReserveFraction::DEFAULT,
+                        fixed_hasher(),
+                        alloc,
+                    )
+                }
 
-            fn with_capacity_in<K: Eq + Hash, V>(
-                capacity: usize,
-                alloc: MyAlloc,
-            ) -> HashMap<K, V, MyAlloc> {
-                HashMap::with_capacity_and_reserve_and_hasher_in(
-                    capacity,
-                    ReserveFraction::DEFAULT,
-                    fixed_hasher(),
-                    alloc,
-                )
-            }
+                struct MyAllocInner {
+                    drop_count: Arc<AtomicI8>,
+                }
 
-            struct MyAllocInner {
-                drop_count: Arc<AtomicI8>,
-            }
+                #[derive(Clone)]
+                struct MyAlloc {
+                    _inner: Arc<MyAllocInner>,
+                }
 
-            #[derive(Clone)]
-            struct MyAlloc {
-                _inner: Arc<MyAllocInner>,
-            }
-
-            impl MyAlloc {
-                fn new(drop_count: Arc<AtomicI8>) -> Self {
-                    MyAlloc {
-                        _inner: Arc::new(MyAllocInner { drop_count }),
+                impl MyAlloc {
+                    fn new(drop_count: Arc<AtomicI8>) -> Self {
+                        MyAlloc {
+                            _inner: Arc::new(MyAllocInner { drop_count }),
+                        }
                     }
                 }
-            }
 
-            impl Drop for MyAllocInner {
-                fn drop(&mut self) {
-                    self.drop_count.fetch_sub(1, Ordering::SeqCst);
-                }
-            }
-
-            // SAFETY: forwards to `Global`, so blocks stay valid across clones and
-            // moves; the `Arc` only tracks drops.
-            unsafe impl Allocator for MyAlloc {
-                fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-                    Global.allocate(layout)
-                }
-                unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
-                    // SAFETY: `ptr` came from `allocate`, i.e. `Global`, with `layout`.
-                    unsafe { Global.deallocate(ptr, layout) };
-                }
-            }
-
-            #[test]
-            fn test_hashmap_into_iter_bug() {
-                let dropped: Arc<AtomicI8> = Arc::new(AtomicI8::new(1));
-                {
-                    let mut map = with_capacity_in(10, MyAlloc::new(dropped.clone()));
-                    for i in 0..10 {
-                        map.entry(i).or_insert_with(|| "i".to_owned());
-                    }
-                    for (k, v) in map {
-                        let _ = (k, v);
+                impl Drop for MyAllocInner {
+                    fn drop(&mut self) {
+                        self.drop_count.fetch_sub(1, Ordering::SeqCst);
                     }
                 }
-                assert_eq!(dropped.load(Ordering::SeqCst), 0);
-            }
 
-            #[derive(Debug)]
-            struct CheckedCloneDrop<T> {
-                panic_in_clone: bool,
-                panic_in_drop: bool,
-                dropped: bool,
-                data: T,
-            }
-
-            impl<T> CheckedCloneDrop<T> {
-                fn new(panic_in_clone: bool, panic_in_drop: bool, data: T) -> Self {
-                    Self {
-                        panic_in_clone,
-                        panic_in_drop,
-                        dropped: false,
-                        data,
+                // SAFETY: forwards to `Global`, so blocks stay valid across clones and
+                // moves; the `Arc` only tracks drops.
+                unsafe impl Allocator for MyAlloc {
+                    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+                        Global.allocate(layout)
+                    }
+                    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+                        // SAFETY: `ptr` came from `allocate`, i.e. `Global`, with `layout`.
+                        unsafe { Global.deallocate(ptr, layout) };
                     }
                 }
-            }
 
-            impl<T: Clone> Clone for CheckedCloneDrop<T> {
-                fn clone(&self) -> Self {
-                    if self.panic_in_clone {
-                        panic!("panic in clone")
+                #[test]
+                fn test_hashmap_into_iter_bug() {
+                    let dropped: Arc<AtomicI8> = Arc::new(AtomicI8::new(1));
+                    {
+                        let mut map = with_capacity_in(10, MyAlloc::new(dropped.clone()));
+                        for i in 0..10 {
+                            map.entry(i).or_insert_with(|| "i".to_owned());
+                        }
+                        for (k, v) in map {
+                            let _ = (k, v);
+                        }
                     }
-                    Self {
-                        panic_in_clone: self.panic_in_clone,
-                        panic_in_drop: self.panic_in_drop,
-                        dropped: self.dropped,
-                        data: self.data.clone(),
+                    assert_eq!(dropped.load(Ordering::SeqCst), 0);
+                }
+
+                #[derive(Debug)]
+                struct CheckedCloneDrop<T> {
+                    panic_in_clone: bool,
+                    panic_in_drop: bool,
+                    dropped: bool,
+                    data: T,
+                }
+
+                impl<T> CheckedCloneDrop<T> {
+                    fn new(panic_in_clone: bool, panic_in_drop: bool, data: T) -> Self {
+                        Self {
+                            panic_in_clone,
+                            panic_in_drop,
+                            dropped: false,
+                            data,
+                        }
                     }
                 }
-            }
 
-            impl<T> Drop for CheckedCloneDrop<T> {
-                fn drop(&mut self) {
-                    if self.panic_in_drop {
+                impl<T: Clone> Clone for CheckedCloneDrop<T> {
+                    fn clone(&self) -> Self {
+                        if self.panic_in_clone {
+                            panic!("panic in clone")
+                        }
+                        Self {
+                            panic_in_clone: self.panic_in_clone,
+                            panic_in_drop: self.panic_in_drop,
+                            dropped: self.dropped,
+                            data: self.data.clone(),
+                        }
+                    }
+                }
+
+                impl<T> Drop for CheckedCloneDrop<T> {
+                    fn drop(&mut self) {
+                        if self.panic_in_drop {
+                            self.dropped = true;
+                            panic!("panic in drop");
+                        }
+                        if self.dropped {
+                            panic!("double drop");
+                        }
                         self.dropped = true;
-                        panic!("panic in drop");
                     }
-                    if self.dropped {
-                        panic!("double drop");
-                    }
-                    self.dropped = true;
                 }
-            }
 
-            const DISARMED: bool = false;
-            const ARMED: bool = true;
-            const ARMED_FLAGS: [bool; 8] = [
-                DISARMED, DISARMED, DISARMED, ARMED, DISARMED, DISARMED, DISARMED, DISARMED,
-            ];
-            const DISARMED_FLAGS: [bool; 8] = [DISARMED; 8];
+                const DISARMED: bool = false;
+                const ARMED: bool = true;
+                const ARMED_FLAGS: [bool; 8] = [
+                    DISARMED, DISARMED, DISARMED, ARMED, DISARMED, DISARMED, DISARMED, DISARMED,
+                ];
+                const DISARMED_FLAGS: [bool; 8] = [DISARMED; 8];
 
-            fn build_test_map<T, F>(
-                clone_flags: [bool; 8],
-                drop_flags: [bool; 8],
-                mut fun: F,
-                alloc: MyAlloc,
-            ) -> HashMap<u64, CheckedCloneDrop<T>, MyAlloc>
-            where
-                F: FnMut(u64) -> T,
-            {
-                let mut map = with_capacity_in(clone_flags.len(), alloc);
-                for (i, (c, d)) in clone_flags.into_iter().zip(drop_flags).enumerate() {
-                    let i = i as u64;
-                    map.insert(i, CheckedCloneDrop::new(c, d, fun(i)));
-                }
-                map
-            }
-
-            #[test]
-            #[should_panic = "panic in clone"]
-            fn test_clone_memory_leaks_and_double_drop_one() {
-                let dropped: Arc<AtomicI8> = Arc::new(AtomicI8::new(2));
-                let map = build_test_map(
-                    ARMED_FLAGS,
-                    DISARMED_FLAGS,
-                    |n| vec![n],
-                    MyAlloc::new(dropped.clone()),
-                );
-                // Clone panics; partial allocations must unwind cleanly.
-                let _map2 = map.clone();
-            }
-
-            #[test]
-            #[should_panic = "panic in drop"]
-            fn test_clone_memory_leaks_and_double_drop_two() {
-                let dropped: Arc<AtomicI8> = Arc::new(AtomicI8::new(2));
-                let map = build_test_map(
-                    DISARMED_FLAGS,
-                    DISARMED_FLAGS,
-                    |n| n,
-                    MyAlloc::new(dropped.clone()),
-                );
-                let mut map2 = build_test_map(
-                    DISARMED_FLAGS,
-                    ARMED_FLAGS,
-                    |n| n,
-                    MyAlloc::new(dropped.clone()),
-                );
-                // `clone_from` drops `map2`'s existing entries; one panics in
-                // drop. Cleanup must not double-drop or abort.
-                map2.clone_from(&map);
-            }
-
-            #[test]
-            #[cfg(panic = "unwind")]
-            fn test_catch_panic_clone_from_when_len_is_equal() {
-                use std::thread;
-
-                let dropped: Arc<AtomicI8> = Arc::new(AtomicI8::new(2));
+                fn build_test_map<T, F>(
+                    clone_flags: [bool; 8],
+                    drop_flags: [bool; 8],
+                    mut fun: F,
+                    alloc: MyAlloc,
+                ) -> HashMap<u64, CheckedCloneDrop<T>, MyAlloc>
+                where
+                    F: FnMut(u64) -> T,
                 {
-                    let mut map = build_test_map(
-                        DISARMED_FLAGS,
+                    let mut map = with_capacity_in(clone_flags.len(), alloc);
+                    for (i, (c, d)) in clone_flags.into_iter().zip(drop_flags).enumerate() {
+                        let i = i as u64;
+                        map.insert(i, CheckedCloneDrop::new(c, d, fun(i)));
+                    }
+                    map
+                }
+
+                #[test]
+                #[should_panic = "panic in clone"]
+                fn test_clone_memory_leaks_and_double_drop_one() {
+                    let dropped: Arc<AtomicI8> = Arc::new(AtomicI8::new(2));
+                    let map = build_test_map(
+                        ARMED_FLAGS,
                         DISARMED_FLAGS,
                         |n| vec![n],
                         MyAlloc::new(dropped.clone()),
                     );
-                    thread::scope(|s| {
-                        let handle = s.spawn(|| {
-                            let scope_map = build_test_map(
-                                ARMED_FLAGS,
-                                DISARMED_FLAGS,
-                                |n| vec![n * 2],
-                                MyAlloc::new(dropped.clone()),
-                            );
-                            map.clone_from(&scope_map);
-                            "clone_from should have panicked"
-                        });
-                        if let Ok(msg) = handle.join() {
-                            panic!("{msg}");
-                        }
-                    });
+                    // Clone panics; partial allocations must unwind cleanly.
+                    let _map2 = map.clone();
                 }
-                assert_eq!(dropped.load(Ordering::SeqCst), 0);
-            }
 
-            #[test]
-            #[cfg(panic = "unwind")]
-            fn test_catch_panic_clone_from_when_len_is_not_equal() {
-                use std::thread;
-
-                let dropped: Arc<AtomicI8> = Arc::new(AtomicI8::new(2));
-                {
-                    // Source capacity differs from dest so clone_from falls
-                    // through to the free + realloc path.
-                    let mut map = with_capacity_in(8, MyAlloc::new(dropped.clone()));
-                    map.insert(0, CheckedCloneDrop::new(DISARMED, DISARMED, vec![0u64]));
-                    thread::scope(|s| {
-                        let handle = s.spawn(|| {
-                            let scope_map = build_test_map(
-                                ARMED_FLAGS,
-                                DISARMED_FLAGS,
-                                |n| vec![n * 2],
-                                MyAlloc::new(dropped.clone()),
-                            );
-                            map.clone_from(&scope_map);
-                            "clone_from should have panicked"
-                        });
-                        if let Ok(msg) = handle.join() {
-                            panic!("{msg}");
-                        }
-                    });
+                #[test]
+                #[should_panic = "panic in drop"]
+                fn test_clone_memory_leaks_and_double_drop_two() {
+                    let dropped: Arc<AtomicI8> = Arc::new(AtomicI8::new(2));
+                    let map = build_test_map(
+                        DISARMED_FLAGS,
+                        DISARMED_FLAGS,
+                        |n| n,
+                        MyAlloc::new(dropped.clone()),
+                    );
+                    let mut map2 = build_test_map(
+                        DISARMED_FLAGS,
+                        ARMED_FLAGS,
+                        |n| n,
+                        MyAlloc::new(dropped.clone()),
+                    );
+                    // `clone_from` drops `map2`'s existing entries; one panics in
+                    // drop. Cleanup must not double-drop or abort.
+                    map2.clone_from(&map);
                 }
-                assert_eq!(dropped.load(Ordering::SeqCst), 0);
+
+                #[test]
+                #[cfg(panic = "unwind")]
+                fn test_catch_panic_clone_from_when_len_is_equal() {
+                    use std::thread;
+
+                    let dropped: Arc<AtomicI8> = Arc::new(AtomicI8::new(2));
+                    {
+                        let mut map = build_test_map(
+                            DISARMED_FLAGS,
+                            DISARMED_FLAGS,
+                            |n| vec![n],
+                            MyAlloc::new(dropped.clone()),
+                        );
+                        thread::scope(|s| {
+                            let handle = s.spawn(|| {
+                                let scope_map = build_test_map(
+                                    ARMED_FLAGS,
+                                    DISARMED_FLAGS,
+                                    |n| vec![n * 2],
+                                    MyAlloc::new(dropped.clone()),
+                                );
+                                map.clone_from(&scope_map);
+                                "clone_from should have panicked"
+                            });
+                            if let Ok(msg) = handle.join() {
+                                panic!("{msg}");
+                            }
+                        });
+                    }
+                    assert_eq!(dropped.load(Ordering::SeqCst), 0);
+                }
+
+                #[test]
+                #[cfg(panic = "unwind")]
+                fn test_catch_panic_clone_from_when_len_is_not_equal() {
+                    use std::thread;
+
+                    let dropped: Arc<AtomicI8> = Arc::new(AtomicI8::new(2));
+                    {
+                        // Source capacity differs from dest so clone_from falls
+                        // through to the free + realloc path.
+                        let mut map = with_capacity_in(8, MyAlloc::new(dropped.clone()));
+                        map.insert(0, CheckedCloneDrop::new(DISARMED, DISARMED, vec![0u64]));
+                        thread::scope(|s| {
+                            let handle = s.spawn(|| {
+                                let scope_map = build_test_map(
+                                    ARMED_FLAGS,
+                                    DISARMED_FLAGS,
+                                    |n| vec![n * 2],
+                                    MyAlloc::new(dropped.clone()),
+                                );
+                                map.clone_from(&scope_map);
+                                "clone_from should have panicked"
+                            });
+                            if let Ok(msg) = handle.join() {
+                                panic!("{msg}");
+                            }
+                        });
+                    }
+                    assert_eq!(dropped.load(Ordering::SeqCst), 0);
+                }
             }
         }
     };
 }
 
-clone_alloc_suite!(elastic_clone_alloc, ElasticHashMap);
-clone_alloc_suite!(funnel_clone_alloc, FunnelHashMap);
+parity_suite!(elastic_parity, ElasticHashMap, ElasticHashSet, ElasticEntry);
+parity_suite!(funnel_parity, FunnelHashMap, FunnelHashSet, FunnelEntry);
