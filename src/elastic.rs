@@ -548,11 +548,10 @@ where
         hash_builder: S,
         alloc: A,
     ) -> Self {
-        Self::with_capacity_and_reserve_and_hasher_in(
-            capacity,
-            reserve_fraction,
-            hash_builder,
-            alloc,
+        let geometry = ElasticGeometry::for_insert_budget(capacity, reserve_fraction)
+            .expect("capacity overflow");
+        Self::try_from_geometry(&geometry, reserve_fraction, hash_builder, alloc).unwrap_or_else(
+            |_| geometry::handle_elastic_alloc_error::<K, V>(&geometry.level_capacities),
         )
     }
 
@@ -563,12 +562,14 @@ where
         hash_builder: S,
         alloc: A,
     ) -> Result<Self, TryBuildError> {
-        Self::try_with_capacity_and_reserve_and_hasher_in(
-            capacity,
+        let geometry = ElasticGeometry::for_insert_budget(capacity, reserve_fraction)
+            .ok_or(TryReserveError::CapacityOverflow)?;
+        Ok(Self::try_from_geometry(
+            &geometry,
             reserve_fraction,
             hash_builder,
             alloc,
-        )
+        )?)
     }
 
     fn resize(&mut self, new_capacity: usize) {

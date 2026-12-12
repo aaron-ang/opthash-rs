@@ -7,7 +7,7 @@ use allocator_api2::alloc::Allocator;
 
 use crate::ReserveFraction;
 use crate::epoch::{EpochState, EpochTransition};
-use crate::error::{TryBuildError, TryReserveError};
+use crate::error::TryReserveError;
 use crate::exact::probe;
 use crate::raw::rebuild;
 
@@ -23,7 +23,7 @@ where
     A: Allocator + Clone,
 {
     /// Allocates an empty table for `geometry`. Every constructor ends here.
-    fn try_from_geometry(
+    pub(super) fn try_from_geometry(
         geometry: &ElasticGeometry,
         reserve_fraction: ReserveFraction,
         hash_builder: S,
@@ -69,34 +69,6 @@ where
             hash_builder,
             alloc,
         }
-    }
-
-    /// Full constructor using an exact dyadic reserve.
-    #[must_use]
-    pub fn with_capacity_and_reserve_and_hasher_in(
-        capacity: usize,
-        reserve_fraction: ReserveFraction,
-        hash_builder: S,
-        alloc: A,
-    ) -> Self {
-        let geometry = ElasticGeometry::for_insert_budget(capacity, reserve_fraction)
-            .expect("capacity overflow");
-        Self::try_from_geometry(&geometry, reserve_fraction, hash_builder, alloc).unwrap_or_else(
-            |_| geometry::handle_elastic_alloc_error::<K, V>(&geometry.level_capacities),
-        )
-    }
-
-    /// Fallible full constructor using an exact dyadic reserve.
-    pub(super) fn try_with_capacity_and_reserve_and_hasher_in(
-        capacity: usize,
-        reserve_fraction: ReserveFraction,
-        hash_builder: S,
-        alloc: A,
-    ) -> Result<Self, TryBuildError> {
-        let geometry = ElasticGeometry::for_insert_budget(capacity, reserve_fraction)
-            .ok_or(TryBuildError::Reserve(TryReserveError::CapacityOverflow))?;
-        Self::try_from_geometry(&geometry, reserve_fraction, hash_builder, alloc)
-            .map_err(Into::into)
     }
 
     /// Resets placement, lookup, and filter state once every level is empty.
