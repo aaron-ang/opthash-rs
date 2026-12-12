@@ -1,12 +1,20 @@
 use core::cell::Cell;
 use core::num::NonZeroU32;
+use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use alloc::sync::Arc;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use super::filter::MEMBERSHIP_BITS;
+use super::bucket::{BucketLanes, BucketScanResult, CTRL_PADDING};
+use super::filter::{
+    MEMBERSHIP_BITS, OVERFLOW_LEVEL, OVERFLOW_LEVEL_BIT, UNIT_BIN_BITS, WideLevelBin,
+};
+use super::lifecycle::FUNNEL_PROBE_SEED;
+use super::placement::Vacancy;
+use super::shape::LevelShape;
 use super::*;
+use crate::capacity;
 use crate::exact::geometry::{self, PaperConfig};
 use crate::exact::probe::{
     self, FUNNEL_SPECIAL_FALLBACK_A_BASE, FUNNEL_SPECIAL_FALLBACK_B_BASE,
@@ -14,6 +22,9 @@ use crate::exact::probe::{
 };
 use crate::exact::reference::{ScalarFunnel, ScalarFunnelInsert, ScalarFunnelLocation};
 use crate::map::TableBackend;
+use crate::membership;
+use crate::raw::control::{self, CTRL_EMPTY};
+use crate::raw::rebuild;
 use crate::test_support::{
     self, CountDrop, HashedKey, IdentityBuildHasher, PanicHashKey, PanicOnFirstDrop,
     ToggleAllocator,
@@ -1686,7 +1697,7 @@ fn head_table(
 /// shape and storage.
 fn assert_head_addresses_storage<K, V, S>(table: &FunnelTable<K, V, S>) {
     let mut derived = [HeadLevel::UNWRITTEN; HEAD_ENTRIES];
-    write_head_levels(&mut derived, &table.shape, &table.storage);
+    head::write_head_levels(&mut derived, &table.shape, &table.storage);
     for (index, (head, derived)) in table.head.iter().zip(&derived).enumerate() {
         assert_eq!(head.multiplier, derived.multiplier, "entry {index}");
         assert_eq!(head.buckets, derived.buckets, "entry {index}");
@@ -3019,7 +3030,7 @@ fn assert_bucket_scans_match_scalar(
     // SAFETY: the caller's `controls` pads `GROUP_SIZE - 1` bytes past the
     // bucket; the closure touches no slot data.
     let actual = unsafe {
-        scan_clean_funnel_bucket(controls.as_ptr(), start, width, fingerprint, |slot| {
+        bucket::scan_clean_funnel_bucket(controls.as_ptr(), start, width, fingerprint, |slot| {
             compared.push(slot);
             (Some(slot) == hit).then_some(slot)
         })
@@ -3040,7 +3051,9 @@ fn assert_bucket_scans_match_scalar(
     };
     assert_eq!(
         // SAFETY: as above.
-        unsafe { first_free_in_bucket(controls.as_ptr(), start, tail, BucketLanes::of(width)) },
+        unsafe {
+            bucket::first_free_in_bucket(controls.as_ptr(), start, tail, BucketLanes::of(width))
+        },
         first_free,
         "{label}"
     );

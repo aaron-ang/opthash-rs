@@ -2,7 +2,8 @@
 
 use alloc::boxed::Box;
 
-use super::{CTRL_PADDING, OVERFLOW_LEVEL};
+use super::bucket::{self, CTRL_PADDING};
+use super::filter::OVERFLOW_LEVEL;
 use crate::ReserveFraction;
 use crate::capacity;
 use crate::error::TryReserveError;
@@ -103,7 +104,7 @@ impl FunnelShape {
         if !self.places_through_head() {
             return 0;
         }
-        super::low_lanes(self.beta)
+        bucket::low_lanes(self.beta)
     }
 
     /// Entries a table may place through its head.

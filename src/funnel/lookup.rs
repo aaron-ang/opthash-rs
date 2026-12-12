@@ -1,0 +1,622 @@
+//! Lookups: the first-match head scan, the walk past the head, and the full scan.
+
+use core::hash::{BuildHasher, Hash};
+use core::marker::PhantomData;
+use core::mem;
+use core::ptr::{self, NonNull};
+
+use allocator_api2::alloc::Allocator;
+use equivalent::Equivalent;
+
+use super::bucket::BucketScanResult;
+use super::filter::{
+    OVERFLOW_LEVEL, OVERFLOW_LEVEL_BIT, SHALLOWEST_LEVEL, UNIT_BIN_BITS, WideLevelBin,
+};
+use super::head::HeadLevel;
+use super::shape::{FunnelShape, LevelShape};
+use super::{FunnelTable, bucket, filter};
+use crate::exact::probe::{self, PreparedFastFunnelProbe};
+use crate::raw::arena::{ArenaSlots, SlotEntry};
+use crate::raw::bitmask::{BitMask, LEAD_ORIGIN};
+use crate::raw::control::CTRL_EMPTY;
+use crate::raw::simd;
+
+/// Marks the path that calls it as rarely taken, so the paths around it are
+/// laid out to fall through.
+#[cold]
+#[inline]
+const fn rarely_taken() {}
+
+/// A live entry and its control byte. Lookups return both, so no caller
+/// re-derives one address from the other.
+pub(super) struct Found<'a, K, V> {
+    pub(super) lane: NonNull<u8>,
+    pub(super) entry: NonNull<SlotEntry<K, V>>,
+    /// The table borrow the entry lives under.
+    table: PhantomData<&'a SlotEntry<K, V>>,
+}
+
+impl<K, V> Clone for Found<'_, K, V> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<K, V> Copy for Found<'_, K, V> {}
+
+/// The part of a [`Found`] a lookup's caller wants. A lookup is instantiated
+/// per projection, so each builds that part alone, and the walk past the
+/// head it hands off to returns one word.
+pub(super) trait FoundPart<'a, K, V> {
+    type Part;
+
+    fn of(found: Found<'a, K, V>) -> Self::Part;
+}
+
+/// The entry's control byte, which names its slot.
+pub(super) struct FoundLane;
+
+impl<'a, K, V> FoundPart<'a, K, V> for FoundLane {
+    type Part = NonNull<u8>;
+
+    #[inline]
+    fn of(found: Found<'a, K, V>) -> NonNull<u8> {
+        found.lane
+    }
+}
+
+pub(super) struct FoundEntry;
+
+impl<'a, K: 'a, V: 'a> FoundPart<'a, K, V> for FoundEntry {
+    type Part = &'a SlotEntry<K, V>;
+
+    #[inline]
+    fn of(found: Found<'a, K, V>) -> &'a SlotEntry<K, V> {
+        // SAFETY: a `Found` names an initialized entry of the table it
+        // borrows for `'a`.
+        unsafe { found.entry.as_ref() }
+    }
+}
+
+/// A known-absent search, retained only while the entry borrows its map.
+#[derive(Debug)]
+pub struct FunnelVacant {
+    pub(super) hash: u64,
+}
+
+/// What [`FunnelTable::find_recorded_for_entry`] returns in place of a slot
+/// for a key it settles as absent. Allocated slot indices are below
+/// `isize::MAX`, so the two largest `usize` values name no slot.
+const ENTRY_ABSENT: usize = usize::MAX;
+/// What [`FunnelTable::find_recorded_for_entry`] returns in place of a slot
+/// for a key it leaves to the walk past the head.
+pub(super) const ENTRY_UNSETTLED: usize = usize::MAX - 1;
+
+impl<K, V, S, A> FunnelTable<K, V, S, A>
+where
+    K: Eq + Hash,
+    S: BuildHasher,
+    A: Allocator + Clone,
+{
+    /// Bucket of the key in the ordinary level of shape `level`.
+    #[inline]
+    pub(super) fn sample_ordinary(probe: PreparedFastFunnelProbe, level: &LevelShape) -> usize {
+        probe::ordinary_funnel_bucket(probe, level.multiplier, level.buckets)
+    }
+
+    /// # Safety
+    ///
+    /// `slot < self.shape.slots`.
+    #[inline]
+    unsafe fn inspect_slot<Q>(&self, slot: usize, key_fingerprint: u8, key: &Q) -> Option<bool>
+    where
+        Q: Equivalent<K> + ?Sized,
+    {
+        // SAFETY: caller keeps `slot` in bounds.
+        let ctrl = unsafe { self.storage.control_at(slot) };
+        if ctrl == CTRL_EMPTY {
+            return Some(false);
+        }
+        if ctrl == key_fingerprint {
+            // SAFETY: a fingerprint control is occupied, so the slot is initialized.
+            let entry = unsafe { self.storage.get_ref(slot) };
+            if key.equivalent(&entry.key) {
+                return Some(true);
+            }
+        }
+        None
+    }
+
+    /// The ordered walk, read-only: the buckets of [`Self::search_vacancy`]
+    /// in the same order, restricted to the levels set in the key's bin
+    /// `levels`, shallowest first. It stops only at a real EMPTY and skips
+    /// tombstones. The reference [`Self::lookup_past_head`] answers as,
+    /// given the first-match scan.
+    #[cfg(test)]
+    pub(super) fn lookup_recorded_levels<Q>(
+        &self,
+        key: &Q,
+        probe: PreparedFastFunnelProbe,
+        key_fingerprint: u8,
+        levels: u16,
+    ) -> Option<usize>
+    where
+        Q: Equivalent<K> + ?Sized,
+    {
+        let mut ordinary = filter::recorded_head_levels(levels);
+        while ordinary != 0 {
+            let index = ordinary.leading_zeros();
+            ordinary ^= SHALLOWEST_LEVEL >> index;
+            let index = index as usize;
+            match self.lookup_level(key, probe, index, key_fingerprint) {
+                BucketScanResult::Hit(slot) => return Some(slot),
+                BucketScanResult::Empty(_) => return None,
+                BucketScanResult::Full => {}
+            }
+        }
+        if levels & OVERFLOW_LEVEL_BIT == 0 {
+            return None;
+        }
+        self.lookup_overflow_levels(key, probe, key_fingerprint)
+    }
+
+    /// Lookup over the ordinary levels the key's bin recorded, comparing the
+    /// key against the fingerprint matches of each bucket's head group.
+    /// `Err` is not yet an answer: it carries the head entry scanned last,
+    /// from which [`Self::unmatched_is_absent`] settles it or hands the
+    /// lookup to [`Self::lookup_past_head`].
+    ///
+    /// A head group without the fingerprint cannot hold the key, so the walk
+    /// moves on without the ordered walk's `EMPTY` test, which only shortens
+    /// misses the filter let through. A bucket's tail is not read here: a
+    /// shape with tails hands every miss on.
+    ///
+    /// Calls nothing but the key comparison, so the lookup that finds its key
+    /// runs wherever this is inlined without a call.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(super) fn first_match<Q>(
+        &self,
+        key: &Q,
+        probe: PreparedFastFunnelProbe,
+        levels: WideLevelBin,
+    ) -> Result<Found<'_, K, V>, &HeadLevel<SlotEntry<K, V>>>
+    where
+        Q: Equivalent<K> + ?Sized,
+    {
+        let fingerprint_word = probe.fingerprint_word();
+        // Fingerprint matches of the head group of the key's bucket in one
+        // level, with the bucket's index in the level. The head group is a
+        // whole group, so the bucket index scales in the load.
+        let scan = |level: &HeadLevel<SlotEntry<K, V>>| -> (usize, u64) {
+            let bucket = probe::ordinary_funnel_bucket(probe, level.multiplier, level.buckets);
+            // SAFETY: a draw is below the level's bucket count, an ordinary
+            // bucket ends at or before `slots`, and the control array pads
+            // one group past them, which is the bucket an entry that is no
+            // level draws; every shape that recorded a key has slots. Every
+            // lane of the group is a lane of the bucket but its padding,
+            // which no fingerprint matches.
+            let matches =
+                unsafe { simd::eq_fingerprint_group(level.group(bucket).cast(), fingerprint_word) };
+            (bucket, matches.0)
+        };
+        // The entry at the lead match of bucket `bucket` of `level`, if it
+        // holds the key. A bucket holds a key once, so the order the matches
+        // are compared in changes no answer, and the walk takes them in the
+        // order the group backend locates cheapest.
+        let holding_key = |level: &HeadLevel<SlotEntry<K, V>>,
+                           bucket: usize,
+                           matches: u64|
+         -> Option<Found<'_, K, V>> {
+            let matches = BitMask(matches);
+            // SAFETY: every caller passes a non-empty set: the group mask
+            // `scan` returned, or what is left of it once lead lanes are
+            // cleared. A matched lane lies inside its bucket and carries the
+            // fingerprint, so the slot is in bounds and occupied.
+            let (lane, entry) = unsafe {
+                (
+                    NonNull::new_unchecked(
+                        level
+                            .group(bucket)
+                            .cast::<u8>()
+                            .add(LEAD_ORIGIN)
+                            .offset(matches.lead_offset(1)),
+                    ),
+                    NonNull::new_unchecked(
+                        level
+                            .lead_origin_entry(bucket)
+                            .byte_offset(matches.lead_offset(mem::size_of::<SlotEntry<K, V>>()))
+                            .cast::<SlotEntry<K, V>>(),
+                    ),
+                )
+            };
+            // SAFETY: as above, the entry is initialized.
+            let stored = unsafe { &entry.as_ref().key };
+            key.equivalent(stored).then_some(Found {
+                lane,
+                entry,
+                table: PhantomData,
+            })
+        };
+        // A passed gate means a recorded key, so the table has slots.
+        debug_assert_ne!(self.shape.n, 0);
+        // The leading zeros of the unit are the index of its bin's
+        // shallowest level. The overflow bit reaches an absent entry: it
+        // stands where the level past the last recorded one would. A unit
+        // whose bin is empty leads with a membership bit, which reaches an
+        // absent entry too.
+        // None of these is a level, and each scans the group past the slots,
+        // which matches nothing.
+        let unit = levels.get();
+        // The walk steps a pointer to the table itself and reads the head
+        // at its offset from there, so the head's address is never formed.
+        // The first step is taken from the table and the rest from the
+        // step before, so the first costs no copy of the table's address.
+        let table = ptr::from_ref(self).cast::<HeadLevel<SlotEntry<K, V>>>();
+        let mut distance = unit.leading_zeros();
+        let mut stepped = table.wrapping_add(distance as usize);
+        // The head entry the walk stands on.
+        macro_rules! take_level {
+            () => {{
+                // SAFETY: the distances stepped so far add up to the index
+                // of a set bit of the unit, which is one of the head's
+                // `HEAD_ENTRIES` entries, and they outlive the borrow of
+                // `self`.
+                unsafe { &*stepped.wrapping_byte_add(mem::offset_of!(Self, head)) }
+            }};
+        }
+        // The key in a head level, if the level holds it. A macro and not a
+        // closure, so that each scan is laid out where it is used: the
+        // first level then runs in line from the gate, and only a deeper
+        // level takes the loop's jump back.
+        macro_rules! key_in {
+            ($level:expr) => {{
+                let level = $level;
+                let (bucket, mut matches) = scan(level);
+                loop {
+                    if matches == 0 {
+                        break None;
+                    }
+                    if let Some(found) = holding_key(level, bucket, matches) {
+                        break Some(found);
+                    }
+                    // Another key shares the fingerprint.
+                    rarely_taken();
+                    // SAFETY: the test above: the set is not empty, and it
+                    // is the scan's mask less whole lanes.
+                    matches = unsafe { BitMask(matches).without_lead() }.0;
+                }
+            }};
+        }
+        let mut level = take_level!();
+        if let Some(found) = key_in!(level) {
+            return Ok(found);
+        }
+        // The bin's bits after the first, which the walk visits next: moved
+        // up by the distance stepped so far, so each keeps its distance from
+        // the entry the walk stands on, and with the first cleared at the
+        // top. The membership half is dropped first, so only levels follow;
+        // the first step read through it, as a recorded unit's leading
+        // zeros are its bin's. A unit is not zero, so the distance is below
+        // its width.
+        let mut pending = ((unit & UNIT_BIN_BITS) << distance) & !SHALLOWEST_LEVEL;
+        while pending != 0 {
+            distance = pending.leading_zeros();
+            stepped = stepped.wrapping_add(distance as usize);
+            pending = (pending << distance) & !SHALLOWEST_LEVEL;
+            level = take_level!();
+            if let Some(found) = key_in!(level) {
+                return Ok(found);
+            }
+        }
+        Err(level)
+    }
+
+    /// Whether a lookup [`Self::first_match`] found nothing for is absent,
+    /// given the head entry it scanned last. Otherwise the walk past the
+    /// head decides: the key may sit outside its funnel, in a bucket's tail,
+    /// or in a level the head does not hold. The scan ends at an absent entry
+    /// exactly when the bin records such a level, or records none: the
+    /// overflow bit is the last it reaches, and the entry an empty bin's
+    /// membership bit leads to is absent.
+    #[inline]
+    pub(super) fn unmatched_is_absent(&self, last: &HeadLevel<SlotEntry<K, V>>) -> bool {
+        !last.is_absent() && !self.walk_unmatched
+    }
+
+    /// Tombstone-blind scan of the key's bucket in ordinary level `index`:
+    /// its head group, then its tail.
+    ///
+    /// Forced inline: the call per visited level would cost more than the
+    /// scan.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn lookup_level<Q>(
+        &self,
+        key: &Q,
+        probe: PreparedFastFunnelProbe,
+        index: usize,
+        key_fingerprint: u8,
+    ) -> BucketScanResult<usize>
+    where
+        Q: Equivalent<K> + ?Sized,
+    {
+        let shape = &self.shape;
+        let level = &shape.levels[index];
+        let bucket = Self::sample_ordinary(probe, level);
+        let ctrl_ptr = self.storage.ctrl_ptr();
+        let mut inspect = |slot: usize| {
+            // SAFETY: a matched lane lies inside the bucket and carries the
+            // fingerprint, so it is an occupied slot.
+            let entry = unsafe { self.storage.get_ref(slot) };
+            key.equivalent(&entry.key).then_some(slot)
+        };
+        // SAFETY: a head group ends at or before `slots`, and the control
+        // array pads a group past them.
+        let head = unsafe {
+            bucket::scan_clean_funnel_group(
+                ctrl_ptr,
+                FunnelShape::head_start(level, bucket),
+                shape.head_width(),
+                key_fingerprint,
+                &mut inspect,
+            )
+        };
+        match head {
+            // SAFETY: a tail ends at or before `slots`, as above; an empty
+            // one reads no control.
+            BucketScanResult::Full => unsafe {
+                bucket::scan_clean_funnel_bucket(
+                    ctrl_ptr,
+                    shape.tail_start(level, bucket),
+                    shape.tail_width(),
+                    key_fingerprint,
+                    inspect,
+                )
+            },
+            result => result,
+        }
+    }
+
+    /// Read-only walk for a key [`Self::first_match`] found in none of the
+    /// head groups it scanned, its bin `levels`: the tails of the key's
+    /// buckets in the levels below the overflow bit that the bin records,
+    /// shallowest first, then the overflow leg. No head group needs a second
+    /// look, and a tail without the fingerprint cannot hold the key, so the
+    /// tails are read for fingerprint matches alone, as the head groups were.
+    ///
+    /// The answer is the ordered walk's, which also stops at an `EMPTY` lane
+    /// of a visited bucket: a slot returns to `EMPTY` only when the epoch is
+    /// rebuilt, so that lane was free when the key was placed, and placement
+    /// takes the first free slot of the walk, so the key is not deeper. The
+    /// level holding a live key always has its bit set, as bits only
+    /// accumulate and a refresh re-records every live entry. Entries placed
+    /// outside their funnel are the caller's full scan's concern.
+    ///
+    /// The first-match lookup hands every key it cannot settle to this
+    /// walk, which therefore decides them all.
+    fn lookup_past_head<Q>(
+        &self,
+        key: &Q,
+        probe: PreparedFastFunnelProbe,
+        key_fingerprint: u8,
+        levels: u16,
+    ) -> Option<usize>
+    where
+        Q: Equivalent<K> + ?Sized,
+    {
+        let shape = &self.shape;
+        if shape.tail_width() != 0 {
+            let mut ordinary = filter::recorded_head_levels(levels);
+            while ordinary != 0 {
+                let index = ordinary.leading_zeros();
+                ordinary ^= SHALLOWEST_LEVEL >> index;
+                let level = &shape.levels[index as usize];
+                let bucket = Self::sample_ordinary(probe, level);
+                // SAFETY: a tail ends at or before `slots`, and the control
+                // array pads a group past them; a matched lane lies inside
+                // the tail and carries the fingerprint, so it is occupied.
+                let found = unsafe {
+                    bucket::first_match_in_lanes(
+                        self.storage.ctrl_ptr(),
+                        shape.tail_start(level, bucket),
+                        shape.tail_width(),
+                        key_fingerprint,
+                        |slot| key.equivalent(&self.storage.get_ref(slot).key),
+                    )
+                };
+                if found.is_some() {
+                    return found;
+                }
+            }
+        }
+        if levels & OVERFLOW_LEVEL_BIT == 0 {
+            return None;
+        }
+        self.lookup_overflow_levels(key, probe, key_fingerprint)
+    }
+
+    /// Overflow leg of [`Self::lookup_past_head`]: every ordinary level
+    /// from `OVERFLOW_LEVEL` on, then the special arrays, as the placement
+    /// walk visits them.
+    ///
+    /// Out of line: most keys never record the overflow bit, and inlining
+    /// this leg would give the hot walk a second copy of the level scan.
+    #[inline(never)]
+    fn lookup_overflow_levels<Q>(
+        &self,
+        key: &Q,
+        probe: PreparedFastFunnelProbe,
+        key_fingerprint: u8,
+    ) -> Option<usize>
+    where
+        Q: Equivalent<K> + ?Sized,
+    {
+        if self.shape.n == 0 {
+            return None;
+        }
+        for index in OVERFLOW_LEVEL..self.shape.levels.len() {
+            match self.lookup_level(key, probe, index, key_fingerprint) {
+                BucketScanResult::Hit(slot) => return Some(slot),
+                BucketScanResult::Empty(_) => return None,
+                BucketScanResult::Full => {}
+            }
+        }
+
+        self.shape.find_special_slot(probe, |slot| {
+            // SAFETY: the shape visits only slots inside its special arrays.
+            unsafe { self.inspect_slot(slot, key_fingerprint, key) }
+        })
+    }
+
+    /// Only epochs that placed a key outside its funnel reach this scan.
+    #[cold]
+    #[inline(never)]
+    fn find_by_full_scan<Q>(&self, key: &Q, key_fingerprint: u8) -> Option<usize>
+    where
+        Q: Equivalent<K> + ?Sized,
+    {
+        // SAFETY: `slot < slots`, the storage capacity, and a fingerprint match
+        // means the slot is occupied.
+        (0..self.shape.slots).find(|&slot| unsafe {
+            self.storage.control_at(slot) == key_fingerprint
+                && key.equivalent(&self.storage.get_ref(slot).key)
+        })
+    }
+
+    /// The filter gate and exceptional full scan around the
+    /// tombstone-blind lookup walk, which
+    /// visits only the levels the key's bin has recorded.
+    ///
+    /// Forced inline down from the shell's lookups, as the walk behind the
+    /// gate is: a lookup that finds its key then runs in its caller, which
+    /// makes no call for it and reads the entry at the address the walk
+    /// formed. The fingerprint is derived past the gate, so a filter-rejected
+    /// miss prepares no probe.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(super) fn find_live<'a, Q, P>(&'a self, key: &Q, key_hash: u64) -> Option<P::Part>
+    where
+        Q: Equivalent<K> + ?Sized,
+        P: FoundPart<'a, K, V>,
+    {
+        // The unit stays at register width, as the gate's load left it, so
+        // the walk does not widen it again.
+        let levels = self.membership_gate(key_hash).recorded()?;
+        let probe = self.prf.prepare(key_hash);
+        match self.first_match(key, probe, levels) {
+            Ok(found) => Some(P::of(found)),
+            Err(last) if self.unmatched_is_absent(last) => None,
+            Err(_) => self.find_past_head::<Q, P>(key, key_hash),
+        }
+    }
+
+    /// The slot whose control byte is `lane`, which must be one of the
+    /// storage's.
+    #[inline]
+    pub(super) fn slot_of(&self, lane: NonNull<u8>) -> usize {
+        lane.as_ptr().addr() - self.storage.ctrl_ptr().addr()
+    }
+
+    /// [`Self::find_location_past_head`] for a key [`Self::first_match`]
+    /// found in none of the head groups it scanned.
+    ///
+    /// Probe preparation stays next to the walk so the prepared probe never
+    /// crosses a call boundary, and the level bin is loaded again so the
+    /// first-match scan keeps none of its state for this walk.
+    #[inline(never)]
+    pub(super) fn find_past_head<'a, Q, P>(&'a self, key: &Q, key_hash: u64) -> Option<P::Part>
+    where
+        Q: Equivalent<K> + ?Sized,
+        P: FoundPart<'a, K, V>,
+    {
+        let levels = self.membership_gate(key_hash).levels();
+        let slot = self.find_location_past_head(key, key_hash, levels)?;
+        // SAFETY: the walk returns only occupied in-bounds slots.
+        Some(P::of(unsafe { self.found_at(slot) }))
+    }
+
+    /// The slot of a key [`Self::first_match`] found in none of the head
+    /// groups it scanned, its bin `levels`: [`Self::lookup_past_head`], then
+    /// the full scan in an epoch that placed a key outside its funnel.
+    #[inline]
+    pub(super) fn find_location_past_head<Q>(
+        &self,
+        key: &Q,
+        key_hash: u64,
+        levels: u16,
+    ) -> Option<usize>
+    where
+        Q: Equivalent<K> + ?Sized,
+    {
+        let probe = self.prf.prepare(key_hash);
+        let key_fingerprint = probe.fingerprint();
+        match self.lookup_past_head(key, probe, key_fingerprint, levels) {
+            Some(slot) => Some(slot),
+            None if self.exceptional_placement => self.find_by_full_scan(key, key_fingerprint),
+            None => None,
+        }
+    }
+
+    /// The ordered walk's slot for a key with bin `levels`:
+    /// [`Self::lookup_recorded_levels`], then the full scan in an epoch
+    /// that placed a key outside its funnel. The reference every lookup
+    /// answers as.
+    #[cfg(test)]
+    pub(super) fn find_location_by_walk<Q>(
+        &self,
+        key: &Q,
+        key_hash: u64,
+        levels: u16,
+    ) -> Option<usize>
+    where
+        Q: Equivalent<K> + ?Sized,
+    {
+        let probe = self.prf.prepare(key_hash);
+        let key_fingerprint = probe.fingerprint();
+        match self.lookup_recorded_levels(key, probe, key_fingerprint, levels) {
+            Some(slot) => Some(slot),
+            None if self.exceptional_placement => self.find_by_full_scan(key, key_fingerprint),
+            None => None,
+        }
+    }
+
+    /// # Safety
+    ///
+    /// `slot` is in bounds and occupied.
+    #[inline]
+    unsafe fn found_at(&self, slot: usize) -> Found<'_, K, V> {
+        Found {
+            // SAFETY: the storage holds a control byte per slot, and its
+            // base is not null.
+            lane: unsafe { NonNull::new_unchecked(self.storage.ctrl_ptr().add(slot)) },
+            // SAFETY: the caller keeps `slot` in bounds, and the data base
+            // is not null.
+            entry: unsafe { NonNull::new_unchecked(self.storage.slot_ptr(slot)) },
+            table: PhantomData,
+        }
+    }
+
+    /// The first-match scan of [`map::TableBackend::find_for_entry`](crate::map::TableBackend::find_for_entry) for a
+    /// key the filter recorded: the slot of a present key, [`ENTRY_ABSENT`]
+    /// for one the scan settles as absent, and [`ENTRY_UNSETTLED`]
+    /// otherwise. One word and no call, so a present key is found without
+    /// a frame or a store.
+    #[inline(never)]
+    pub(super) fn find_recorded_for_entry<Q>(
+        &self,
+        key: &Q,
+        hash: u64,
+        levels: WideLevelBin,
+    ) -> usize
+    where
+        Q: Equivalent<K> + ?Sized,
+    {
+        let probe = self.prf.prepare(hash);
+        match self.first_match(key, probe, levels) {
+            Ok(found) => self.slot_of(found.lane),
+            Err(last) if self.unmatched_is_absent(last) => ENTRY_ABSENT,
+            Err(_) => ENTRY_UNSETTLED,
+        }
+    }
+}

@@ -1,0 +1,140 @@
+//! Construction, resize, and the reset after a clear.
+
+use core::hash::{BuildHasher, Hash};
+
+use allocator_api2::alloc::Allocator;
+
+use super::head::{HEAD_ENTRIES, HeadLevel};
+use super::shape::FunnelShape;
+use super::storage::FunnelGeneration;
+use super::{FunnelTable, head, storage};
+use crate::ReserveFraction;
+use crate::epoch::{EpochState, EpochTransition};
+use crate::error::{TryBuildError, TryReserveError};
+use crate::exact::probe::{self, FunnelPrf};
+use crate::raw::arena::ArenaSlots;
+use crate::raw::rebuild;
+
+/// Initial probe seed; each placement-recovery rebuild advances it by
+/// [`FUNNEL_RESEED_STEP`].
+pub(super) const FUNNEL_PROBE_SEED: u64 = probe::WYHASH_DEFAULT_SECRET[3];
+/// Added to the probe seed by each placement-recovery rebuild. The seed is
+/// added to the key hash ahead of the fold, so a reseed translates every hash
+/// by this step.
+const FUNNEL_RESEED_STEP: u64 = probe::WYHASH_DEFAULT_SECRET[0];
+
+impl<K, V, S, A> FunnelTable<K, V, S, A>
+where
+    K: Eq + Hash,
+    S: BuildHasher,
+    A: Allocator + Clone,
+{
+    pub(super) fn try_from_shape(
+        shape: FunnelShape,
+        reserve_fraction: ReserveFraction,
+        hash_builder: S,
+        alloc: A,
+    ) -> Result<Self, TryReserveError> {
+        let (arena, storage, membership) = storage::try_allocate_storage(&shape, &alloc)?;
+        let mut table = Self {
+            head: [HeadLevel::UNWRITTEN; HEAD_ENTRIES],
+            entries_base: 0,
+            head_left: 0,
+            head_lanes: shape.head_lanes(),
+            shape,
+            storage,
+            reserve_fraction,
+            hash_builder,
+            alloc,
+            arena,
+            epoch: EpochState::initial(),
+            exceptional_placement: false,
+            walk_unmatched: false,
+            prf: FunnelPrf::new(FUNNEL_PROBE_SEED),
+            membership,
+            stale_membership: 0,
+            refreshed_deletes: 0,
+            settle_left: 1,
+            settle_armed: 1,
+        };
+        head::write_head_levels(&mut table.head, &table.shape, &table.storage);
+        table.set_entries(0);
+        table.set_exceptional_placement(false);
+        Ok(table)
+    }
+
+    pub(super) fn try_with_insert_budget(
+        capacity: usize,
+        reserve_fraction: ReserveFraction,
+        hash_builder: S,
+        alloc: A,
+    ) -> Result<Self, TryBuildError> {
+        if reserve_fraction.exponent() < 3 {
+            return Err(TryBuildError::FunnelExponentBelowMinimum {
+                reserve_exponent: reserve_fraction.exponent(),
+                minimum: 3,
+            });
+        }
+        let shape = FunnelShape::for_insert_budget(capacity, reserve_fraction)?;
+        Self::try_from_shape(shape, reserve_fraction, hash_builder, alloc).map_err(Into::into)
+    }
+
+    /// Resets controls, counters, and the filter once no slot holds a value.
+    pub(super) fn reset_after_clear(&mut self) {
+        self.storage.clear_all_controls();
+        // SAFETY: the storage holds `shape.slots` control bytes, and every
+        // entry was dropped.
+        unsafe { self.shape.reset_ordinary_controls(self.storage.ctrl_ptr()) };
+        self.settle_counts();
+        self.refreshed_deletes = 0;
+        self.set_exceptional_placement(false);
+        // Before the counts, which arm the next settle from the filter's
+        // stale count.
+        self.clear_membership();
+        self.set_entries(0);
+    }
+
+    pub(super) fn resize_with_transition(&mut self, slots: usize, transition: EpochTransition) {
+        let shape = FunnelShape::from_slots(slots, self.reserve_fraction)
+            .expect("compatible Funnel resize geometry");
+        let (padded, n) = (shape.slots, shape.n);
+        if self.try_resize_to(shape, transition).is_err() {
+            let layout =
+                storage::funnel_layout::<K, V>(padded, n).expect("constructed Funnel layout");
+            allocator_api2::alloc::handle_alloc_error(layout.layout)
+        }
+    }
+
+    /// Moves every entry into fresh storage for `shape`. A placement-recovery
+    /// rebuild also advances the probe seed. Each key is hashed in place
+    /// before its entry is copied, and the old storage is freed only after
+    /// the last copy, so `Err` or a panicking hasher leaves the table intact.
+    pub(super) fn try_resize_to(
+        &mut self,
+        shape: FunnelShape,
+        transition: EpochTransition,
+    ) -> Result<(), TryReserveError> {
+        let (arena, storage, membership) = storage::try_allocate_storage(&shape, &self.alloc)?;
+        let prf = if matches!(transition, EpochTransition::PlacementRecovery) {
+            self.prf.reseeded(FUNNEL_RESEED_STEP)
+        } else {
+            self.prf
+        };
+        let recovered = rebuild::rebuild(
+            self,
+            FunnelGeneration {
+                shape,
+                storage,
+                len: 0,
+                arena,
+                exceptional_placement: false,
+                prf,
+                membership,
+                stale_membership: 0,
+            },
+        );
+        self.refreshed_deletes = 0;
+        self.epoch.start_epoch(transition, recovered);
+        Ok(())
+    }
+}
