@@ -308,31 +308,6 @@ pub trait TableBackend<K, V>: Sized {
     /// Attempt to resize while leaving the table intact on `Err`.
     fn try_resize(&mut self, new_capacity: usize) -> Result<(), TryReserveError>;
 
-    /// Ensure room for `additional` entries.
-    fn reserve(&mut self, additional: usize) {
-        let needed = self.len().saturating_add(additional);
-        if needed <= self.capacity() {
-            return;
-        }
-        let new_capacity = self.grow_capacity_for(needed).expect("capacity overflow");
-        self.resize(new_capacity);
-    }
-
-    /// Attempt to reserve room for `additional` entries.
-    fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
-        let needed = self
-            .len()
-            .checked_add(additional)
-            .ok_or(TryReserveError::CapacityOverflow)?;
-        if needed <= self.capacity() {
-            return Ok(());
-        }
-        let new_capacity = self
-            .grow_capacity_for(needed)
-            .ok_or(TryReserveError::CapacityOverflow)?;
-        self.try_resize(new_capacity)
-    }
-
     /// Shrink capacity toward `min_capacity` without dropping entries.
     fn shrink_to(&mut self, min_capacity: usize) {
         if self.len() == 0 && min_capacity == 0 {
@@ -510,7 +485,15 @@ impl<K, V, P: TableBackend<K, V>> HashMap<K, V, P> {
     ///
     /// Panics if the new capacity overflows `usize`.
     pub fn reserve(&mut self, additional: usize) {
-        self.table.reserve(additional);
+        let needed = self.len().saturating_add(additional);
+        if needed <= self.capacity() {
+            return;
+        }
+        let new_capacity = self
+            .table
+            .grow_capacity_for(needed)
+            .expect("capacity overflow");
+        self.table.resize(new_capacity);
     }
 
     /// Fallible [`reserve`](Self::reserve).
@@ -518,7 +501,18 @@ impl<K, V, P: TableBackend<K, V>> HashMap<K, V, P> {
     /// # Errors
     /// Returns [`TryReserveError`] on capacity overflow or allocator failure.
     pub fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
-        self.table.try_reserve(additional)
+        let needed = self
+            .len()
+            .checked_add(additional)
+            .ok_or(TryReserveError::CapacityOverflow)?;
+        if needed <= self.capacity() {
+            return Ok(());
+        }
+        let new_capacity = self
+            .table
+            .grow_capacity_for(needed)
+            .ok_or(TryReserveError::CapacityOverflow)?;
+        self.table.try_resize(new_capacity)
     }
 
     /// Shrinks capacity to fit the current length.
