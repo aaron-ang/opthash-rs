@@ -379,3 +379,116 @@ def _hash_mutation_outcomes(target):
 
 def test_element_hash_mutating_the_set_matches_set(set_cls):
     assert _hash_mutation_outcomes(set_cls()) == _hash_mutation_outcomes(set())
+
+
+class _Colliding:
+    """An element of fixed hash whose `__eq__` runs `effect` on each call,
+    then reports equal to any `_Colliding` with the same `name`."""
+
+    def __init__(self, name, effect=None):
+        self.name = name
+        self.effect = effect
+
+    def __hash__(self):
+        return 7
+
+    def __eq__(self, other):
+        if self.effect is not None:
+            self.effect()
+        return isinstance(other, _Colliding) and other.name == self.name
+
+    def __repr__(self):
+        return f"C({self.name})"
+
+
+def _eq_mutation_outcomes(make, mutation, equal, on_stored):
+    """Each operation on a fresh `make()` holding one stored `_Colliding`,
+    with a colliding element that is `equal` to the stored one or not. The
+    `__eq__` of the stored element (`on_stored`) or of the probe applies
+    `mutation` once. Returns (result or exception type, sorted repr of the
+    elements after) per operation."""
+
+    def run(op):
+        target = make()
+        fired = []
+
+        def effect():
+            if not fired:
+                fired.append(True)
+                mutation(target, stored)
+
+        stored = _Colliding("s", effect if on_stored else None)
+        target.add(stored)
+        fired.clear()
+        probe = _Colliding("s" if equal else "p", None if on_stored else effect)
+        try:
+            result = op(target, probe, make)
+        except (KeyError, RuntimeError, ValueError) as e:
+            result = type(e)
+        if not isinstance(result, (bool, type, type(None))):
+            result = sorted(map(repr, result))
+        return result, sorted(map(repr, target))
+
+    ops = [
+        lambda t, k, _c: k in t,
+        lambda t, k, _c: t.add(k),
+        lambda t, k, _c: t.discard(k),
+        lambda t, k, _c: t.remove(k),
+        lambda t, k, _c: t.update([k]),
+        lambda t, k, _c: t.difference_update([k]),
+        lambda t, k, _c: t.symmetric_difference_update([k]),
+        lambda t, k, c: t.__ior__(c([k])),
+        lambda t, k, c: t.__isub__(c([k])),
+        lambda t, k, c: t.__ixor__(c([k])),
+        lambda t, k, c: t.issuperset(c([k])),
+        lambda t, k, c: t.isdisjoint(c([k])),
+        lambda t, k, c: t.issubset(c([k])),
+        lambda t, k, c: t == c([k]),
+        lambda t, k, c: t | c([k]),
+        lambda t, k, c: t - c([k]),
+        lambda t, k, c: t & c([k]),
+        lambda t, k, _c: t.issuperset([k]),
+        lambda t, k, _c: t.isdisjoint([k]),
+    ]
+    return [run(op) for op in ops]
+
+
+_ELEMENT_MUTATIONS = {
+    "grow": lambda t, _stored: t.add("g"),
+    "drop": lambda t, stored: t.discard(stored),
+    "replace": lambda t, stored: (t.discard(stored), t.add(_Colliding("r"))),
+    "insert_probe": lambda t, _stored: t.add(_Colliding("p")),
+    "raise": lambda _t, _stored: (_ for _ in ()).throw(ValueError("eq")),
+}
+
+
+@pytest.mark.parametrize("on_stored", [True, False])
+@pytest.mark.parametrize("mutation", list(_ELEMENT_MUTATIONS))
+@pytest.mark.parametrize("equal", [True, False])
+def test_element_eq_mutating_the_set_matches_set(set_cls, mutation, equal, on_stored):
+    """An element `__eq__` that changes the set mid-operation, or raises,
+    leaves the same results and elements as with `set`."""
+    mutate = _ELEMENT_MUTATIONS[mutation]
+    assert _eq_mutation_outcomes(
+        set_cls, mutate, equal, on_stored
+    ) == _eq_mutation_outcomes(set, mutate, equal, on_stored)
+
+
+class _LyingSet(set):
+    """A `set` subclass whose `__contains__` and `__len__` lie; builtin set
+    operations read its table instead."""
+
+    def __contains__(self, _item):
+        return True
+
+    def __len__(self):
+        return 0
+
+
+def test_set_ops_read_a_set_subclass_table(set_cls):
+    s = set_cls([1, 2])
+    other = _LyingSet([1])
+    assert sorted(s - other) == sorted({1, 2} - other)
+    assert sorted(s & other) == sorted({1, 2} & other)
+    assert (s == other) == ({1, 2} == other)
+    assert s.issubset(other) == {1, 2}.issubset(other)

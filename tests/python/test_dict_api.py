@@ -318,8 +318,8 @@ def test_update_with_operand_reading_self(m):
 
 
 def test_key_hash_reading_the_map(m):
-    """Single-key methods hash before borrowing the map, so `__hash__` may
-    read it as with `dict`; a bulk update still hashes under the borrow."""
+    """Keys are hashed before the map is borrowed, so `__hash__` may read it
+    as with `dict`, in single-key methods and bulk updates alike."""
 
     class Reentrant:
         def __hash__(self):
@@ -329,11 +329,9 @@ def test_key_hash_reading_the_map(m):
     _populate(m, 2)
     assert m.get(Reentrant()) is None
     m[Reentrant()] = 1
-    assert len(m) == 3
-    expected = dict(m.items())
-    with pytest.raises(RuntimeError, match="borrowed"):
-        m.update([(Reentrant(), 1)])
-    assert dict(m.items()) == expected
+    m.update([(Reentrant(), 1)])
+    m.update({Reentrant(): 1})
+    assert len(m) == 5
 
 
 def _hash_mutation_outcomes(target):
@@ -366,6 +364,107 @@ def _hash_mutation_outcomes(target):
 
 def test_key_hash_mutating_the_map_matches_dict(m):
     assert _hash_mutation_outcomes(m) == _hash_mutation_outcomes({})
+
+
+class _Colliding:
+    """A key of fixed hash whose `__eq__` runs `effect` on each call, then
+    reports equal to any `_Colliding` with the same `name`."""
+
+    def __init__(self, name, effect=None):
+        self.name = name
+        self.effect = effect
+
+    def __hash__(self):
+        return 7
+
+    def __eq__(self, other):
+        if self.effect is not None:
+            self.effect()
+        return isinstance(other, _Colliding) and other.name == self.name
+
+    def __repr__(self):
+        return f"C({self.name})"
+
+
+def _eq_mutation_outcomes(make, mutation, equal, on_stored):
+    """Each single-key and bulk operation on a fresh `make()` holding one
+    stored `_Colliding` key, probed with a colliding key that is `equal` to
+    the stored key or not. The `__eq__` of the stored key (`on_stored`) or
+    of the probe applies `mutation` once. Returns (result or exception type,
+    sorted repr of the keys after) per operation."""
+
+    def run(op):
+        target = make()
+        fired = []
+
+        def effect():
+            if not fired:
+                fired.append(True)
+                mutation(target, stored)
+
+        stored = _Colliding("s", effect if on_stored else None)
+        target[stored] = "old"
+        fired.clear()
+        probe = _Colliding("s" if equal else "p", None if on_stored else effect)
+        try:
+            result = op(target, probe)
+        except (KeyError, RuntimeError, ValueError) as e:
+            result = type(e)
+        if isinstance(result, (dict, type(make()))):
+            result = sorted(map(repr, result.items()))
+        return result, sorted(map(repr, target))
+
+    ops = [
+        lambda t, k: k in t,
+        lambda t, k: t[k],
+        lambda t, k: t.get(k),
+        lambda t, k: t.__setitem__(k, "new"),
+        lambda t, k: t.__delitem__(k),
+        lambda t, k: t.pop(k, None),
+        lambda t, k: t.setdefault(k, "default"),
+        lambda t, k: t.update({k: "new"}),
+        lambda t, k: t.update([(k, "new")]),
+        lambda t, k: t.update(x=1) or t.update({k: 1}),
+        lambda t, k: k in t.keys(),  # noqa: SIM118 - the keys view path
+        lambda t, k: (k, "old") in t.items(),
+        lambda t, k: t == {k: "old"},
+        lambda t, k: t | {k: "new"},
+    ]
+    return [run(op) for op in ops]
+
+
+_KEY_MUTATIONS = {
+    "grow": lambda t, _stored: t.__setitem__("g", 0),
+    "drop": lambda t, stored: t.pop(stored, None),
+    "replace": lambda t, stored: (
+        t.pop(stored, None),
+        t.__setitem__(_Colliding("r"), 0),
+    ),
+    "insert_probe": lambda t, _stored: t.__setitem__(_Colliding("p"), 0),
+    "raise": lambda _t, _stored: (_ for _ in ()).throw(ValueError("eq")),
+}
+
+
+@pytest.mark.parametrize("on_stored", [True, False])
+@pytest.mark.parametrize("mutation", list(_KEY_MUTATIONS))
+@pytest.mark.parametrize("equal", [True, False])
+def test_key_eq_mutating_the_map_matches_dict(map_cls, mutation, equal, on_stored):
+    """A key `__eq__` that changes the map mid-operation, or raises, leaves
+    the same results and keys as with `dict`."""
+    mutate = _KEY_MUTATIONS[mutation]
+    assert _eq_mutation_outcomes(
+        map_cls, mutate, equal, on_stored
+    ) == _eq_mutation_outcomes(dict, mutate, equal, on_stored)
+
+
+def test_key_eq_that_keeps_growing_the_map_terminates(m):
+    """Like `dict`, a lookup restarts only when its compared key is removed,
+    so an `__eq__` that inserts on every call still finishes."""
+    m[_Colliding("s")] = 1
+    count = iter(range(1000))
+    probe = _Colliding("p", lambda: m.__setitem__(f"g{next(count)}", 0))
+    m[probe] = 2
+    assert m[probe] == 2
 
 
 def test_failed_update_after_mutation_invalidates_iterators(m):
@@ -723,3 +822,65 @@ def test_eq_with_tuple_keys(map_cls):
     b[keys[0]] = 1
     assert a != b
     assert a != dict(b.items())
+
+
+def _eq_with_colliding_dict_key(make):
+    """`make() == d` where `d` holds a key colliding with an int key of the
+    map, whose `__eq__` grows the map: (result, sorted repr of the keys)."""
+    target = make()
+    target[7] = "a"
+    target[8] = "b"
+
+    class Grow:
+        def __hash__(self):
+            return 7
+
+        def __eq__(self, other):
+            target["g"] = 0
+            return False
+
+    try:
+        result = target == {Grow(): "x", 7: "a"}
+    except RuntimeError as e:
+        result = type(e)
+    return result, sorted(map(repr, target))
+
+
+def test_eq_with_colliding_dict_key_runs_outside_the_borrow(map_cls):
+    assert _eq_with_colliding_dict_key(map_cls) == _eq_with_colliding_dict_key(dict)
+
+
+def _update_from_dict_swapping_keys(make):
+    """`update` from a dict whose key `__eq__` deletes a visited key and adds
+    a new one, so the size stays put: (result, sorted repr of the keys)."""
+    target = make()
+    source = {}
+
+    class Swap:
+        def __hash__(self):
+            return 7
+
+        def __eq__(self, other):
+            if "a" in source:
+                del source["a"]
+                source["z"] = 0
+            return False
+
+    target[Swap()] = 0
+    source["a"] = 1
+    source[Swap()] = 2
+    source["b"] = 3
+    try:
+        target.update(source)
+        result = None
+    except RuntimeError as e:
+        result = type(e)
+    return result, sorted(
+        type(k).__name__ if isinstance(k, Swap) else repr(k) for k in target
+    )
+
+
+def test_update_from_dict_that_swaps_keys_matches_dict(map_cls):
+    assert _update_from_dict_swapping_keys(map_cls) == _update_from_dict_swapping_keys(
+        dict
+    )

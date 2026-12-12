@@ -632,6 +632,22 @@ where
         self.take_in_place(value)
     }
 
+    /// Find `value`, then take it only if `confirm` returns `true`; `Err`
+    /// if it returned `false`, which leaves the set untouched.
+    #[cfg(feature = "python")]
+    pub(crate) fn take_confirmed<Q>(
+        &mut self,
+        value: &Q,
+        confirm: impl FnOnce() -> bool,
+    ) -> Result<Option<T>, ()>
+    where
+        Q: Hash + Equivalent<T> + ?Sized,
+    {
+        self.map
+            .remove_entry_confirmed(value, confirm)
+            .map(|taken| taken.map(|(k, ())| k))
+    }
+
     /// Retains only the values for which `f` returns `true`.
     pub fn retain<F>(&mut self, mut f: F)
     where

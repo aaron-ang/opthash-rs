@@ -3,6 +3,7 @@
 // the generated wrapper, so suppression must be file-level.
 #![allow(clippy::ptr_as_ptr, clippy::borrow_as_ptr, clippy::ref_as_ptr)]
 
+use std::cell::RefCell;
 use std::hash::{Hash, Hasher};
 use std::iter;
 use std::marker::PhantomData;
@@ -10,16 +11,19 @@ use std::mem::ManuallyDrop;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use pyo3::Borrowed;
 use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
+use pyo3::pyclass::boolean_struct::False;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyFrozenSet, PyList, PySet, PyString, PyTuple, PyType};
+use pyo3::{Borrowed, PyClass};
 
 use crate::map::{HashMap, TableBackend};
 use crate::set::HashSet;
-use crate::{ElasticHashMap, ElasticHashSet, FunnelHashMap, FunnelHashSet, ReserveFraction};
+use crate::{
+    ElasticHashMap, ElasticHashSet, Equivalent, FunnelHashMap, FunnelHashSet, ReserveFraction,
+};
 
 fn parse_reserve(reserve_exponent: Option<u32>) -> PyResult<ReserveFraction> {
     if let Some(reserve_exponent) = reserve_exponent {
@@ -108,10 +112,13 @@ impl HashedAny {
         }
     }
 
-    /// Compute `__hash__` once and take a strong ref. See
-    /// [`ProbeKey::into_owned`] for why the refcount bump is a raw `Py_INCREF`.
-    fn from_bound(ob: &Bound<PyAny>) -> PyResult<Self> {
-        Ok(ProbeKey::from_bound(ob)?.into_owned())
+    /// Take over `ob` as a key whose `__hash__` is known to be `hash`.
+    fn with_hash(ob: Bound<PyAny>, hash: isize) -> Self {
+        let kind = Self::detect_kind(&ob);
+        Self {
+            tagged: Self::pack(ob.into_ptr(), kind),
+            hash,
+        }
     }
 
     /// Refcount-bumping clone. Reuses cached hash and tag.
@@ -205,16 +212,6 @@ impl<'a> ProbeKey<'a> {
     fn as_key(&self) -> &HashedAny {
         &self.inner
     }
-
-    /// Upgrade to an owning [`HashedAny`], reusing the cached hash and tag so
-    /// `__hash__` runs once per key even on a probe-then-insert path. Uses raw
-    /// `Py_INCREF` rather than `Bound::clone().unbind() + forget` to avoid
-    /// `Py<PyAny>` moves the optimizer doesn't always elide.
-    fn into_owned(self) -> HashedAny {
-        // SAFETY: the `'a` borrow keeps the object live and the GIL held.
-        unsafe { ffi::Py_INCREF(self.inner.obj_ptr()) };
-        ManuallyDrop::into_inner(self.inner)
-    }
 }
 
 impl Hash for HashedAny {
@@ -224,9 +221,12 @@ impl Hash for HashedAny {
 }
 
 impl PartialEq for HashedAny {
-    /// Short-circuits before falling back to Python rich compare: hash
-    /// mismatch, pointer identity, then a kind-tagged fast path —
-    /// str/str via UTF-8 bytes and int/int via `PyLong_AsLongLongAndOverflow`.
+    /// Decides equality without running Python code: hash mismatch, pointer
+    /// identity, a kind-tagged fast path (str/str via UTF-8 bytes, int/int via
+    /// `PyLong_AsLongLongAndOverflow`), then a rich compare of two
+    /// [quiet](is_quiet) objects. Any other pair is left [undecided](Quiet)
+    /// and reads as unequal; [`resolve`] compares such pairs with no borrow
+    /// held.
     fn eq(&self, other: &Self) -> bool {
         if self.hash != other.hash {
             return false;
@@ -265,245 +265,822 @@ impl PartialEq for HashedAny {
                     return false;
                 }
             }
-            // A comparison already raised in this operation: stop calling
-            // `__eq__` and let [`checked`] report it.
-            if PyErr::occurred(py) {
-                return false;
+            let (a, b) = (self.obj_borrowed(py), other.obj_borrowed(py));
+            if is_quiet(&a, QUIET_DEPTH)
+                && is_quiet(&b, QUIET_DEPTH)
+                && let Ok(equal) = same_or_equal(&a, &b)
+            {
+                return equal;
             }
-            self.obj_borrowed(py)
-                .eq(other.obj_borrowed(py))
-                .unwrap_or_else(|err| {
-                    err.restore(py);
-                    EQ_ERRORS.fetch_add(1, Ordering::Relaxed);
-                    false
-                })
+            undecided(self, other);
+            false
         })
     }
 }
 
 impl Eq for HashedAny {}
 
-/// Count of `__eq__` errors parked in the interpreter's error indicator, so
-/// an operation whose comparisons all succeeded skips the indicator lookup.
-/// Bumps from other threads only cost a redundant lookup.
-static EQ_ERRORS: AtomicUsize = AtomicUsize::new(0);
+/// Nesting depth to which [`is_quiet`] looks into tuples.
+const QUIET_DEPTH: u32 = 2;
 
-/// The error a comparison parked while `op` ran. `before` is `EQ_ERRORS` read
-/// before `op`.
-#[inline]
-fn parked_eq_error(py: Python, before: usize) -> Option<PyErr> {
-    if EQ_ERRORS.load(Ordering::Relaxed) == before {
-        return None;
-    }
-    fetch_parked_eq_error(py)
+/// `true` if hashing `ob`, or comparing it with another quiet object, runs no
+/// Python code: `ob` is a [plain scalar](is_plain_scalar), or an exact
+/// `tuple` of quiet objects nested at most `depth` deep.
+fn is_quiet(ob: &Bound<PyAny>, depth: u32) -> bool {
+    is_plain_scalar(ob)
+        || (depth > 0
+            && ob
+                .cast_exact::<PyTuple>()
+                .is_ok_and(|t| t.iter_borrowed().all(|item| is_quiet(&item, depth - 1))))
+}
+
+/// Count of key comparisons left undecided because deciding them would run
+/// Python code. Bumps from other threads cost only a needless slow path.
+static UNDECIDED: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// While [`candidates`] runs a lookup on this thread, both objects of
+    /// each comparison it leaves undecided.
+    static COLLECTING: RefCell<Option<Vec<*mut ffi::PyObject>>> = const { RefCell::new(None) };
 }
 
 #[cold]
-fn fetch_parked_eq_error(py: Python) -> Option<PyErr> {
-    PyErr::occurred(py).then(|| PyErr::fetch(py))
-}
-
-/// Run a table operation that compares keys, raising the first error a key's
-/// `__eq__` raised during it. `Eq` cannot fail, so a raising `__eq__` parks
-/// its error in the interpreter's error indicator and reads as unequal.
-#[inline]
-fn checked<R>(py: Python, op: impl FnOnce() -> R) -> PyResult<R> {
-    let before = EQ_ERRORS.load(Ordering::Relaxed);
-    let result = op();
-    parked_eq_error(py, before).map_or(Ok(result), Err)
-}
-
-/// Run a table operation whose keys are known to be pairwise distinct (a copy
-/// into a fresh table), where a raising `__eq__` correctly reads as unequal.
-/// `op` must call no Python API while an error may be parked.
-#[inline]
-fn assume_distinct<R>(py: Python, op: impl FnOnce() -> R) -> R {
-    let before = EQ_ERRORS.load(Ordering::Relaxed);
-    let result = op();
-    drop(parked_eq_error(py, before));
-    result
-}
-
-// A comparison that parks an error reads as unequal, but identity and the
-// str/int fast paths still match. So an insert can go ahead beside an equal
-// key, and a removal can still find its target. The helpers below undo either
-// while the error stays parked, which keeps `__eq__` from running, so looking
-// the key up again lands on exactly the entry the operation touched.
-
-#[cold]
-fn rollback_eq_error(py: Python, err: PyErr, undo: impl FnOnce()) -> PyErr {
-    err.restore(py);
-    undo();
-    PyErr::fetch(py)
-}
-
-/// Insert or replace a clone of `key`, changing nothing if comparing it
-/// raised. `key` is borrowed so its object outlives the undo lookup.
-#[inline]
-fn map_insert<P: TableBackend<HashedAny, Py<PyAny>>>(
-    inner: &mut HashMap<HashedAny, Py<PyAny>, P>,
-    key: &HashedAny,
-    value: Py<PyAny>,
-    py: Python,
-) -> PyResult<()> {
-    let before = EQ_ERRORS.load(Ordering::Relaxed);
-    let replaced = inner.insert(key.clone_with_py(py), value);
-    let Some(err) = parked_eq_error(py, before) else {
-        return Ok(());
-    };
-    Err(rollback_eq_error(py, err, || match replaced {
-        None => drop(inner.remove(key)),
-        Some(old) => {
-            if let Some(value) = inner.get_mut(key) {
-                *value = old;
-            }
-        }
-    }))
-}
-
-/// Remove `key`'s entry and return its value, changing nothing if comparing
-/// `key` raised.
-#[inline]
-fn map_remove<P: TableBackend<HashedAny, Py<PyAny>>>(
-    inner: &mut HashMap<HashedAny, Py<PyAny>, P>,
-    key: &HashedAny,
-    py: Python,
-) -> PyResult<Option<Py<PyAny>>> {
-    let before = EQ_ERRORS.load(Ordering::Relaxed);
-    let removed = inner.remove_entry(key);
-    let Some(err) = parked_eq_error(py, before) else {
-        return Ok(removed.map(|(_, value)| value));
-    };
-    if let Some((key, value)) = removed {
-        return Err(rollback_eq_error(py, err, || {
-            inner.insert(key, value);
-        }));
-    }
-    Err(err)
-}
-
-/// Insert a clone of `value` if absent; return whether it was inserted.
-/// Changes nothing if comparing `value` raised.
-#[inline]
-fn set_insert<P: TableBackend<HashedAny, ()>>(
-    inner: &mut HashSet<HashedAny, P>,
-    value: &HashedAny,
-    py: Python,
-) -> PyResult<bool> {
-    let before = EQ_ERRORS.load(Ordering::Relaxed);
-    let inserted = inner.insert(value.clone_with_py(py));
-    let Some(err) = parked_eq_error(py, before) else {
-        return Ok(inserted);
-    };
-    if inserted {
-        return Err(rollback_eq_error(py, err, || {
-            inner.remove(value);
-        }));
-    }
-    Err(err)
-}
-
-/// Remove `value`; return whether it was present. Changes nothing if
-/// comparing `value` raised.
-#[inline]
-fn set_remove<P: TableBackend<HashedAny, ()>>(
-    inner: &mut HashSet<HashedAny, P>,
-    value: &HashedAny,
-    py: Python,
-) -> PyResult<bool> {
-    let before = EQ_ERRORS.load(Ordering::Relaxed);
-    let removed = inner.take(value);
-    let Some(err) = parked_eq_error(py, before) else {
-        return Ok(removed.is_some());
-    };
-    if let Some(removed) = removed {
-        return Err(rollback_eq_error(py, err, || {
-            inner.insert(removed);
-        }));
-    }
-    Err(err)
-}
-
-// Backend-generic map operations. The per-backend `#[pyclass]` shims below
-// resolve the same-type fast path (`other.cast::<Self>()`) and pass the peer's
-// `inner` as `same_inner`; the logic lives here once, generic over the backend
-// table `P`.
-
-/// Clone every entry of `src` into `dst` under `py`.
-fn map_extend_cloned<P: TableBackend<HashedAny, Py<PyAny>>>(
-    dst: &mut HashMap<HashedAny, Py<PyAny>, P>,
-    src: &HashMap<HashedAny, Py<PyAny>, P>,
-    py: Python,
-) -> PyResult<()> {
-    for (k, v) in src {
-        map_insert(dst, k, v.clone_ref(py), py)?;
-    }
-    Ok(())
-}
-
-/// Clone every entry of `src` into the empty `dst`, where no comparison can
-/// fail.
-fn map_copy_into<P: TableBackend<HashedAny, Py<PyAny>>>(
-    dst: &mut HashMap<HashedAny, Py<PyAny>, P>,
-    src: &HashMap<HashedAny, Py<PyAny>, P>,
-    py: Python,
-) {
-    assume_distinct(py, || {
-        for (k, v) in src {
-            dst.insert(k.clone_with_py(py), v.clone_ref(py));
+fn undecided(a: &HashedAny, b: &HashedAny) {
+    UNDECIDED.fetch_add(1, Ordering::Relaxed);
+    COLLECTING.with_borrow_mut(|objs| {
+        if let Some(objs) = objs {
+            objs.extend([a.obj_ptr(), b.obj_ptr()]);
         }
     });
 }
 
-/// Apply `dict.update` semantics to `inner`: same-type peer (`same_inner`,
-/// honored regardless of `other`), then `PyDict`, `keys()` mapping, `(k, v)`
-/// iterable, and `kwargs`.
-fn map_update<P: TableBackend<HashedAny, Py<PyAny>>>(
-    inner: &mut HashMap<HashedAny, Py<PyAny>, P>,
+/// Whether a table operation left a comparison undecided: `begin` before it,
+/// `undecided` after. An undecided operation is undone and retried through
+/// [`resolve`], which runs those comparisons in Python.
+#[derive(Clone, Copy)]
+struct Quiet(usize);
+
+impl Quiet {
+    #[inline]
+    fn begin() -> Self {
+        Self(UNDECIDED.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    fn undecided(self) -> bool {
+        UNDECIDED.load(Ordering::Relaxed) != self.0
+    }
+}
+
+/// The stored keys a lookup of `probe` left undecided, in lookup order, then
+/// the key it matched. `lookup` runs the lookup on a borrowed table, which
+/// keeps every key it reaches alive until the references are taken here.
+fn candidates<'t>(
+    py: Python,
+    probe: &HashedAny,
+    lookup: impl FnOnce() -> Option<&'t HashedAny>,
+) -> Vec<Py<PyAny>> {
+    COLLECTING.set(Some(Vec::new()));
+    let matched = lookup();
+    let undecided = COLLECTING.take().unwrap_or_default();
+    let mut keys: Vec<Py<PyAny>> = Vec::new();
+    let stored = undecided.into_iter().filter(|&obj| obj != probe.obj_ptr());
+    for obj in stored.chain(matched.map(HashedAny::obj_ptr)) {
+        if keys.iter().all(|key| key.as_ptr() != obj) {
+            // SAFETY: `obj` is a key of the table `lookup` searched, which
+            // is still borrowed, so it is alive; the GIL is held.
+            keys.push(unsafe { Borrowed::from_ptr(py, obj) }.to_owned().unbind());
+        }
+    }
+    keys
+}
+
+/// A lookup key that matches only the stored key that is this very object,
+/// so finding it compares no keys.
+struct SameObject<'a>(&'a HashedAny);
+
+impl Hash for SameObject<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+impl Equivalent<HashedAny> for SameObject<'_> {
+    fn equivalent(&self, key: &HashedAny) -> bool {
+        key.obj_ptr() == self.0.obj_ptr()
+    }
+}
+
+/// The `HashedAny` tables behind the Python collections.
+trait StoredKey {
+    /// The stored key a lookup of `key` matches.
+    fn stored_key(&self, key: &HashedAny) -> Option<&HashedAny>;
+    /// Whether `key`'s very object is stored.
+    fn holds(&self, key: &HashedAny) -> bool;
+    fn len(&self) -> usize;
+    fn is_empty(&self) -> bool;
+}
+
+type MapTable<P> = HashMap<HashedAny, Py<PyAny>, P>;
+type SetTable<P> = HashSet<HashedAny, P>;
+
+impl<P: TableBackend<HashedAny, Py<PyAny>>> StoredKey for MapTable<P> {
+    fn stored_key(&self, key: &HashedAny) -> Option<&HashedAny> {
+        self.get_key_value(key).map(|(k, _)| k)
+    }
+
+    fn holds(&self, key: &HashedAny) -> bool {
+        self.contains_key(&SameObject(key))
+    }
+
+    fn len(&self) -> usize {
+        self.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.is_empty()
+    }
+}
+
+impl<P: TableBackend<HashedAny, ()>> StoredKey for SetTable<P> {
+    fn stored_key(&self, key: &HashedAny) -> Option<&HashedAny> {
+        self.get(key)
+    }
+
+    fn holds(&self, key: &HashedAny) -> bool {
+        self.contains(&SameObject(key))
+    }
+
+    fn len(&self) -> usize {
+        self.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.is_empty()
+    }
+}
+
+/// A map pyclass whose key set and values are both versioned.
+trait VersionedMap: Keyed {
+    /// Changes whenever a key is added or removed or a value replaced.
+    fn version(&self) -> (u64, u64);
+}
+
+/// A Python collection's state: its table and the generation counter that
+/// changes with its key set. Implemented by [`define_pyclass_state!`].
+trait Keyed {
+    type Table: StoredKey;
+    fn table(&self) -> &Self::Table;
+    fn table_mut(&mut self) -> &mut Self::Table;
+    fn generation(&self) -> u64;
+    /// Invalidate active iterator snapshots. Call after every change to the
+    /// key set.
+    fn bump(&mut self);
+}
+
+/// Read access to the collection an operation works on, for an operation
+/// that may run Python code between table accesses.
+trait Read {
+    type Coll: Keyed;
+    fn read<R>(&mut self, f: impl FnOnce(&Self::Coll) -> R) -> PyResult<R>;
+    /// Give up any borrow before running Python code, which may touch the
+    /// collection.
+    fn release(&mut self);
+}
+
+/// [`Read`] plus write access.
+trait Write: Read {
+    fn write<R>(&mut self, f: impl FnOnce(&mut Self::Coll) -> R) -> PyResult<R>;
+}
+
+/// Shared access to a Python collection, borrowed on first use and held
+/// until [`Read::release`] or drop.
+struct Reader<'a, 'py, C: PyClass> {
+    obj: &'a Bound<'py, C>,
+    guard: Option<PyRef<'py, C>>,
+}
+
+impl<'a, 'py, C: PyClass> Reader<'a, 'py, C> {
+    fn new(obj: &'a Bound<'py, C>) -> Self {
+        Self { obj, guard: None }
+    }
+}
+
+impl<C: PyClass + Keyed> Read for Reader<'_, '_, C> {
+    type Coll = C;
+
+    #[inline]
+    fn read<R>(&mut self, f: impl FnOnce(&C) -> R) -> PyResult<R> {
+        if self.guard.is_none() {
+            self.guard = Some(self.obj.try_borrow()?);
+        }
+        Ok(f(self.guard.as_ref().expect("borrowed above")))
+    }
+
+    #[inline]
+    fn release(&mut self) {
+        self.guard = None;
+    }
+}
+
+/// Exclusive access to a Python collection, borrowed on first use and held
+/// until [`Read::release`] or drop.
+struct Writer<'a, 'py, C: PyClass<Frozen = False>> {
+    obj: &'a Bound<'py, C>,
+    guard: Option<PyRefMut<'py, C>>,
+}
+
+impl<'a, 'py, C: PyClass<Frozen = False>> Writer<'a, 'py, C> {
+    fn new(obj: &'a Bound<'py, C>) -> Self {
+        Self { obj, guard: None }
+    }
+
+    #[inline]
+    fn guard(&mut self) -> PyResult<&mut PyRefMut<'py, C>> {
+        if self.guard.is_none() {
+            self.guard = Some(self.obj.try_borrow_mut()?);
+        }
+        Ok(self.guard.as_mut().expect("borrowed above"))
+    }
+}
+
+impl<C: PyClass<Frozen = False> + Keyed> Read for Writer<'_, '_, C> {
+    type Coll = C;
+
+    #[inline]
+    fn read<R>(&mut self, f: impl FnOnce(&C) -> R) -> PyResult<R> {
+        Ok(f(self.guard()?))
+    }
+
+    #[inline]
+    fn release(&mut self) {
+        self.guard = None;
+    }
+}
+
+impl<C: PyClass<Frozen = False> + Keyed> Write for Writer<'_, '_, C> {
+    #[inline]
+    fn write<R>(&mut self, f: impl FnOnce(&mut C) -> R) -> PyResult<R> {
+        Ok(f(self.guard()?))
+    }
+}
+
+/// Access to a collection no Python code can reach, such as one being built
+/// for a result.
+struct Private<'a, C>(&'a mut C);
+
+impl<C: Keyed> Read for Private<'_, C> {
+    type Coll = C;
+
+    #[inline]
+    fn read<R>(&mut self, f: impl FnOnce(&C) -> R) -> PyResult<R> {
+        Ok(f(self.0))
+    }
+
+    #[inline]
+    fn release(&mut self) {}
+}
+
+impl<C: Keyed> Write for Private<'_, C> {
+    #[inline]
+    fn write<R>(&mut self, f: impl FnOnce(&mut C) -> R) -> PyResult<R> {
+        Ok(f(self.0))
+    }
+}
+
+/// Hash `ob` for an operation on the collection behind `acc`, giving up its
+/// borrow first unless hashing `ob` runs no Python code.
+#[inline]
+fn probe_key<'a>(acc: &mut impl Read, ob: &'a Bound<PyAny>) -> PyResult<ProbeKey<'a>> {
+    // `str` and `int` keys are the common case; skip the full type scan.
+    let common = matches!(HashedAny::detect_kind(ob), HashKind::Str | HashKind::Int);
+    if !common && !is_quiet(ob, QUIET_DEPTH) {
+        acc.release();
+    }
+    ProbeKey::from_bound(ob)
+}
+
+/// The key of the collection behind `acc` equal to `probe`, found as `dict`
+/// finds it: each stored key a lookup of `probe` compares, in lookup order,
+/// by identity and then `stored == probe`. Those comparisons run with no
+/// borrow held. The search restarts from the beginning when a comparison
+/// removes the key it compared; keys a comparison adds are compared after
+/// the rest, so a key added equal to `probe` is still found. Unlike `dict`,
+/// a comparison that only rebuilds the table does not restart the search.
+#[cold]
+fn resolve<A: Read>(acc: &mut A, probe: &HashedAny, py: Python) -> PyResult<Option<HashedAny>> {
+    resolve_with(acc, probe, py, false)
+}
+
+/// [`resolve`], except that with `equal_wins` a key found equal is the
+/// answer even if its comparison removed it, as `set.add` decides.
+#[cold]
+fn resolve_with<A: Read>(
+    acc: &mut A,
+    probe: &HashedAny,
+    py: Python,
+    equal_wins: bool,
+) -> PyResult<Option<HashedAny>> {
+    // Keys found unequal since the last restart, held so no new key reuses
+    // their address.
+    let mut unequal: Vec<Bound<PyAny>> = Vec::new();
+    'search: loop {
+        let stored = acc.read(|c| candidates(py, probe, || c.table().stored_key(probe)))?;
+        acc.release();
+        let fresh: Vec<Py<PyAny>> = stored
+            .into_iter()
+            .filter(|key| unequal.iter().all(|seen| seen.as_ptr() != key.as_ptr()))
+            .collect();
+        if fresh.is_empty() {
+            return Ok(None);
+        }
+        for key in fresh {
+            let equal = same_or_equal(key.bind(py), &probe.obj_borrowed(py))?;
+            // A candidate has `probe`'s hash: only equal hashes are compared.
+            let key = HashedAny::with_hash(key.into_bound(py), probe.hash);
+            if equal && equal_wins {
+                return Ok(Some(key));
+            }
+            let held = acc.read(|c| c.table().holds(&key))?;
+            acc.release();
+            if !held {
+                unequal.clear();
+                continue 'search;
+            }
+            if equal {
+                return Ok(Some(key));
+            }
+            unequal.push(key.obj_borrowed(py).to_owned());
+        }
+    }
+}
+
+/// Run `op` with the stored key [`resolve`] finds for `probe`, searching
+/// again if that key is gone by the time `op` runs.
+#[cold]
+fn read_resolved<A: Read, R>(
+    acc: &mut A,
+    probe: &HashedAny,
+    py: Python,
+    mut op: impl FnMut(&A::Coll, Option<&HashedAny>) -> R,
+) -> PyResult<R> {
+    loop {
+        let found = resolve(acc, probe, py)?;
+        let done = acc.read(|c| match &found {
+            Some(key) if !c.table().holds(key) => None,
+            found => Some(op(c, found.as_ref())),
+        })?;
+        if let Some(done) = done {
+            return Ok(done);
+        }
+    }
+}
+
+/// [`read_resolved`] for an `op` that changes the collection.
+#[cold]
+fn write_resolved<A: Write, R>(
+    acc: &mut A,
+    probe: &HashedAny,
+    py: Python,
+    mut op: impl FnMut(&mut A::Coll, Option<&HashedAny>) -> R,
+) -> PyResult<R> {
+    loop {
+        let found = resolve(acc, probe, py)?;
+        let done = acc.write(|c| match &found {
+            Some(key) if !c.table().holds(key) => None,
+            found => Some(op(c, found.as_ref())),
+        })?;
+        if let Some(done) = done {
+            return Ok(done);
+        }
+    }
+}
+
+/// Apply `settle` to each of `items` until one returns `false`, which means
+/// it left a comparison undecided and changed nothing; return that item and
+/// the rest, owned by `own`, for the caller to finish with no borrow held.
+fn settle_prefix<T, O>(
+    mut items: impl Iterator<Item = T>,
+    mut settle: impl FnMut(&T) -> bool,
+    own: impl FnMut(T) -> O,
+) -> Vec<O> {
+    while let Some(item) = items.next() {
+        if !settle(&item) {
+            return iter::once(item).chain(items).map(own).collect();
+        }
+    }
+    Vec::new()
+}
+
+// Single-key map operations, as `dict` performs them. Each first runs on the
+// table without running Python code; if that leaves a comparison undecided it
+// changes nothing, and the operation runs again through `resolve`.
+
+/// Whether the map behind `acc` holds `key`.
+fn map_contains<P, A>(acc: &mut A, key: &HashedAny, py: Python) -> PyResult<bool>
+where
+    P: TableBackend<HashedAny, Py<PyAny>>,
+    A: Read<Coll: Keyed<Table = MapTable<P>>>,
+{
+    let quiet = Quiet::begin();
+    let found = acc.read(|m| m.table().contains_key(key))?;
+    if !quiet.undecided() {
+        return Ok(found);
+    }
+    Ok(resolve(acc, key, py)?.is_some())
+}
+
+/// The value the map behind `acc` holds for `key`.
+fn map_get<P, A>(acc: &mut A, key: &HashedAny, py: Python) -> PyResult<Option<Py<PyAny>>>
+where
+    P: TableBackend<HashedAny, Py<PyAny>>,
+    A: Read<Coll: Keyed<Table = MapTable<P>>>,
+{
+    let quiet = Quiet::begin();
+    let found = acc.read(|m| m.table().get(key).map(|v| v.clone_ref(py)))?;
+    if !quiet.undecided() {
+        return Ok(found);
+    }
+    read_resolved(acc, key, py, |m, stored| {
+        m.table().get(&SameObject(stored?)).map(|v| v.clone_ref(py))
+    })
+}
+
+/// [`map_insert`] without running Python code; `None` if that would.
+#[inline]
+fn map_insert_quiet<P, M>(m: &mut M, key: &HashedAny, value: &Bound<PyAny>) -> Option<bool>
+where
+    P: TableBackend<HashedAny, Py<PyAny>>,
+    M: Keyed<Table = MapTable<P>>,
+{
+    let quiet = Quiet::begin();
+    let replaced = m
+        .table_mut()
+        .insert(key.clone_with_py(value.py()), value.clone().unbind());
+    if quiet.undecided() {
+        undo_insert(m.table_mut(), key, replaced);
+        return None;
+    }
+    let new = replaced.is_none();
+    if new {
+        m.bump();
+    }
+    Some(new)
+}
+
+/// Undo an insert of `key` that left a comparison undecided: remove the entry
+/// it added, or restore the value it replaced. Looking `key` up repeats the
+/// insert's comparisons, which run no Python code, so it reaches the entry the
+/// insert replaced.
+#[cold]
+fn undo_insert<P: TableBackend<HashedAny, Py<PyAny>>>(
+    table: &mut MapTable<P>,
+    key: &HashedAny,
+    replaced: Option<Py<PyAny>>,
+) {
+    match replaced {
+        None => drop(table.remove(&SameObject(key))),
+        Some(old) => {
+            if let Some(value) = table.get_mut(key) {
+                *value = old;
+            }
+        }
+    }
+}
+
+/// Map `key` to `value` in the map behind `acc`: replace the value of the
+/// stored key equal to `key`, else insert a clone of `key`. Returns whether
+/// the key was new.
+fn map_insert<P, A>(acc: &mut A, key: &HashedAny, value: &Bound<PyAny>) -> PyResult<bool>
+where
+    P: TableBackend<HashedAny, Py<PyAny>>,
+    A: Write<Coll: Keyed<Table = MapTable<P>>>,
+{
+    if let Some(new) = acc.write(|m| map_insert_quiet(m, key, value))? {
+        return Ok(new);
+    }
+    let py = value.py();
+    write_resolved(acc, key, py, |m, stored| {
+        if let Some(stored) = stored {
+            if let Some(slot) = m.table_mut().get_mut(&SameObject(stored)) {
+                *slot = value.clone().unbind();
+            }
+            return false;
+        }
+        // The stored keys the insert compares were found unequal to `key`.
+        m.table_mut()
+            .insert(key.clone_with_py(py), value.clone().unbind());
+        m.bump();
+        true
+    })
+}
+
+/// Remove `key`'s entry from the map behind `acc` and return its value.
+fn map_remove<P, A>(acc: &mut A, key: &HashedAny, py: Python) -> PyResult<Option<Py<PyAny>>>
+where
+    P: TableBackend<HashedAny, Py<PyAny>>,
+    A: Write<Coll: Keyed<Table = MapTable<P>>>,
+{
+    let quiet = acc.write(|m| {
+        let quiet = Quiet::begin();
+        let removed = m
+            .table_mut()
+            .remove_entry_confirmed(key, || !quiet.undecided())
+            .ok()?;
+        if removed.is_some() {
+            m.bump();
+        }
+        Some(removed.map(|(_, value)| value))
+    })?;
+    if let Some(removed) = quiet {
+        return Ok(removed);
+    }
+    write_resolved(acc, key, py, |m, stored| {
+        let (_, value) = m.table_mut().remove_entry(&SameObject(stored?))?;
+        m.bump();
+        Some(value)
+    })
+}
+
+/// `key`'s value in the map behind `acc`, first inserting `key` with
+/// `default` if absent.
+fn map_setdefault<P, A>(acc: &mut A, key: &HashedAny, default: &Bound<PyAny>) -> PyResult<Py<PyAny>>
+where
+    P: TableBackend<HashedAny, Py<PyAny>>,
+    A: Write<Coll: Keyed<Table = MapTable<P>>>,
+{
+    let py = default.py();
+    let insert = |m: &mut A::Coll| {
+        m.table_mut()
+            .insert(key.clone_with_py(py), default.clone().unbind());
+        m.bump();
+        default.clone().unbind()
+    };
+    let quiet = acc.write(|m| {
+        let quiet = Quiet::begin();
+        let current = m.table().get(key).map(|v| v.clone_ref(py));
+        if quiet.undecided() {
+            return None;
+        }
+        Some(current.unwrap_or_else(|| insert(m)))
+    })?;
+    if let Some(value) = quiet {
+        return Ok(value);
+    }
+    write_resolved(acc, key, py, |m, stored| {
+        match stored.and_then(|stored| m.table().get(&SameObject(stored))) {
+            Some(value) => value.clone_ref(py),
+            None => insert(m),
+        }
+    })
+}
+
+// Single-key set operations, structured like the map operations above.
+
+/// Whether the set behind `acc` holds `value`.
+fn set_contains<P, A>(acc: &mut A, value: &HashedAny, py: Python) -> PyResult<bool>
+where
+    P: TableBackend<HashedAny, ()>,
+    A: Read<Coll: Keyed<Table = SetTable<P>>>,
+{
+    let quiet = Quiet::begin();
+    let found = acc.read(|s| s.table().contains(value))?;
+    if !quiet.undecided() {
+        return Ok(found);
+    }
+    Ok(resolve(acc, value, py)?.is_some())
+}
+
+/// [`set_add`] without running Python code; `None` if that would.
+#[inline]
+fn set_add_quiet<P, S>(s: &mut S, value: &HashedAny, py: Python) -> Option<bool>
+where
+    P: TableBackend<HashedAny, ()>,
+    S: Keyed<Table = SetTable<P>>,
+{
+    let quiet = Quiet::begin();
+    let inserted = s.table_mut().insert(value.clone_with_py(py));
+    if quiet.undecided() {
+        if inserted {
+            s.table_mut().remove(&SameObject(value));
+        }
+        return None;
+    }
+    if inserted {
+        s.bump();
+    }
+    Some(inserted)
+}
+
+/// Insert a clone of `value` into the set behind `acc` unless it holds an
+/// equal element; return whether it was inserted.
+fn set_add<P, A>(acc: &mut A, value: &HashedAny, py: Python) -> PyResult<bool>
+where
+    P: TableBackend<HashedAny, ()>,
+    A: Write<Coll: Keyed<Table = SetTable<P>>>,
+{
+    if let Some(inserted) = acc.write(|s| set_add_quiet(s, value, py))? {
+        return Ok(inserted);
+    }
+    if resolve_with(acc, value, py, true)?.is_some() {
+        return Ok(false);
+    }
+    acc.write(|s| {
+        s.table_mut().insert(value.clone_with_py(py));
+        s.bump();
+        true
+    })
+}
+
+/// [`set_discard`] without running Python code; `None` if that would.
+#[inline]
+fn set_discard_quiet<P, S>(s: &mut S, value: &HashedAny) -> Option<bool>
+where
+    P: TableBackend<HashedAny, ()>,
+    S: Keyed<Table = SetTable<P>>,
+{
+    let quiet = Quiet::begin();
+    let removed = s
+        .table_mut()
+        .take_confirmed(value, || !quiet.undecided())
+        .ok()?
+        .is_some();
+    if removed {
+        s.bump();
+    }
+    Some(removed)
+}
+
+/// Remove the element equal to `value` from the set behind `acc`; return
+/// whether there was one.
+fn set_discard<P, A>(acc: &mut A, value: &HashedAny, py: Python) -> PyResult<bool>
+where
+    P: TableBackend<HashedAny, ()>,
+    A: Write<Coll: Keyed<Table = SetTable<P>>>,
+{
+    if let Some(removed) = acc.write(|s| set_discard_quiet(s, value))? {
+        return Ok(removed);
+    }
+    write_resolved(acc, value, py, |s, stored| {
+        let removed =
+            stored.is_some_and(|stored| s.table_mut().take(&SameObject(stored)).is_some());
+        if removed {
+            s.bump();
+        }
+        removed
+    })
+}
+
+// Backend-generic map operations, over any `Write` access to a map.
+
+/// Clone every entry of `src` into the empty `dst`. Its keys are distinct,
+/// so comparisons left undecided read correctly as unequal.
+fn map_copy_into<P: TableBackend<HashedAny, Py<PyAny>>>(
+    dst: &mut MapTable<P>,
+    src: &MapTable<P>,
+    py: Python,
+) {
+    for (k, v) in src {
+        dst.insert(k.clone_with_py(py), v.clone_ref(py));
+    }
+}
+
+/// Insert every entry of the map `peer` into the map behind `acc`, which must
+/// not be `peer`.
+fn map_merge<P, A>(acc: &mut A, peer: &Bound<A::Coll>, py: Python) -> PyResult<()>
+where
+    P: TableBackend<HashedAny, Py<PyAny>>,
+    A: Write<Coll: Keyed<Table = MapTable<P>> + PyClass>,
+{
+    let rest = {
+        let peer = peer.try_borrow()?;
+        let src = peer.table();
+        acc.write(|m| {
+            if m.table().is_empty() {
+                map_copy_into(m.table_mut(), src, py);
+                if !src.is_empty() {
+                    m.bump();
+                }
+                return Vec::new();
+            }
+            m.table_mut().reserve(src.len());
+            settle_prefix(
+                src.iter(),
+                |(k, v)| map_insert_quiet(m, k, v.bind(py)).is_some(),
+                |(k, v)| (k.clone_with_py(py), v.clone_ref(py)),
+            )
+        })?
+    };
+    for (k, v) in rest {
+        map_insert(acc, &k, v.bind(py))?;
+    }
+    Ok(())
+}
+
+/// Copies keys that are already distinct, such as a `dict`'s, into an empty
+/// collection without comparing them. That holds only while the collection
+/// has no keys but the copied ones; once Python code has changed it, each
+/// key must go through the full insert instead.
+struct DistinctCopy(Option<u64>);
+
+impl DistinctCopy {
+    /// Start a copy into `c`, which takes the fast path only while empty.
+    fn start<C: Keyed>(c: &C) -> Self {
+        Self(c.table().is_empty().then(|| c.generation()))
+    }
+
+    /// Copy one key into `c` with `insert` and return `true`, or return
+    /// `false` if `c` has changed since and the key needs a full insert.
+    fn insert<C: Keyed>(&mut self, c: &mut C, insert: impl FnOnce(&mut C::Table)) -> bool {
+        if self.0 != Some(c.generation()) {
+            self.0 = None;
+            return false;
+        }
+        insert(c.table_mut());
+        c.bump();
+        self.0 = Some(c.generation());
+        true
+    }
+}
+
+/// Insert `k: v` into the map behind `acc`, hashing `k` first.
+fn map_put<P, A>(acc: &mut A, k: &Bound<PyAny>, v: &Bound<PyAny>) -> PyResult<()>
+where
+    P: TableBackend<HashedAny, Py<PyAny>>,
+    A: Write<Coll: Keyed<Table = MapTable<P>>>,
+{
+    let key = probe_key(acc, k)?;
+    map_insert(acc, key.as_key(), v).map(drop)
+}
+
+/// Insert every entry of `dict` into the map behind `acc`. Like
+/// `dict.update`, raises if a comparison changes `dict`'s size.
+fn map_put_dict<P, A>(acc: &mut A, dict: &Bound<PyDict>) -> PyResult<()>
+where
+    P: TableBackend<HashedAny, Py<PyAny>>,
+    A: Write<Coll: Keyed<Table = MapTable<P>>>,
+{
+    let len = dict.len();
+    let mut copy = acc.write(|m| {
+        m.table_mut().reserve(len);
+        DistinctCopy::start(m)
+    })?;
+    let mut pos = 0;
+    while let Some((k, v)) = dict_next(dict, &mut pos) {
+        let key = probe_key(acc, &k)?;
+        let copied = acc.write(|m| {
+            copy.insert(m, |table| {
+                table.insert(key.as_key().clone_with_py(v.py()), v.clone().unbind());
+            })
+        })?;
+        if !copied {
+            map_insert(acc, key.as_key(), &v)?;
+        }
+        if dict.len() != len {
+            return Err(PyRuntimeError::new_err("dict mutated during update"));
+        }
+    }
+    Ok(())
+}
+
+/// Apply `dict.update` semantics to the map behind `acc`: a map of its own
+/// type, then `PyDict`, `keys()` mapping, `(k, v)` iterable, and `kwargs`.
+/// `other` must not be the map itself.
+fn map_update<P, A>(
+    acc: &mut A,
     other: Option<&Bound<PyAny>>,
     kwargs: Option<&Bound<PyDict>>,
     py: Python,
-    same_inner: Option<&HashMap<HashedAny, Py<PyAny>, P>>,
-) -> PyResult<()> {
-    if let Some(peer) = same_inner {
-        inner.reserve(peer.len());
-        if inner.is_empty() {
-            map_copy_into(inner, peer, py);
-        } else {
-            map_extend_cloned(inner, peer, py)?;
-        }
-    } else if let Some(other) = other {
-        if let Ok(dict) = other.cast::<PyDict>() {
-            inner.reserve(dict.len());
-            if inner.is_empty() {
-                // A dict's keys are already distinct.
-                for (k, v) in dict.iter() {
-                    let key = HashedAny::from_bound(&k)?;
-                    assume_distinct(py, || inner.insert(key, v.unbind()));
-                }
-            } else {
-                for (k, v) in dict.iter() {
-                    let key = ProbeKey::from_bound(&k)?;
-                    map_insert(inner, key.as_key(), v.unbind(), py)?;
-                }
-            }
+) -> PyResult<()>
+where
+    P: TableBackend<HashedAny, Py<PyAny>>,
+    A: Write<Coll: Keyed<Table = MapTable<P>> + PyClass>,
+{
+    if let Some(other) = other {
+        if let Ok(peer) = other.cast::<A::Coll>() {
+            map_merge(acc, peer, py)?;
+        } else if let Ok(dict) = other.cast::<PyDict>() {
+            map_put_dict(acc, dict)?;
         } else if other.hasattr("keys")? {
             if let Ok(hint) = other.len() {
-                inner.reserve(hint);
+                acc.write(|m| m.table_mut().reserve(hint))?;
             }
-            let keys = other.call_method0("keys")?;
-            for k in keys.try_iter()? {
+            acc.release();
+            for k in other.call_method0("keys")?.try_iter()? {
                 let k = k?;
                 let v = other.get_item(&k)?;
-                let key = ProbeKey::from_bound(&k)?;
-                map_insert(inner, key.as_key(), v.unbind(), py)?;
+                map_put(acc, &k, &v)?;
+                acc.release();
             }
         } else {
             if let Ok(hint) = other.len() {
-                inner.reserve(hint);
+                acc.write(|m| m.table_mut().reserve(hint))?;
             }
             for item in other.try_iter()? {
                 let item = item?;
+                if !item.is_exact_instance_of::<PyTuple>() {
+                    acc.release();
+                }
                 let len = item.len().map_err(|_| {
                     PyValueError::new_err("update sequence elements must be 2-tuples")
                 })?;
@@ -512,19 +1089,12 @@ fn map_update<P: TableBackend<HashedAny, Py<PyAny>>>(
                         "update sequence elements must be 2-tuples",
                     ));
                 }
-                let k = item.get_item(0)?;
-                let v = item.get_item(1)?;
-                let key = ProbeKey::from_bound(&k)?;
-                map_insert(inner, key.as_key(), v.unbind(), py)?;
+                map_put(acc, &item.get_item(0)?, &item.get_item(1)?)?;
             }
         }
     }
     if let Some(kwargs) = kwargs {
-        inner.reserve(kwargs.len());
-        for (k, v) in kwargs.iter() {
-            let key = ProbeKey::from_bound(&k)?;
-            map_insert(inner, key.as_key(), v.unbind(), py)?;
-        }
+        map_put_dict(acc, kwargs)?;
     }
     Ok(())
 }
@@ -533,18 +1103,17 @@ fn map_update<P: TableBackend<HashedAny, Py<PyAny>>>(
 /// or any `keys()` mapping: equal lengths, then each entry's current value
 /// against `other`'s value for its key, identity first. A key lookup in
 /// `other` or a value comparison that may run Python code runs after `map`'s
-/// borrow is released, so it may read or change either side; a key `__eq__`
-/// reached only through a hash collision still runs under the borrow.
-fn map_eq<'py, M: pyo3::PyClass, P: TableBackend<HashedAny, Py<PyAny>>>(
-    map: &Bound<'py, M>,
-    inner: fn(&M) -> &HashMap<HashedAny, Py<PyAny>, P>,
-    other: &Bound<'py, PyAny>,
-) -> PyResult<bool> {
+/// borrow is released, so it may read or change either side.
+fn map_eq<'py, M, P>(map: &Bound<'py, M>, other: &Bound<'py, PyAny>) -> PyResult<bool>
+where
+    M: PyClass + VersionedMap<Table = MapTable<P>>,
+    P: TableBackend<HashedAny, Py<PyAny>>,
+{
     let py = map.py();
     let peer = other.cast::<M>().ok();
     let dict = other.cast::<PyDict>().ok();
     let other_len = if let Some(peer) = peer {
-        inner(&*peer.try_borrow()?).len()
+        peer.try_borrow()?.table().len()
     } else if let Some(dict) = dict {
         dict.len()
     } else if other.hasattr("keys").unwrap_or(false)
@@ -556,8 +1125,7 @@ fn map_eq<'py, M: pyo3::PyClass, P: TableBackend<HashedAny, Py<PyAny>>>(
     };
     let lookup = |key: &HashedAny| -> PyResult<Option<Bound<'py, PyAny>>> {
         if let Some(peer) = peer {
-            let peer = peer.try_borrow()?;
-            return Ok(checked(py, || inner(&*peer).get(key))?.map(|v| v.bind(py).clone()));
+            return Ok(map_get(&mut Reader::new(peer), key, py)?.map(|v| v.into_bound(py)));
         }
         if let Some(dict) = dict {
             return dict_item(dict, key);
@@ -568,54 +1136,234 @@ fn map_eq<'py, M: pyo3::PyClass, P: TableBackend<HashedAny, Py<PyAny>>>(
             Err(err) => Err(err),
         }
     };
-    let deferred = {
+    // With only plain keys in the `dict`, looking an exact `str` or `int` up
+    // in it runs no Python code; otherwise a colliding key's `__eq__` could
+    // run, so the entries are compared from a snapshot once the borrow ends.
+    if map.try_borrow()?.table().len() != other_len {
+        return Ok(false);
+    }
+    let snapshot_dict = dict.filter(|dict| !dict_keys_plain(dict));
+    let (snapshot, version, deferred) = {
         let m = map.try_borrow()?;
-        let entries = inner(&*m);
+        let entries = m.table();
         if entries.len() != other_len {
             return Ok(false);
         }
-        let peer_ref = peer.map(Bound::try_borrow).transpose()?;
-        let mut deferred = Vec::new();
-        for (k, v) in entries {
-            // Looking a key up in a table by its cached hash, or an exact
-            // `str` or `int` up in a `dict`, runs no Python code unless
-            // `other` holds a different key of equal hash.
-            let settled = if let Some(peer) = &peer_ref {
-                match checked(py, || inner(peer).get(k))? {
-                    Some(ov) => quiet_eq(v.bind(py), ov.bind(py))?,
-                    None => return Ok(false),
-                }
-            } else if let Some(dict) = dict
-                && k.kind() != HashKind::Other
-            {
-                match dict_item(dict, k)? {
-                    Some(ov) => quiet_eq(v.bind(py), &ov)?,
-                    None => return Ok(false),
-                }
-            } else {
-                None
+        if snapshot_dict.is_some() {
+            let snapshot: Vec<_> = entries
+                .iter()
+                .map(|(k, v)| (k.clone_with_py(py), v.clone_ref(py)))
+                .collect();
+            (snapshot, m.version(), Vec::new())
+        } else {
+            let Some(deferred) = map_eq_settle(entries, peer, dict, py)? else {
+                return Ok(false);
             };
-            match settled {
-                Some(true) => {}
-                Some(false) => return Ok(false),
-                None => deferred.push(k.clone_with_py(py)),
-            }
+            (Vec::new(), (0, 0), deferred)
         }
-        deferred
     };
-    for k in deferred {
-        let value = {
-            let m = map.try_borrow()?;
-            checked(py, || inner(&*m).get(&k))?.map(|v| v.clone_ref(py))
+    map_eq_rest(map, snapshot_dict, snapshot, version, deferred, lookup)
+}
+
+/// The entries of `map` whose comparison with `peer` or `dict` needs no
+/// Python code, settled with the map borrowed: `None` if one differs, else
+/// the keys left to compare.
+fn map_eq_settle<M, P>(
+    entries: &MapTable<P>,
+    peer: Option<&Bound<M>>,
+    dict: Option<&Bound<PyDict>>,
+    py: Python,
+) -> PyResult<Option<Vec<HashedAny>>>
+where
+    M: PyClass + Keyed<Table = MapTable<P>>,
+    P: TableBackend<HashedAny, Py<PyAny>>,
+{
+    let peer_ref = peer.map(Bound::try_borrow).transpose()?;
+    let mut deferred = Vec::new();
+    for (k, v) in entries {
+        // Looking a key up in a table by its cached hash runs no Python
+        // code unless `other` holds a different key of equal hash.
+        let settled = if let Some(peer) = &peer_ref {
+            let quiet = Quiet::begin();
+            let found = peer.table().get(k);
+            if quiet.undecided() {
+                None
+            } else {
+                match found {
+                    Some(ov) => quiet_eq(v.bind(py), ov.bind(py))?,
+                    None => return Ok(None),
+                }
+            }
+        } else if let Some(dict) = dict
+            && k.kind() != HashKind::Other
+        {
+            match dict_item(dict, k)? {
+                Some(ov) => quiet_eq(v.bind(py), &ov)?,
+                None => return Ok(None),
+            }
+        } else {
+            None
         };
-        // Like `dict`, skip an entry an earlier comparison removed.
-        let Some(value) = value else { continue };
-        match lookup(&k)? {
-            Some(ov) if same_or_equal(value.bind(py), &ov)? => {}
-            _ => return Ok(false),
+        match settled {
+            Some(true) => {}
+            Some(false) => return Ok(None),
+            None => deferred.push(k.clone_with_py(py)),
         }
     }
-    Ok(true)
+    Ok(Some(deferred))
+}
+
+/// The comparisons of [`map_eq`] that may run Python code, with no borrow
+/// held: the `snapshot` against `snapshot_dict`, then the `deferred` keys
+/// and any key a comparison adds.
+fn map_eq_rest<'py, M, P>(
+    map: &Bound<'py, M>,
+    snapshot_dict: Option<&Bound<'py, PyDict>>,
+    snapshot: Vec<(HashedAny, Py<PyAny>)>,
+    version: (u64, u64),
+    mut deferred: Vec<HashedAny>,
+    lookup: impl Fn(&HashedAny) -> PyResult<Option<Bound<'py, PyAny>>>,
+) -> PyResult<bool>
+where
+    M: PyClass + VersionedMap<Table = MapTable<P>>,
+    P: TableBackend<HashedAny, Py<PyAny>>,
+{
+    let py = map.py();
+    let mut changed = false;
+    if let Some(dict) = snapshot_dict {
+        let Some(rest) = map_eq_snapshot(map, dict, &snapshot, version)? else {
+            return Ok(false);
+        };
+        changed = map.try_borrow()?.version() != version;
+        deferred.extend(rest);
+    }
+    if deferred.is_empty() && !changed {
+        return Ok(true);
+    }
+    // Like `dict`, which walks its live entries, also check each key a
+    // comparison adds, and skip each one it removes. `seen` starts from the
+    // keys as of the borrow and holds each key, so no new key can reuse a
+    // seen key's address.
+    let seen = if snapshot_dict.is_some() {
+        snapshot
+            .into_iter()
+            .map(|(k, _)| (k.obj_ptr(), k))
+            .collect()
+    } else {
+        map.try_borrow()?
+            .table()
+            .keys()
+            .map(|k| (k.obj_ptr(), k.clone_with_py(py)))
+            .collect()
+    };
+    map_eq_live(map, deferred, seen, lookup)
+}
+
+/// Compare `map`'s entries as of `snapshot` with `dict` while `map` stays at
+/// `version`. `None` if one differs, else the keys left when `map` changed.
+fn map_eq_snapshot<M: PyClass + VersionedMap>(
+    map: &Bound<M>,
+    dict: &Bound<PyDict>,
+    snapshot: &[(HashedAny, Py<PyAny>)],
+    version: (u64, u64),
+) -> PyResult<Option<Vec<HashedAny>>> {
+    let py = map.py();
+    for (i, (k, v)) in snapshot.iter().enumerate() {
+        if map.try_borrow()?.version() != version {
+            return Ok(Some(
+                snapshot[i..]
+                    .iter()
+                    .map(|(k, _)| k.clone_with_py(py))
+                    .collect(),
+            ));
+        }
+        match dict_item(dict, k)? {
+            Some(ov) if same_or_equal(v.bind(py), &ov)? => {}
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(Vec::new()))
+}
+
+/// The rest of [`map_eq`]: each of the `pending` keys still in `map`, then
+/// each key a comparison adds, compared with its value under `lookup`. `seen`
+/// holds every key already handled.
+fn map_eq_live<'py, M, P>(
+    map: &Bound<'py, M>,
+    mut pending: Vec<HashedAny>,
+    mut seen: std::collections::HashMap<*mut ffi::PyObject, HashedAny>,
+    lookup: impl Fn(&HashedAny) -> PyResult<Option<Bound<'py, PyAny>>>,
+) -> PyResult<bool>
+where
+    M: PyClass + VersionedMap<Table = MapTable<P>>,
+    P: TableBackend<HashedAny, Py<PyAny>>,
+{
+    let py = map.py();
+    loop {
+        for k in pending {
+            let value = map
+                .try_borrow()?
+                .table()
+                .get(&SameObject(&k))
+                .map(|v| v.clone_ref(py));
+            let Some(value) = value else { continue };
+            match lookup(&k)? {
+                Some(ov) if same_or_equal(value.bind(py), &ov)? => {}
+                _ => return Ok(false),
+            }
+        }
+        pending = map
+            .try_borrow()?
+            .table()
+            .keys()
+            .filter(|k| !seen.contains_key(&k.obj_ptr()))
+            .map(|k| k.clone_with_py(py))
+            .collect();
+        if pending.is_empty() {
+            return Ok(true);
+        }
+        for k in &pending {
+            seen.insert(k.obj_ptr(), k.clone_with_py(py));
+        }
+    }
+}
+
+/// The entry of `dict` at or after `pos`, advancing `pos` past it. Like
+/// `dict.update`'s walk, an entry index stays valid when Python code changes
+/// `dict` between calls.
+fn dict_next<'py>(
+    dict: &Bound<'py, PyDict>,
+    pos: &mut ffi::Py_ssize_t,
+) -> Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    pyo3::sync::critical_section::with_critical_section(dict.as_any(), || {
+        let (mut key, mut value) = (ptr::null_mut(), ptr::null_mut());
+        // SAFETY: `dict` is live and, inside its critical section, unchanged;
+        // the borrowed `key` and `value` are owned before the section ends.
+        unsafe {
+            (ffi::PyDict_Next(dict.as_ptr(), pos, &mut key, &mut value) != 0).then(|| {
+                (
+                    Borrowed::from_ptr(dict.py(), key).to_owned(),
+                    Borrowed::from_ptr(dict.py(), value).to_owned(),
+                )
+            })
+        }
+    })
+}
+
+/// Whether every key of `dict` is a [plain scalar](is_plain_scalar).
+fn dict_keys_plain(dict: &Bound<PyDict>) -> bool {
+    pyo3::sync::critical_section::with_critical_section(dict.as_any(), || {
+        let (mut pos, mut key, mut value) = (0, ptr::null_mut(), ptr::null_mut());
+        // SAFETY: `dict` is live and, inside its critical section, unchanged;
+        // `PyDict_Next` lends references that live as long as the entry.
+        while unsafe { ffi::PyDict_Next(dict.as_ptr(), &mut pos, &mut key, &mut value) } != 0 {
+            // SAFETY: as above, `key` is a live borrowed reference.
+            if !is_plain_scalar(&*unsafe { Borrowed::from_ptr(dict.py(), key) }) {
+                return false;
+            }
+        }
+        true
+    })
 }
 
 /// `dict`'s own value for `key`, without `__missing__`, as `dict.__eq__`
@@ -709,11 +1457,9 @@ type Detached<'py> = (Bound<'py, PyAny>, Option<PyErr>);
 
 /// `other` in a form an in-place op can read while its receiver is mutably
 /// borrowed. Builtin containers and same-type collections (`same_type`) pass
-/// through, since iterating them runs no user code. Their elements are still
-/// hashed, compared, and (for `dict.update` pairs) unpacked under the borrow,
-/// so an element whose `__hash__` reads the receiver raises `RuntimeError`. Anything
-/// else (a view or iterator over the receiver, a generator) is collected into
-/// a list first. Items yielded before an iteration error are kept, and the
+/// through, since iterating them runs no user code; their elements are hashed
+/// and compared with the borrow released. Anything else (a view or iterator
+/// over the receiver, a generator) is collected into a list first. Items yielded before an iteration error are kept, and the
 /// error is returned with them so the caller decides whether to apply them.
 fn detach<'py>(other: &Bound<'py, PyAny>, same_type: bool) -> PyResult<Detached<'py>> {
     if same_type
@@ -762,22 +1508,6 @@ fn detach_mapping<'py>(other: &Bound<'py, PyAny>, same_type: bool) -> PyResult<D
     Ok((pairs.into_any(), None))
 }
 
-/// Route a `#[pyclass]` method to its backend-generic op, resolving the
-/// same-type fast path: if `other` is the same pyclass, borrow its `inner` and
-/// pass it as the trailing `same_inner`, else pass `None`. `$recv` is
-/// `&self.inner` or `&mut self.inner`; `$arg`s go between `other` and `same_inner`.
-macro_rules! dispatch_same_type {
-    ($f:ident, $recv:expr, $other:expr $(, $arg:expr)*) => {
-        match $other.cast::<Self>() {
-            Ok(o) => {
-                let peer = o.try_borrow()?;
-                $f($recv, $other $(, $arg)*, Some(&peer.inner))
-            }
-            Err(_) => $f($recv, $other $(, $arg)*, None),
-        }
-    };
-}
-
 /// `Cls[...]` at runtime: a `types.GenericAlias`, matching the generic stubs.
 fn generic_alias<'py>(
     cls: &Bound<'py, PyType>,
@@ -789,7 +1519,7 @@ fn generic_alias<'py>(
         .call1((cls, item))
 }
 
-/// Emits the pyclass state struct and its generation-bump helpers, shared by
+/// Emits the pyclass state struct and its [`Keyed`] impl, shared by
 /// the map and set surfaces. `PyO3` can't `#[pyclass]` over a generic, hence
 /// the macro. The `#[pymethods]` the two kinds share (`with_options`,
 /// `__len__`, `capacity`, `__repr__`, `clear`, `__class_getitem__`) stay in
@@ -822,25 +1552,29 @@ macro_rules! define_pyclass_state {
                     $($($field: Default::default(),)*)?
                 }
             }
+        }
 
-            /// Invalidate active iterator snapshots. Call after every change to
-            /// the key set.
+        impl Keyed for $Py {
+            type Table = $Inner;
+
+            #[inline]
+            fn table(&self) -> &$Inner {
+                &self.inner
+            }
+
+            #[inline]
+            fn table_mut(&mut self) -> &mut $Inner {
+                &mut self.inner
+            }
+
+            #[inline]
+            fn generation(&self) -> u64 {
+                self.generation
+            }
+
             #[inline]
             fn bump(&mut self) {
                 self.generation = self.generation.wrapping_add(1);
-            }
-
-            /// Run an in-place op and bump once if it changed the key set:
-            /// if it reports a change, or if the length moved, as it does when
-            /// an op inserts some entries and then raises.
-            #[inline]
-            fn mutate(&mut self, op: impl FnOnce(&mut Self) -> PyResult<bool>) -> PyResult<()> {
-                let before = self.inner.len();
-                let changed = op(self);
-                if matches!(changed, Ok(true)) || before != self.inner.len() {
-                    self.bump();
-                }
-                changed.map(drop)
             }
         }
     };
@@ -880,61 +1614,64 @@ macro_rules! define_map_classes {
             },
         }
 
+        impl VersionedMap for $PyMap {
+            fn version(&self) -> (u64, u64) {
+                (self.generation, self.value_writes)
+            }
+        }
+
         impl $PyMap {
-            /// Fresh map holding `self` and `other`. The side inserted last
-            /// wins duplicate keys, so `other_first` selects `other | self`.
+            /// Fresh map holding `slf` and `other`. The side inserted last
+            /// wins duplicate keys, so `other_first` selects `other | slf`.
             fn merged(
-                &self,
+                slf: &Bound<Self>,
                 other: &Bound<PyAny>,
                 other_first: bool,
                 py: Python,
             ) -> PyResult<Self> {
-                let cap = self.inner.len().saturating_add(other.len().unwrap_or(0));
+                let other_len = other.len().unwrap_or(0);
+                let cap = slf.try_borrow()?.inner.len().saturating_add(other_len);
                 let mut new = Self::from_inner($Inner::with_capacity(cap));
+                let mut acc = Private(&mut new);
                 if other_first {
-                    new.update_from(Some(other), None, py)?;
-                    map_extend_cloned(&mut new.inner, &self.inner, py)?;
+                    map_update(&mut acc, Some(other), None, py)?;
+                    map_merge(&mut acc, slf, py)?;
                 } else {
-                    map_copy_into(&mut new.inner, &self.inner, py);
-                    new.update_from(Some(other), None, py)?;
+                    map_merge(&mut acc, slf, py)?;
+                    map_update(&mut acc, Some(other), None, py)?;
                 }
                 Ok(new)
             }
 
             /// `value`, a snapshot of `key`'s value, or the map's current
             /// value for `key` once a value has been replaced since the
-            /// snapshot read `writes`. `key` carries its cached hash, so no
-            /// `__hash__` runs.
+            /// snapshot read `writes`. `key` is the stored key itself, so the
+            /// lookup compares no keys.
             fn current_value(
                 &self,
                 key: &HashedAny,
                 value: Py<PyAny>,
                 writes: u64,
                 py: Python,
-            ) -> PyResult<Py<PyAny>> {
+            ) -> Py<PyAny> {
                 if self.value_writes == writes {
-                    return Ok(value);
+                    return value;
                 }
-                Ok(checked(py, || self.inner.get(key))?.map_or(value, |live| live.clone_ref(py)))
+                self.inner
+                    .get(&SameObject(key))
+                    .map_or(value, |live| live.clone_ref(py))
             }
 
-            /// [`map_update`] from `other`, which must not be `self`.
+            /// [`map_update`] on `slf`, from an `other` that is not `slf`.
             fn update_from(
-                &mut self,
+                slf: &Bound<Self>,
                 other: Option<&Bound<PyAny>>,
                 kwargs: Option<&Bound<PyDict>>,
                 py: Python,
             ) -> PyResult<()> {
-                let peer = other
-                    .and_then(|o| o.cast::<Self>().ok())
-                    .map(Bound::try_borrow)
-                    .transpose()?;
-                let same_inner = peer.as_ref().map(|p| &p.inner);
-                // `update` only adds keys, so a new key moves the length.
-                self.value_writes = self.value_writes.wrapping_add(1);
-                self.mutate(|s| {
-                    map_update(&mut s.inner, other, kwargs, py, same_inner).map(|()| false)
-                })
+                let mut me = Writer::new(slf);
+                me.write(|m| m.value_writes = m.value_writes.wrapping_add(1))?;
+                map_update(&mut me, other, kwargs, py)
             }
         }
 
@@ -949,9 +1686,7 @@ macro_rules! define_map_classes {
                 py: Python,
             ) -> PyResult<Self> {
                 let mut me = Self::from_inner($Inner::with_capacity(capacity));
-                if other.is_some() || kwargs.is_some() {
-                    me.update_from(other, kwargs, py)?;
-                }
+                map_update(&mut Private(&mut me), other, kwargs, py)?;
                 Ok(me)
             }
 
@@ -978,11 +1713,9 @@ macro_rules! define_map_classes {
             ) -> PyResult<Self> {
                 let cap = iterable.len().unwrap_or(0);
                 let mut me = Self::from_inner($Inner::with_capacity(cap));
-                let val = value.unwrap_or_else(|| py.None());
+                let value = value.unwrap_or_else(|| py.None()).into_bound(py);
                 for k in iterable.try_iter()? {
-                    let k = k?;
-                    let key = ProbeKey::from_bound(&k)?;
-                    map_insert(&mut me.inner, key.as_key(), val.clone_ref(py), py)?;
+                    map_put(&mut Private(&mut me), &k?, &value)?;
                 }
                 Ok(me)
             }
@@ -1008,8 +1741,7 @@ macro_rules! define_map_classes {
 
             fn __contains__(slf: &Bound<Self>, key: &Bound<PyAny>) -> PyResult<bool> {
                 let probe = ProbeKey::from_bound(key)?;
-                let me = slf.try_borrow()?;
-                checked(key.py(), || me.inner.contains_key(probe.as_key()))
+                map_contains(&mut Reader::new(slf), probe.as_key(), key.py())
             }
 
             fn __getitem__(
@@ -1018,11 +1750,7 @@ macro_rules! define_map_classes {
                 py: Python,
             ) -> PyResult<Py<PyAny>> {
                 let probe = ProbeKey::from_bound(key)?;
-                let me = slf.try_borrow()?;
-                match checked(py, || me.inner.get(probe.as_key()))? {
-                    Some(v) => Ok(v.clone_ref(py)),
-                    None => Err(missing_key(key)),
-                }
+                map_get(&mut Reader::new(slf), probe.as_key(), py)?.ok_or_else(|| missing_key(key))
             }
 
             fn __setitem__(
@@ -1031,30 +1759,18 @@ macro_rules! define_map_classes {
                 value: &Bound<PyAny>,
             ) -> PyResult<()> {
                 let probe = ProbeKey::from_bound(key)?;
-                let mut me = slf.try_borrow_mut()?;
-                let before = me.inner.len();
-                map_insert(
-                    &mut me.inner,
-                    probe.as_key(),
-                    value.clone().unbind(),
-                    key.py(),
-                )?;
-                if me.inner.len() == before {
-                    me.value_writes = me.value_writes.wrapping_add(1);
-                } else {
-                    me.bump();
+                let mut me = Writer::new(slf);
+                if !map_insert(&mut me, probe.as_key(), value)? {
+                    me.write(|m| m.value_writes = m.value_writes.wrapping_add(1))?;
                 }
                 Ok(())
             }
 
             fn __delitem__(slf: &Bound<Self>, key: &Bound<PyAny>) -> PyResult<()> {
                 let probe = ProbeKey::from_bound(key)?;
-                let mut me = slf.try_borrow_mut()?;
-                match map_remove(&mut me.inner, probe.as_key(), key.py())? {
-                    Some(_) => {
-                        me.bump();
-                        Ok(())
-                    }
+                let removed = map_remove(&mut Writer::new(slf), probe.as_key(), key.py())?;
+                match removed {
+                    Some(_) => Ok(()),
                     None => Err(missing_key(key)),
                 }
             }
@@ -1067,11 +1783,8 @@ macro_rules! define_map_classes {
                 py: Python,
             ) -> PyResult<Py<PyAny>> {
                 let probe = ProbeKey::from_bound(key)?;
-                let me = slf.try_borrow()?;
-                Ok(match checked(py, || me.inner.get(probe.as_key()))? {
-                    Some(v) => v.clone_ref(py),
-                    None => default.unwrap_or_else(|| py.None()),
-                })
+                Ok(map_get(&mut Reader::new(slf), probe.as_key(), py)?
+                    .unwrap_or_else(|| default.unwrap_or_else(|| py.None())))
             }
 
             fn clear(&mut self) {
@@ -1146,8 +1859,7 @@ macro_rules! define_map_classes {
                 // Like `dict.update`, keyword arguments apply only once `other`
                 // has been read in full.
                 let kwargs = kwargs.filter(|_| pending.is_none());
-                slf.try_borrow_mut()?
-                    .update_from(other.as_ref(), kwargs, py)?;
+                Self::update_from(slf, other.as_ref(), kwargs, py)?;
                 pending.map_or(Ok(()), Err)
             }
 
@@ -1166,12 +1878,9 @@ macro_rules! define_map_classes {
                     )));
                 }
                 let probe = ProbeKey::from_bound(key)?;
-                let mut me = slf.try_borrow_mut()?;
-                match map_remove(&mut me.inner, probe.as_key(), key.py())? {
-                    Some(v) => {
-                        me.bump();
-                        Ok(v)
-                    }
+                let removed = map_remove(&mut Writer::new(slf), probe.as_key(), key.py())?;
+                match removed {
+                    Some(v) => Ok(v),
                     None => match default.get_borrowed_item(0) {
                         Ok(default) => Ok(default.to_owned().unbind()),
                         Err(_) => Err(missing_key(key)),
@@ -1195,14 +1904,8 @@ macro_rules! define_map_classes {
                 py: Python,
             ) -> PyResult<Py<PyAny>> {
                 let probe = ProbeKey::from_bound(key)?;
-                let mut me = slf.try_borrow_mut()?;
-                if let Some(v) = checked(py, || me.inner.get(probe.as_key()))? {
-                    return Ok(v.clone_ref(py));
-                }
-                let value = default.unwrap_or_else(|| py.None());
-                map_insert(&mut me.inner, probe.as_key(), value.clone_ref(py), py)?;
-                me.bump();
-                Ok(value)
+                let default = default.unwrap_or_else(|| py.None()).into_bound(py);
+                map_setdefault(&mut Writer::new(slf), probe.as_key(), &default)
             }
 
             fn copy(&self, py: Python) -> Self {
@@ -1212,15 +1915,15 @@ macro_rules! define_map_classes {
             }
 
             fn __eq__(slf: &Bound<Self>, other: &Bound<PyAny>) -> PyResult<bool> {
-                map_eq(slf, |m| &m.inner, other)
+                map_eq(slf, other)
             }
 
-            fn __or__(&self, other: &Bound<PyAny>, py: Python) -> PyResult<Self> {
-                self.merged(other, false, py)
+            fn __or__(slf: &Bound<Self>, other: &Bound<PyAny>, py: Python) -> PyResult<Self> {
+                Self::merged(slf, other, false, py)
             }
 
-            fn __ror__(&self, other: &Bound<PyAny>, py: Python) -> PyResult<Self> {
-                self.merged(other, true, py)
+            fn __ror__(slf: &Bound<Self>, other: &Bound<PyAny>, py: Python) -> PyResult<Self> {
+                Self::merged(slf, other, true, py)
             }
 
             fn __ior__(slf: &Bound<Self>, other: &Bound<PyAny>, py: Python) -> PyResult<()> {
@@ -1259,8 +1962,7 @@ macro_rules! define_map_classes {
             }
             fn __contains__(&self, key: &Bound<PyAny>, py: Python) -> PyResult<bool> {
                 let probe = ProbeKey::from_bound(key)?;
-                let m = self.map.try_borrow(py)?;
-                checked(py, || m.inner.contains_key(probe.as_key()))
+                map_contains(&mut Reader::new(self.map.bind(py)), probe.as_key(), py)
             }
         }
 
@@ -1323,7 +2025,7 @@ macro_rules! define_map_classes {
                     }
                 };
                 for (k, v) in rest {
-                    let v = map.try_borrow()?.current_value(&k, v, writes, py)?;
+                    let v = map.try_borrow()?.current_value(&k, v, writes, py);
                     if same_or_equal(v.bind(py), value)? {
                         return Ok(true);
                     }
@@ -1366,10 +2068,8 @@ macro_rules! define_map_classes {
                 let k = tup.get_item(0)?;
                 let v = tup.get_item(1)?;
                 let probe = ProbeKey::from_bound(&k)?;
-                let stored = {
-                    let m = self.map.try_borrow(py)?;
-                    checked(py, || m.inner.get(probe.as_key()))?.map(|v| v.clone_ref(py))
-                };
+                // Bound first, so the map's borrow ends before `==` runs.
+                let stored = map_get(&mut Reader::new(self.map.bind(py)), probe.as_key(), py)?;
                 match stored {
                     Some(stored_v) => same_or_equal(stored_v.bind(py), &v),
                     None => Ok(false),
@@ -1490,7 +2190,7 @@ macro_rules! define_entry_iter {
                     return Ok(None);
                 };
                 self.pos += 1;
-                let value = map.current_value(&key, value, self.expected_writes, py)?;
+                let value = map.current_value(&key, value, self.expected_writes, py);
                 drop(map);
                 let ($py, $k, $v) = (py, key.into_obj(py), value);
                 $yield_entry.map(Some)
@@ -1516,9 +2216,11 @@ fn quiet_eq(a: &Bound<PyAny>, b: &Bound<PyAny>) -> PyResult<Option<bool>> {
 fn is_plain_scalar(ob: &Bound<PyAny>) -> bool {
     // SAFETY: `Bound` always holds a valid `PyObject*`.
     let ty = unsafe { ffi::Py_TYPE(ob.as_ptr()) };
+    // `str` and `int` are the common case; test them before the rest.
+    if ty == &raw mut ffi::PyUnicode_Type || ty == &raw mut ffi::PyLong_Type {
+        return true;
+    }
     [
-        &raw mut ffi::PyLong_Type,
-        &raw mut ffi::PyUnicode_Type,
         &raw mut ffi::PyFloat_Type,
         &raw mut ffi::PyBool_Type,
         &raw mut ffi::PyBaseObject_Type,
@@ -1538,80 +2240,204 @@ fn is_set_like(other: &Bound<PyAny>) -> PyResult<bool> {
     other.is_instance(&set_abc)
 }
 
-// Backend-generic set operations, shimmed like the map operations above.
+// Backend-generic set operations, over any `Read` or `Write` access to a set.
 
-/// Clone every element of `src` into the empty `dst`, where no comparison can
-/// fail.
+/// Clone every element of `src` into the empty `dst`. Its elements are
+/// distinct, so comparisons left undecided read correctly as unequal.
 fn set_copy_into<P: TableBackend<HashedAny, ()>>(
-    dst: &mut HashSet<HashedAny, P>,
-    src: &HashSet<HashedAny, P>,
+    dst: &mut SetTable<P>,
+    src: &SetTable<P>,
     py: Python,
 ) {
-    assume_distinct(py, || {
-        for value in src {
-            dst.insert(value.clone_with_py(py));
-        }
-    });
+    for value in src {
+        dst.insert(value.clone_with_py(py));
+    }
 }
 
-/// Insert every element of `other` into `inner`; return whether it changed.
-fn set_add_all<P: TableBackend<HashedAny, ()>>(
-    inner: &mut HashSet<HashedAny, P>,
+/// `op`'s result if it left no comparison undecided.
+fn quietly<R>(op: impl FnOnce() -> PyResult<R>) -> PyResult<Option<R>> {
+    let quiet = Quiet::begin();
+    let result = op()?;
+    Ok((!quiet.undecided()).then_some(result))
+}
+
+/// `true` if iterating `ob` runs no Python code.
+fn is_builtin_container(ob: &Bound<PyAny>) -> bool {
+    ob.is_exact_instance_of::<PyList>()
+        || ob.is_exact_instance_of::<PyTuple>()
+        || ob.is_exact_instance_of::<PySet>()
+        || ob.is_exact_instance_of::<PyFrozenSet>()
+        || ob.is_exact_instance_of::<PyDict>()
+}
+
+/// Run `op` on each hashed element of `other` until it returns `true`;
+/// return whether one did. The borrow behind `acc` is given up before any
+/// Python code runs.
+fn for_each_key<A: Read>(
+    acc: &mut A,
     other: &Bound<PyAny>,
-    same_inner: Option<&HashSet<HashedAny, P>>,
+    mut op: impl FnMut(&mut A, &HashedAny) -> PyResult<bool>,
 ) -> PyResult<bool> {
-    let before = inner.len();
-    let py = other.py();
-    if let Some(peer) = same_inner {
-        inner.reserve(peer.len());
-        if inner.is_empty() {
-            set_copy_into(inner, peer, py);
-        } else {
-            for value in peer {
-                set_insert(inner, value, py)?;
+    let builtin = is_builtin_container(other);
+    acc.release();
+    let mut items = other.try_iter()?;
+    loop {
+        if !builtin {
+            acc.release();
+        }
+        let Some(item) = items.next() else {
+            return Ok(false);
+        };
+        let item = item?;
+        let key = probe_key(acc, &item)?;
+        if op(acc, key.as_key())? {
+            return Ok(true);
+        }
+    }
+}
+
+/// Apply an operation to the set behind `acc` with each element of the set
+/// `peer`, which must not be that set: `settle` without running Python code
+/// while `peer` is borrowed, then `finish` on each element `settle` could not
+/// settle, with `peer` released. With `copy_if_empty`, an empty receiver
+/// takes a copy of `peer` instead.
+fn set_merge<P, A>(
+    acc: &mut A,
+    peer: &Bound<A::Coll>,
+    copy_if_empty: bool,
+    mut settle: impl FnMut(&mut A::Coll, &HashedAny) -> bool,
+    mut finish: impl FnMut(&mut A, &HashedAny) -> PyResult<()>,
+) -> PyResult<()>
+where
+    P: TableBackend<HashedAny, ()>,
+    A: Write<Coll: Keyed<Table = SetTable<P>> + PyClass>,
+{
+    let py = peer.py();
+    let rest = {
+        let peer = peer.try_borrow()?;
+        let src = peer.table();
+        acc.write(|s| {
+            if copy_if_empty && s.table().is_empty() {
+                set_copy_into(s.table_mut(), src, py);
+                if !src.is_empty() {
+                    s.bump();
+                }
+                return Vec::new();
             }
-        }
-    } else if inner.is_empty()
-        && (other.is_exact_instance_of::<PySet>() || other.is_exact_instance_of::<PyFrozenSet>())
-    {
-        // A set's elements are already distinct.
-        inner.reserve(other.len()?);
-        for item in other.try_iter()? {
-            let value = HashedAny::from_bound(&item?)?;
-            assume_distinct(py, || inner.insert(value));
-        }
-    } else {
-        if let Ok(hint) = other.len() {
-            inner.reserve(hint);
-        }
-        for item in other.try_iter()? {
-            let item = item?;
-            let probe = ProbeKey::from_bound(&item)?;
-            set_insert(inner, probe.as_key(), py)?;
-        }
+            settle_prefix(src.iter(), |v| settle(s, v), |v| v.clone_with_py(py))
+        })?
+    };
+    for value in &rest {
+        finish(acc, value)?;
     }
-    Ok(inner.len() != before)
+    Ok(())
 }
 
-/// Remove every element of `other` from `inner`; return whether it changed.
-fn set_remove_all<P: TableBackend<HashedAny, ()>>(
-    inner: &mut HashSet<HashedAny, P>,
-    other: &Bound<PyAny>,
-    same_inner: Option<&HashSet<HashedAny, P>>,
-) -> PyResult<bool> {
-    let before = inner.len();
-    if let Some(peer) = same_inner {
-        for value in peer {
-            set_remove(inner, value, other.py())?;
-        }
-    } else {
-        for item in other.try_iter()? {
-            let item = item?;
-            let probe = ProbeKey::from_bound(&item)?;
-            set_remove(inner, probe.as_key(), other.py())?;
-        }
+/// Insert every element of `other` into the set behind `acc`.
+fn set_add_all<P, A>(acc: &mut A, other: &Bound<PyAny>, py: Python) -> PyResult<()>
+where
+    P: TableBackend<HashedAny, ()>,
+    A: Write<Coll: Keyed<Table = SetTable<P>> + PyClass>,
+{
+    if let Ok(peer) = other.cast::<A::Coll>() {
+        return set_merge(
+            acc,
+            peer,
+            true,
+            |s, v| set_add_quiet(s, v, py).is_some(),
+            |acc, v| set_add(acc, v, py).map(drop),
+        );
     }
-    Ok(inner.len() != before)
+    let hint = other.len().unwrap_or(0);
+    let mut copy = acc.write(|s| {
+        s.table_mut().reserve(hint);
+        DistinctCopy::start(s)
+    })?;
+    // A subclass may override `__iter__` to repeat elements.
+    let distinct =
+        other.is_exact_instance_of::<PySet>() || other.is_exact_instance_of::<PyFrozenSet>();
+    for_each_key(acc, other, |acc, v| {
+        let copied = distinct
+            && acc.write(|s| {
+                copy.insert(s, |table| {
+                    table.insert(v.clone_with_py(py));
+                })
+            })?;
+        if !copied {
+            set_add(acc, v, py)?;
+        }
+        Ok(false)
+    })
+    .map(drop)
+}
+
+/// Remove every element of `other` from the set behind `acc`.
+fn set_remove_all<P, A>(acc: &mut A, other: &Bound<PyAny>, py: Python) -> PyResult<()>
+where
+    P: TableBackend<HashedAny, ()>,
+    A: Write<Coll: Keyed<Table = SetTable<P>> + PyClass>,
+{
+    if let Ok(peer) = other.cast::<A::Coll>() {
+        return set_merge(
+            acc,
+            peer,
+            false,
+            |s, v| set_discard_quiet(s, v).is_some(),
+            |acc, v| set_discard(acc, v, py).map(drop),
+        );
+    }
+    for_each_key(acc, other, |acc, v| set_discard(acc, v, py).map(|_| false)).map(drop)
+}
+
+/// Remove `value` from the set behind `acc` if present, else insert it.
+fn set_toggle<P, A>(acc: &mut A, value: &HashedAny, py: Python) -> PyResult<()>
+where
+    P: TableBackend<HashedAny, ()>,
+    A: Write<Coll: Keyed<Table = SetTable<P>>>,
+{
+    if !set_discard(acc, value, py)? {
+        set_add(acc, value, py)?;
+    }
+    Ok(())
+}
+
+/// [`set_toggle`] without running Python code; `false` if that would.
+fn set_toggle_quiet<P, S>(s: &mut S, value: &HashedAny, py: Python) -> bool
+where
+    P: TableBackend<HashedAny, ()>,
+    S: Keyed<Table = SetTable<P>>,
+{
+    match set_discard_quiet(s, value) {
+        Some(true) => true,
+        Some(false) => set_add_quiet(s, value, py).is_some(),
+        None => false,
+    }
+}
+
+/// Symmetric-difference the set behind `acc` with `other` in place. Like
+/// `set.symmetric_difference_update`, an `other` that is not a set is first
+/// collected into one.
+fn set_symmetric_difference_with<P, A>(
+    acc: &mut A,
+    other: &Bound<PyAny>,
+    py: Python,
+) -> PyResult<()>
+where
+    P: TableBackend<HashedAny, ()>,
+    A: Write<Coll: Keyed<Table = SetTable<P>> + PyClass>,
+{
+    if let Ok(peer) = other.cast::<A::Coll>() {
+        return set_merge(
+            acc,
+            peer,
+            false,
+            |s, v| set_toggle_quiet(s, v, py),
+            |acc, v| set_toggle(acc, v, py),
+        );
+    }
+    acc.release();
+    let other = lookup_set(other, py)?;
+    for_each_key(acc, &other, |acc, v| set_toggle(acc, v, py).map(|()| false)).map(drop)
 }
 
 /// `other` itself if it is exactly a `set` or `frozenset`, else its elements
@@ -1628,154 +2454,284 @@ fn lookup_set<'py>(other: &Bound<'py, PyAny>, py: Python<'py>) -> PyResult<Bound
     Ok(set.into_any())
 }
 
-/// Retain only elements also in `other`; return whether it changed.
-fn set_retain_in<P: TableBackend<HashedAny, ()>>(
-    inner: &mut HashSet<HashedAny, P>,
+/// The size of `other` if `set` operations look elements up in it directly:
+/// a set of type `S`, a builtin set, or with `dicts` an exact `dict`.
+fn lookup_size<S: PyClass + Keyed>(other: &Bound<PyAny>, dicts: bool) -> PyResult<Option<usize>> {
+    if let Ok(peer) = other.cast::<S>() {
+        return Ok(Some(peer.try_borrow()?.table().len()));
+    }
+    if other.is_instance_of::<PySet>()
+        || other.is_instance_of::<PyFrozenSet>()
+        || (dicts && other.is_exact_instance_of::<PyDict>())
+    {
+        return Ok(Some(set_len_of(other)?));
+    }
+    Ok(None)
+}
+
+/// Keep the elements of the private set `s` whose membership in `other`, a
+/// collection [`lookup_size`] accepts, is `keep`. Each element is looked up
+/// in `other` as `set` looks it up: `other`'s stored element compared first.
+fn set_retain_by_lookup<P, S>(
+    s: &mut S,
+    other: &Bound<PyAny>,
+    keep: bool,
+    py: Python,
+) -> PyResult<()>
+where
+    P: TableBackend<HashedAny, ()>,
+    S: Keyed<Table = SetTable<P>> + PyClass,
+{
+    let mut peer = other.cast::<S>().ok().map(Reader::new);
+    let mut err = None;
+    s.table_mut().retain(|value| {
+        if err.is_some() {
+            return true;
+        }
+        let found = match &mut peer {
+            Some(peer) => set_contains(peer, value, py),
+            None => set_contains_in(other, value.obj_borrowed(py)),
+        };
+        match found {
+            Ok(found) => found == keep,
+            Err(e) => {
+                err = Some(e);
+                true
+            }
+        }
+    });
+    err.map_or(Ok(()), Err)
+}
+
+/// `set - other` as `set.difference` computes it, on `out`, a private copy of
+/// `set`: unless `set` is much larger than a set or `dict` `other`, each
+/// element is looked up in `other`; otherwise each element of `other` is
+/// removed.
+fn set_difference_into<P, S>(out: &mut S, other: &Bound<PyAny>, py: Python) -> PyResult<()>
+where
+    P: TableBackend<HashedAny, ()>,
+    S: Keyed<Table = SetTable<P>> + PyClass,
+{
+    match lookup_size::<S>(other, true)? {
+        Some(size) if out.table().len() >> 2 <= size => set_retain_by_lookup(out, other, false, py),
+        _ => set_remove_all(&mut Private(out), other, py),
+    }
+}
+
+/// `set & other` as `set.intersection` computes it, into the empty private
+/// `out`: when `other` is a larger set, each element of `set` is looked up in
+/// `other`; otherwise each element of `other` is looked up in `set`. The
+/// elements looked up are the ones `out` keeps.
+fn set_intersection_into<P, S, A>(
+    out: &mut S,
+    set: &mut A,
     other: &Bound<PyAny>,
     py: Python,
-    same_inner: Option<&HashSet<HashedAny, P>>,
-) -> PyResult<bool> {
-    let before = inner.len();
-    if let Some(peer) = same_inner {
-        checked(py, || inner.retain(|value| peer.contains(value)))?;
-        return Ok(inner.len() != before);
+) -> PyResult<()>
+where
+    P: TableBackend<HashedAny, ()>,
+    S: Keyed<Table = SetTable<P>> + PyClass,
+    A: Read<Coll = S>,
+{
+    let other_len = lookup_size::<S>(other, false)?;
+    let set_len = set.read(|s| s.table().len())?;
+    if let Some(other_len) = other_len
+        && other_len > set_len
+    {
+        set.read(|s| set_copy_into(out.table_mut(), s.table(), py))?;
+        set.release();
+        return set_retain_by_lookup(out, other, true, py);
     }
-    let other_set = lookup_set(other, py)?;
-    let mut err = None;
-    inner.retain(|value| {
-        err.is_some()
-            || other_set
-                .contains(value.obj_borrowed(py))
-                .unwrap_or_else(|e| {
-                    err = Some(e);
-                    true
-                })
-    });
-    err.map_or(Ok(inner.len() != before), Err)
-}
-
-/// Symmetric-difference `inner` with `other` in place; return whether it
-/// changed (any non-empty `other` counts as changed).
-fn set_symmetric_difference_with<P: TableBackend<HashedAny, ()>>(
-    inner: &mut HashSet<HashedAny, P>,
-    other: &Bound<PyAny>,
-    same_inner: Option<&HashSet<HashedAny, P>>,
-) -> PyResult<bool> {
-    if let Some(peer) = same_inner {
-        let py = other.py();
-        let mut touched = false;
-        for value in peer {
-            if !set_remove(inner, value, py)? {
-                set_insert(inner, value, py)?;
+    out.table_mut().reserve(other_len.unwrap_or(0).min(set_len));
+    if let Ok(peer) = other.cast::<S>() {
+        let rest = {
+            let peer = peer.try_borrow()?;
+            set.read(|s| {
+                settle_prefix(
+                    peer.table().iter(),
+                    |value| {
+                        let quiet = Quiet::begin();
+                        let found = s.table().contains(*value);
+                        !quiet.undecided() && (!found || set_add_quiet(out, value, py).is_some())
+                    },
+                    |value| value.clone_with_py(py),
+                )
+            })?
+        };
+        set.release();
+        for value in &rest {
+            if set_contains(set, value, py)? {
+                set_add(&mut Private(&mut *out), value, py)?;
             }
-            touched = true;
         }
-        return Ok(touched);
+        return Ok(());
     }
-    // Toggle in first-appearance order, so the toggles applied before a
-    // comparison error are the same on every run.
-    let py = other.py();
-    let mut seen = std::collections::HashSet::new();
-    let mut unique_other = Vec::new();
-    for item in other.try_iter()? {
-        let value = HashedAny::from_bound(&item?)?;
-        if checked(py, || seen.insert(value.clone_with_py(py)))? {
-            unique_other.push(value);
+    for_each_key(set, other, |set, value| {
+        if set_contains(set, value, py)? {
+            set_add(&mut Private(&mut *out), value, py)?;
         }
-    }
-    let mut touched = false;
-    for value in &unique_other {
-        if !set_remove(inner, value, py)? {
-            set_insert(inner, value, py)?;
-        }
-        touched = true;
-    }
-    Ok(touched)
+        Ok(false)
+    })
+    .map(drop)
 }
 
-/// Report whether `inner` and `other` share no elements.
-fn set_isdisjoint<P: TableBackend<HashedAny, ()>>(
-    inner: &HashSet<HashedAny, P>,
-    other: &Bound<PyAny>,
-    same_inner: Option<&HashSet<HashedAny, P>>,
-) -> PyResult<bool> {
-    if let Some(peer) = same_inner {
-        return checked(other.py(), || inner.is_disjoint(peer));
-    }
-    Ok(!set_any_item(inner, other, true)?)
-}
-
-/// Report whether some item of `other` has membership `present` in `inner`.
-fn set_any_item<P: TableBackend<HashedAny, ()>>(
-    inner: &HashSet<HashedAny, P>,
+/// Whether some element of `other` has membership `present` in the set
+/// behind `acc`.
+fn set_any_item<P, A>(
+    acc: &mut A,
     other: &Bound<PyAny>,
     present: bool,
-) -> PyResult<bool> {
-    for item in other.try_iter()? {
-        let item = item?;
-        let probe = ProbeKey::from_bound(&item)?;
-        if checked(other.py(), || inner.contains(probe.as_key()))? == present {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    py: Python,
+) -> PyResult<bool>
+where
+    P: TableBackend<HashedAny, ()>,
+    A: Read<Coll: Keyed<Table = SetTable<P>>>,
+{
+    for_each_key(
+        acc,
+        other,
+        |acc, v| Ok(set_contains(acc, v, py)? == present),
+    )
 }
 
-/// Report whether every element of `inner` is in `other`.
-fn set_issubset<P: TableBackend<HashedAny, ()>>(
-    inner: &HashSet<HashedAny, P>,
-    other: &Bound<PyAny>,
-    py: Python,
-    same_inner: Option<&HashSet<HashedAny, P>>,
-) -> PyResult<bool> {
-    if let Some(peer) = same_inner {
-        return checked(py, || inner.is_subset(peer));
+/// `op` on the tables of `set` and the set `peer`, if it leaves no comparison
+/// undecided.
+fn quietly_with_peer<P, S, R>(
+    set: &Bound<S>,
+    peer: &Bound<S>,
+    op: impl FnOnce(&SetTable<P>, &SetTable<P>) -> R,
+) -> PyResult<Option<R>>
+where
+    P: TableBackend<HashedAny, ()>,
+    S: Keyed<Table = SetTable<P>> + PyClass,
+{
+    quietly(|| Ok(op(set.try_borrow()?.table(), peer.try_borrow()?.table())))
+}
+
+/// `len(other)` as `set`'s own operations read it: for a `set` or
+/// `frozenset`, subclass or not, the size of its table.
+fn set_len_of(other: &Bound<PyAny>) -> PyResult<usize> {
+    if other.is_instance_of::<PySet>() || other.is_instance_of::<PyFrozenSet>() {
+        // SAFETY: `other` is a live `set` or `frozenset`.
+        let len = unsafe { ffi::PySet_Size(other.as_ptr()) };
+        return usize::try_from(len).map_err(|_| PyErr::fetch(other.py()));
     }
-    let other_set = lookup_set(other, py)?;
-    // `inner` is a set, so it cannot be a subset of a smaller collection.
-    if other_set.len()? < inner.len() {
-        return Ok(false);
+    other.len()
+}
+
+/// `value in other` as `set`'s own operations decide it: for a `set` or
+/// `frozenset`, subclass or not, a lookup in its table.
+fn set_contains_in(other: &Bound<PyAny>, value: Borrowed<PyAny>) -> PyResult<bool> {
+    if other.is_instance_of::<PySet>() || other.is_instance_of::<PyFrozenSet>() {
+        // SAFETY: `other` is a live `set` or `frozenset`; `value` is live.
+        return match unsafe { ffi::PySet_Contains(other.as_ptr(), value.as_ptr()) } {
+            found if found >= 0 => Ok(found == 1),
+            _ => Err(PyErr::fetch(other.py())),
+        };
     }
-    for value in inner {
-        if !other_set.contains(value.obj_borrowed(py))? {
+    other.contains(value)
+}
+
+/// Whether `set` and `other` share no elements.
+fn set_isdisjoint<P, S>(set: &Bound<S>, other: &Bound<PyAny>, py: Python) -> PyResult<bool>
+where
+    P: TableBackend<HashedAny, ()>,
+    S: Keyed<Table = SetTable<P>> + PyClass,
+{
+    if let Ok(peer) = other.cast::<S>()
+        && let Some(disjoint) = quietly_with_peer(set, peer, SetTable::is_disjoint)?
+    {
+        return Ok(disjoint);
+    }
+    Ok(!set_any_item(&mut Reader::new(set), other, true, py)?)
+}
+
+/// Whether every element of `set` is in `other`.
+fn set_issubset<P, S>(set: &Bound<S>, other: &Bound<PyAny>, py: Python) -> PyResult<bool>
+where
+    P: TableBackend<HashedAny, ()>,
+    S: Keyed<Table = SetTable<P>> + PyClass,
+{
+    if let Ok(peer) = other.cast::<S>() {
+        if let Some(subset) = quietly_with_peer(set, peer, SetTable::is_subset)? {
+            return Ok(subset);
+        }
+        let mine: Vec<HashedAny> = set
+            .try_borrow()?
+            .table()
+            .iter()
+            .map(|v| v.clone_with_py(py))
+            .collect();
+        let mut peer = Reader::new(peer);
+        for value in &mine {
+            if !set_contains(&mut peer, value, py)? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    let other = lookup_set(other, py)?;
+    let mine: Vec<Py<PyAny>> = {
+        let me = set.try_borrow()?;
+        // A set cannot be a subset of a smaller collection.
+        if set_len_of(&other)? < me.table().len() {
+            return Ok(false);
+        }
+        me.table().iter().map(|v| v.obj_clone_ref(py)).collect()
+    };
+    for value in mine {
+        if !set_contains_in(&other, value.bind_borrowed(py))? {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
-/// Report whether every element of `other` is in `inner`.
-fn set_issuperset<P: TableBackend<HashedAny, ()>>(
-    inner: &HashSet<HashedAny, P>,
-    other: &Bound<PyAny>,
-    same_inner: Option<&HashSet<HashedAny, P>>,
-) -> PyResult<bool> {
-    if let Some(peer) = same_inner {
-        return checked(other.py(), || inner.is_superset(peer));
+/// Whether every element of `other` is in `set`.
+fn set_issuperset<P, S>(set: &Bound<S>, other: &Bound<PyAny>, py: Python) -> PyResult<bool>
+where
+    P: TableBackend<HashedAny, ()>,
+    S: Keyed<Table = SetTable<P>> + PyClass,
+{
+    if let Ok(peer) = other.cast::<S>()
+        && let Some(superset) = quietly_with_peer(set, peer, SetTable::is_superset)?
+    {
+        return Ok(superset);
     }
-    Ok(!set_any_item(inner, other, false)?)
+    Ok(!set_any_item(&mut Reader::new(set), other, false, py)?)
 }
 
-/// Report whether `inner` equals `other` (same length and membership); a
-/// non-set-like `other` is unequal.
-fn set_eq<P: TableBackend<HashedAny, ()>>(
-    inner: &HashSet<HashedAny, P>,
-    other: &Bound<PyAny>,
-    same_inner: Option<&HashSet<HashedAny, P>>,
-) -> PyResult<bool> {
-    if let Some(peer) = same_inner {
-        return checked(other.py(), || inner == peer);
+/// Whether `set` equals `other`: same length and membership. A non-set-like
+/// `other` is unequal.
+fn set_eq<P, S>(set: &Bound<S>, other: &Bound<PyAny>, py: Python) -> PyResult<bool>
+where
+    P: TableBackend<HashedAny, ()>,
+    S: Keyed<Table = SetTable<P>> + PyClass,
+{
+    if let Ok(peer) = other.cast::<S>()
+        && let Some(equal) = quietly_with_peer(set, peer, |a, b| a == b)?
+    {
+        return Ok(equal);
     }
-    if !is_set_like(other)? {
+    let builtin = other.cast::<S>().is_ok()
+        || other.is_instance_of::<PySet>()
+        || other.is_instance_of::<PyFrozenSet>();
+    if !builtin && !is_set_like(other)? {
         return Ok(false);
     }
-    let Ok(other_len) = other.len() else {
+    let Ok(other_len) = set_len_of(other) else {
         return Ok(false);
     };
-    if other_len != inner.len() {
+    if other_len != set.try_borrow()?.table().len() {
         return Ok(false);
     }
-    set_issuperset(inner, other, None)
+    // Like `set.__eq__`, look each element of `set` up in another set; a
+    // `collections.abc.Set` instead looks each of its own up in `set`.
+    if builtin {
+        set_issubset(set, other, py)
+    } else {
+        Ok(!set_any_item(&mut Reader::new(set), other, false, py)?)
+    }
 }
 
 /// Emits one Python-facing set surface (class + element iterator) per backend.
@@ -1797,72 +2753,103 @@ macro_rules! define_set_classes {
         }
 
         impl $PySet {
-            /// Apply `op` to `other`. When `other` is this set's own object
-            /// `self_ptr`, it can't be borrowed while `self` is, so it is
-            /// handled here: difference ops (`clears_self`) clear the set, the
-            /// rest leave it unchanged. Ops on a copy pass a null `self_ptr`.
-            fn apply(
-                &mut self,
-                other: &Bound<PyAny>,
-                self_ptr: *mut ffi::PyObject,
-                clears_self: bool,
-                op: impl FnOnce(&mut Self, &Bound<PyAny>) -> PyResult<bool>,
-            ) -> PyResult<bool> {
-                if other.as_ptr() != self_ptr {
-                    return op(self, other);
-                }
-                let changed = clears_self && !self.inner.is_empty();
-                if changed {
-                    self.inner.clear();
-                }
-                Ok(changed)
-            }
-
-            /// Apply `op` in place with [`detach`]ed `other`, borrowing `slf`
-            /// mutably only while `op` runs. On an error while reading
-            /// `other`, `keeps_prefix` applies the items read before it, as
-            /// `set.update` and `set.difference_update` do; otherwise nothing
-            /// changes, as in `set.symmetric_difference_update`. A raising
-            /// comparison keeps the changes made before it, as the builtins do.
+            /// Apply the in-place `op` to `slf` with [`detach`]ed `other`. On
+            /// an error while reading `other`, `keeps_prefix` applies the
+            /// items read before it, as `set.update` and
+            /// `set.difference_update` do; otherwise nothing changes, as in
+            /// `set.symmetric_difference_update`. A raising comparison keeps
+            /// the changes made before it, as the builtins do. When `other`
+            /// is `slf`, difference ops (`clears_self`) clear the set and the
+            /// rest leave it unchanged.
             fn apply_in_place(
                 slf: &Bound<Self>,
                 other: &Bound<PyAny>,
                 clears_self: bool,
                 keeps_prefix: bool,
-                op: impl FnOnce(&mut Self, &Bound<PyAny>) -> PyResult<bool>,
+                op: impl FnOnce(&mut Writer<'_, '_, Self>, &Bound<PyAny>) -> PyResult<()>,
             ) -> PyResult<()> {
+                let mut me = Writer::new(slf);
+                if other.as_ptr() == slf.as_ptr() {
+                    if clears_self {
+                        me.write(|s| {
+                            if !s.inner.is_empty() {
+                                s.inner.clear();
+                                s.bump();
+                            }
+                        })?;
+                    }
+                    return Ok(());
+                }
                 let (other, pending) = match detach(other, other.is_instance_of::<Self>())? {
                     (_, Some(err)) if !keeps_prefix => return Err(err),
                     detached => detached,
                 };
-                let me = slf.as_ptr();
-                slf.try_borrow_mut()?
-                    .mutate(|s| s.apply(&other, me, clears_self, op))?;
+                op(&mut me, &other)?;
                 pending.map_or(Ok(()), Err)
             }
 
-            /// `set.intersection_update` with `others`. The result is built on
-            /// a copy while `slf` stays readable, so every operand sees the
-            /// unchanged set, and an error raised while reading or comparing
-            /// changes nothing. `slf` keeps its own table and options.
+            /// An empty set with `self`'s options.
+            fn empty_like(&self) -> Self {
+                Self::from_inner($Inner::with_capacity_and_reserve(
+                    0,
+                    self.inner.reserve_fraction(),
+                ))
+            }
+
+            /// [`set_intersection_into`] a new set with `set`'s options.
+            fn intersect_with<A: Read<Coll = Self>>(
+                set: &mut A,
+                other: &Bound<PyAny>,
+                py: Python,
+            ) -> PyResult<Self> {
+                let mut out = set.read(Self::empty_like)?;
+                set_intersection_into(&mut out, set, other, py)?;
+                Ok(out)
+            }
+
+            /// `slf & others[0] & ...`, each step intersecting the previous
+            /// result, as `set.intersection` chains them.
+            fn intersect_all<'py>(
+                slf: &Bound<'py, Self>,
+                others: impl IntoIterator<Item = Bound<'py, PyAny>>,
+                py: Python<'py>,
+            ) -> PyResult<Self> {
+                let copy = || -> PyResult<Self> {
+                    let me = slf.try_borrow()?;
+                    let mut copy = me.empty_like();
+                    copy.inner.reserve(me.inner.len());
+                    set_copy_into(&mut copy.inner, &me.inner, py);
+                    Ok(copy)
+                };
+                let mut result: Option<Self> = None;
+                for other in others {
+                    result = Some(match &mut result {
+                        None if other.as_ptr() == slf.as_ptr() => copy()?,
+                        None => Self::intersect_with(&mut Reader::new(slf), &other, py)?,
+                        Some(prev) => Self::intersect_with(&mut Private(prev), &other, py)?,
+                    });
+                }
+                result.map_or_else(copy, Ok)
+            }
+
+            /// `set.intersection_update` with `others`: the result is built
+            /// aside, so every operand sees the unchanged set and an error
+            /// changes nothing, then replaces `slf`'s elements. `slf` keeps its
+            /// own options.
             fn intersect_in_place<'py>(
                 slf: &Bound<'py, Self>,
                 others: impl IntoIterator<Item = Bound<'py, PyAny>>,
                 py: Python<'py>,
             ) -> PyResult<()> {
-                let mut kept = slf.try_borrow()?.copy(py);
-                let me = slf.as_ptr();
-                for other in others {
-                    kept.apply(&other, me, false, |s, o| s.retain_in(o, py))?;
+                let mut result = Self::intersect_all(slf, others, py)?;
+                let mut me = slf.try_borrow_mut()?;
+                if me.inner.len() != result.inner.len() {
+                    me.bump();
                 }
-                // `kept` holds `slf`'s own objects, so identity decides
-                // membership without running `__eq__` under the borrow.
-                let kept: std::collections::HashSet<_> =
-                    kept.inner.iter().map(HashedAny::obj_ptr).collect();
-                slf.try_borrow_mut()?.mutate(|s| {
-                    s.inner.retain(|value| kept.contains(&value.obj_ptr()));
-                    Ok(false)
-                })
+                std::mem::swap(&mut me.inner, &mut result.inner);
+                drop(me);
+                drop(result);
+                Ok(())
             }
 
             /// [`Self::apply_in_place`] with each of `others` in turn, keeping
@@ -1872,7 +2859,7 @@ macro_rules! define_set_classes {
                 slf: &Bound<Self>,
                 others: &Bound<PyTuple>,
                 clears_self: bool,
-                mut op: impl FnMut(&mut Self, &Bound<PyAny>) -> PyResult<bool>,
+                mut op: impl FnMut(&mut Writer<'_, '_, Self>, &Bound<PyAny>) -> PyResult<()>,
             ) -> PyResult<()> {
                 for other in others {
                     Self::apply_in_place(slf, &other, clears_self, true, &mut op)?;
@@ -1880,35 +2867,17 @@ macro_rules! define_set_classes {
                 Ok(())
             }
 
-            /// [`Self::apply`] over each of `others`.
-            fn fold_each(
-                &mut self,
-                others: &Bound<PyTuple>,
-                self_ptr: *mut ffi::PyObject,
-                clears_self: bool,
-                mut op: impl FnMut(&mut Self, &Bound<PyAny>) -> PyResult<bool>,
-            ) -> PyResult<bool> {
-                let mut touched = false;
-                for other in others.try_iter()? {
-                    touched |= self.apply(&other?, self_ptr, clears_self, &mut op)?;
+            /// A copy of `slf` with `op` applied to it with each of `others`.
+            fn fold_copy<'py>(
+                slf: &Bound<'py, Self>,
+                others: impl IntoIterator<Item = Bound<'py, PyAny>>,
+                mut op: impl FnMut(&mut Private<'_, Self>, &Bound<PyAny>) -> PyResult<()>,
+            ) -> PyResult<Self> {
+                let mut new = slf.try_borrow()?.copy(slf.py());
+                for other in others {
+                    op(&mut Private(&mut new), &other)?;
                 }
-                Ok(touched)
-            }
-
-            fn add_all(&mut self, other: &Bound<PyAny>) -> PyResult<bool> {
-                dispatch_same_type!(set_add_all, &mut self.inner, other)
-            }
-
-            fn remove_all(&mut self, other: &Bound<PyAny>) -> PyResult<bool> {
-                dispatch_same_type!(set_remove_all, &mut self.inner, other)
-            }
-
-            fn retain_in(&mut self, other: &Bound<PyAny>, py: Python) -> PyResult<bool> {
-                dispatch_same_type!(set_retain_in, &mut self.inner, other, py)
-            }
-
-            fn symmetric_difference_with(&mut self, other: &Bound<PyAny>) -> PyResult<bool> {
-                dispatch_same_type!(set_symmetric_difference_with, &mut self.inner, other)
+                Ok(new)
             }
         }
 
@@ -1916,10 +2885,10 @@ macro_rules! define_set_classes {
         impl $PySet {
             #[new]
             #[pyo3(signature = (iterable = None, *, capacity = 0))]
-            fn new(iterable: Option<&Bound<PyAny>>, capacity: usize) -> PyResult<Self> {
+            fn new(iterable: Option<&Bound<PyAny>>, capacity: usize, py: Python) -> PyResult<Self> {
                 let mut me = Self::from_inner($Inner::with_capacity(capacity));
                 if let Some(iterable) = iterable {
-                    me.add_all(iterable)?;
+                    set_add_all(&mut Private(&mut me), iterable, py)?;
                 }
                 Ok(me)
             }
@@ -1957,8 +2926,7 @@ macro_rules! define_set_classes {
 
             fn __contains__(slf: &Bound<Self>, value: &Bound<PyAny>) -> PyResult<bool> {
                 let probe = ProbeKey::from_bound(value)?;
-                let me = slf.try_borrow()?;
-                checked(value.py(), || me.inner.contains(probe.as_key()))
+                set_contains(&mut Reader::new(slf), probe.as_key(), value.py())
             }
 
             fn __iter__(slf: &Bound<Self>) -> PyResult<$KeyIter> {
@@ -1995,27 +2963,18 @@ macro_rules! define_set_classes {
 
             fn add(slf: &Bound<Self>, value: &Bound<PyAny>) -> PyResult<()> {
                 let probe = ProbeKey::from_bound(value)?;
-                let mut me = slf.try_borrow_mut()?;
-                if set_insert(&mut me.inner, probe.as_key(), value.py())? {
-                    me.bump();
-                }
-                Ok(())
+                set_add(&mut Writer::new(slf), probe.as_key(), value.py()).map(drop)
             }
 
             fn discard(slf: &Bound<Self>, value: &Bound<PyAny>) -> PyResult<()> {
                 let probe = ProbeKey::from_bound(value)?;
-                let mut me = slf.try_borrow_mut()?;
-                if set_remove(&mut me.inner, probe.as_key(), value.py())? {
-                    me.bump();
-                }
-                Ok(())
+                set_discard(&mut Writer::new(slf), probe.as_key(), value.py()).map(drop)
             }
 
             fn remove(slf: &Bound<Self>, value: &Bound<PyAny>) -> PyResult<()> {
                 let probe = ProbeKey::from_bound(value)?;
-                let mut me = slf.try_borrow_mut()?;
-                if set_remove(&mut me.inner, probe.as_key(), value.py())? {
-                    me.bump();
+                let removed = set_discard(&mut Writer::new(slf), probe.as_key(), value.py())?;
+                if removed {
                     Ok(())
                 } else {
                     Err(missing_key(value))
@@ -2039,48 +2998,51 @@ macro_rules! define_set_classes {
                 self.bump();
             }
 
-            fn isdisjoint(&self, other: &Bound<PyAny>) -> PyResult<bool> {
-                dispatch_same_type!(set_isdisjoint, &self.inner, other)
+            fn isdisjoint(slf: &Bound<Self>, other: &Bound<PyAny>) -> PyResult<bool> {
+                set_isdisjoint(slf, other, slf.py())
             }
 
-            fn issubset(&self, other: &Bound<PyAny>, py: Python) -> PyResult<bool> {
-                dispatch_same_type!(set_issubset, &self.inner, other, py)
+            fn issubset(slf: &Bound<Self>, other: &Bound<PyAny>) -> PyResult<bool> {
+                set_issubset(slf, other, slf.py())
             }
 
-            fn issuperset(&self, other: &Bound<PyAny>) -> PyResult<bool> {
-                dispatch_same_type!(set_issuperset, &self.inner, other)
-            }
-
-            #[pyo3(signature = (*others))]
-            fn union(&self, others: &Bound<PyTuple>, py: Python) -> PyResult<Self> {
-                let mut new = self.copy(py);
-                new.fold_each(others, ptr::null_mut(), false, |s, o| s.add_all(o))?;
-                Ok(new)
+            fn issuperset(slf: &Bound<Self>, other: &Bound<PyAny>) -> PyResult<bool> {
+                set_issuperset(slf, other, slf.py())
             }
 
             #[pyo3(signature = (*others))]
-            fn intersection(&self, others: &Bound<PyTuple>, py: Python) -> PyResult<Self> {
-                let mut new = self.copy(py);
-                new.fold_each(others, ptr::null_mut(), false, |s, o| s.retain_in(o, py))?;
-                Ok(new)
+            fn union(slf: &Bound<Self>, others: &Bound<PyTuple>) -> PyResult<Self> {
+                Self::fold_copy(slf, others, |s, o| set_add_all(s, o, o.py()))
             }
 
             #[pyo3(signature = (*others))]
-            fn difference(&self, others: &Bound<PyTuple>, py: Python) -> PyResult<Self> {
-                let mut new = self.copy(py);
-                new.fold_each(others, ptr::null_mut(), true, |s, o| s.remove_all(o))?;
-                Ok(new)
+            fn intersection(slf: &Bound<Self>, others: &Bound<PyTuple>) -> PyResult<Self> {
+                Self::intersect_all(slf, others, slf.py())
             }
 
-            fn symmetric_difference(&self, other: &Bound<PyAny>, py: Python) -> PyResult<Self> {
-                let mut new = self.copy(py);
-                new.symmetric_difference_with(other)?;
-                Ok(new)
+            /// Like `set.difference`, the first operand is taken by
+            /// [`set_difference_into`] and the rest removed element by element.
+            #[pyo3(signature = (*others))]
+            fn difference(slf: &Bound<Self>, others: &Bound<PyTuple>) -> PyResult<Self> {
+                let mut first = true;
+                Self::fold_copy(slf, others, |s, o| {
+                    if std::mem::take(&mut first) {
+                        set_difference_into(s.0, o, o.py())
+                    } else {
+                        set_remove_all(s, o, o.py())
+                    }
+                })
+            }
+
+            fn symmetric_difference(slf: &Bound<Self>, other: &Bound<PyAny>) -> PyResult<Self> {
+                Self::fold_copy(slf, [other.clone()], |s, o| {
+                    set_symmetric_difference_with(s, o, o.py())
+                })
             }
 
             #[pyo3(signature = (*others))]
             fn update(slf: &Bound<Self>, others: &Bound<PyTuple>) -> PyResult<()> {
-                Self::fold_in_place(slf, others, false, Self::add_all)
+                Self::fold_in_place(slf, others, false, |s, o| set_add_all(s, o, o.py()))
             }
 
             #[pyo3(signature = (*others))]
@@ -2094,68 +3056,66 @@ macro_rules! define_set_classes {
 
             #[pyo3(signature = (*others))]
             fn difference_update(slf: &Bound<Self>, others: &Bound<PyTuple>) -> PyResult<()> {
-                Self::fold_in_place(slf, others, true, Self::remove_all)
+                Self::fold_in_place(slf, others, true, |s, o| set_remove_all(s, o, o.py()))
             }
 
             fn symmetric_difference_update(
                 slf: &Bound<Self>,
                 other: &Bound<PyAny>,
             ) -> PyResult<()> {
-                Self::apply_in_place(slf, other, true, false, Self::symmetric_difference_with)
+                Self::apply_in_place(slf, other, true, false, |s, o| {
+                    set_symmetric_difference_with(s, o, o.py())
+                })
             }
 
-            fn __eq__(&self, other: &Bound<PyAny>) -> PyResult<bool> {
-                dispatch_same_type!(set_eq, &self.inner, other)
+            fn __eq__(slf: &Bound<Self>, other: &Bound<PyAny>) -> PyResult<bool> {
+                set_eq(slf, other, slf.py())
             }
 
-            fn __or__(&self, other: &Bound<PyAny>, py: Python) -> PyResult<Self> {
-                let mut new = self.copy(py);
-                new.add_all(other)?;
-                Ok(new)
+            fn __or__(slf: &Bound<Self>, other: &Bound<PyAny>) -> PyResult<Self> {
+                Self::fold_copy(slf, [other.clone()], |s, o| set_add_all(s, o, o.py()))
             }
 
-            fn __ror__(&self, other: &Bound<PyAny>, py: Python) -> PyResult<Self> {
+            fn __ror__(slf: &Bound<Self>, other: &Bound<PyAny>) -> PyResult<Self> {
                 // Union is commutative for membership; result keeps this backend.
-                self.__or__(other, py)
+                Self::__or__(slf, other)
             }
 
-            fn __and__(&self, other: &Bound<PyAny>, py: Python) -> PyResult<Self> {
-                let mut new = self.copy(py);
-                new.retain_in(other, py)?;
-                Ok(new)
+            fn __and__(slf: &Bound<Self>, other: &Bound<PyAny>) -> PyResult<Self> {
+                Self::intersect_all(slf, [other.clone()], slf.py())
             }
 
-            fn __rand__(&self, other: &Bound<PyAny>, py: Python) -> PyResult<Self> {
-                self.__and__(other, py)
+            fn __rand__(slf: &Bound<Self>, other: &Bound<PyAny>) -> PyResult<Self> {
+                Self::__and__(slf, other)
             }
 
-            fn __sub__(&self, other: &Bound<PyAny>, py: Python) -> PyResult<Self> {
-                let mut new = self.copy(py);
-                new.remove_all(other)?;
-                Ok(new)
+            fn __sub__(slf: &Bound<Self>, other: &Bound<PyAny>) -> PyResult<Self> {
+                Self::fold_copy(slf, [other.clone()], |s, o| {
+                    set_difference_into(s.0, o, o.py())
+                })
             }
 
-            /// `other - self`: fill a fresh set of this backend from `other`,
-            /// then drop every element of `self`.
-            fn __rsub__(&self, other: &Bound<PyAny>) -> PyResult<Self> {
+            /// `other - slf`: fill a fresh set of this backend from `other`,
+            /// then drop every element of `slf`.
+            fn __rsub__(slf: &Bound<Self>, other: &Bound<PyAny>) -> PyResult<Self> {
+                let py = slf.py();
                 let mut new = Self::from_inner($Inner::new());
-                set_add_all(&mut new.inner, other, None)?;
-                for value in &self.inner {
-                    set_remove(&mut new.inner, value, other.py())?;
-                }
+                let mut acc = Private(&mut new);
+                set_add_all(&mut acc, other, py)?;
+                set_remove_all(&mut acc, slf.as_any(), py)?;
                 Ok(new)
             }
 
-            fn __xor__(&self, other: &Bound<PyAny>, py: Python) -> PyResult<Self> {
-                self.symmetric_difference(other, py)
+            fn __xor__(slf: &Bound<Self>, other: &Bound<PyAny>) -> PyResult<Self> {
+                Self::symmetric_difference(slf, other)
             }
 
-            fn __rxor__(&self, other: &Bound<PyAny>, py: Python) -> PyResult<Self> {
-                self.symmetric_difference(other, py)
+            fn __rxor__(slf: &Bound<Self>, other: &Bound<PyAny>) -> PyResult<Self> {
+                Self::symmetric_difference(slf, other)
             }
 
             fn __ior__(slf: &Bound<Self>, other: &Bound<PyAny>) -> PyResult<()> {
-                Self::apply_in_place(slf, other, false, true, Self::add_all)
+                Self::apply_in_place(slf, other, false, true, |s, o| set_add_all(s, o, o.py()))
             }
 
             fn __iand__(slf: &Bound<Self>, other: &Bound<PyAny>, py: Python) -> PyResult<()> {
@@ -2163,7 +3123,7 @@ macro_rules! define_set_classes {
             }
 
             fn __isub__(slf: &Bound<Self>, other: &Bound<PyAny>) -> PyResult<()> {
-                Self::apply_in_place(slf, other, true, true, Self::remove_all)
+                Self::apply_in_place(slf, other, true, true, |s, o| set_remove_all(s, o, o.py()))
             }
 
             fn __ixor__(slf: &Bound<Self>, other: &Bound<PyAny>) -> PyResult<()> {

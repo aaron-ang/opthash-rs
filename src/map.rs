@@ -810,6 +810,24 @@ where
         self.remove_entry_in_place(key)
     }
 
+    /// Find `key`, then remove its entry only if `confirm` returns `true`;
+    /// `Err` if it returned `false`, which leaves the map untouched.
+    #[cfg(feature = "python")]
+    pub(crate) fn remove_entry_confirmed<Q>(
+        &mut self,
+        key: &Q,
+        confirm: impl FnOnce() -> bool,
+    ) -> Result<Option<(K, V)>, ()>
+    where
+        Q: Hash + Equivalent<K> + ?Sized,
+    {
+        let loc = self.find_location(key);
+        if !confirm() {
+            return Err(());
+        }
+        Ok(loc.map(|loc| self.table.remove(loc)))
+    }
+
     /// Returns `N` disjoint mutable references, `None` for absent keys.
     ///
     /// # Panics
