@@ -1075,6 +1075,9 @@ where
     A: Write<Coll: Keyed<Table = MapTable<P>>>,
 {
     let len = dict.0.len();
+    // Before 3.13, `dict.update` raises once an entry is added to `dict`;
+    // from 3.13, once its size changes.
+    let end = update_stops_at_added(dict.0.py()).then(|| dict.end());
     let mut copy = acc.write(|m| {
         m.table_mut().reserve(len);
         DistinctCopy::start(m)
@@ -1090,11 +1093,22 @@ where
         if !copied {
             map_insert(acc, key.as_key(), &v)?;
         }
-        if dict.0.len() != len {
+        let mutated = match end {
+            Some(end) => dict.has_entry_from(end),
+            None => dict.0.len() != len,
+        };
+        if mutated {
             return Err(PyRuntimeError::new_err("dict mutated during update"));
         }
     }
     Ok(())
+}
+
+/// Whether this Python's `dict.update` stops at an entry added to its
+/// operand, as before 3.13, rather than at a change in its size.
+fn update_stops_at_added(py: Python) -> bool {
+    static ADDS: PyOnceLock<bool> = PyOnceLock::new();
+    *ADDS.get_or_init(py, || py.version_info() < (3, 13))
 }
 
 /// `other` as a `dict` if `dict.update` reads its table: a `dict` whose
@@ -1413,6 +1427,27 @@ where
 struct LockedDict<'a, 'py>(&'a Bound<'py, PyDict>);
 
 impl<'py> LockedDict<'_, 'py> {
+    /// The position past the last entry, from which [`Self::has_entry_from`]
+    /// sees only entries added since.
+    fn end(&self) -> ffi::Py_ssize_t {
+        let mut pos = 0;
+        // SAFETY: `dict` is live and, inside its critical section,
+        // unchanged during each call; null key and value outputs are allowed.
+        while unsafe {
+            ffi::PyDict_Next(self.0.as_ptr(), &mut pos, ptr::null_mut(), ptr::null_mut())
+        } != 0
+        {}
+        pos
+    }
+
+    /// Whether an entry sits at or after `pos`.
+    fn has_entry_from(&self, mut pos: ffi::Py_ssize_t) -> bool {
+        // SAFETY: as in `end`.
+        unsafe {
+            ffi::PyDict_Next(self.0.as_ptr(), &mut pos, ptr::null_mut(), ptr::null_mut()) != 0
+        }
+    }
+
     /// The entry at or after `pos`, advancing `pos` past it. Like
     /// `dict.update`'s walk, an entry index stays valid when Python code
     /// changes the dict between calls.

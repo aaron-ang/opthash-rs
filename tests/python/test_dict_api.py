@@ -867,9 +867,10 @@ def test_eq_with_colliding_dict_key_runs_outside_the_borrow(map_cls):
     assert _eq_with_colliding_dict_key(map_cls) == _eq_with_colliding_dict_key(dict)
 
 
-def _update_from_dict_swapping_keys(make):
-    """`update` from a dict whose key `__eq__` deletes a visited key and adds
-    a new one, so the size stays put: (result, sorted repr of the keys)."""
+def _update_from_dict_swapping_keys(make, add):
+    """`update` from a dict whose key `__eq__` deletes a visited key and, with
+    `add`, adds a new one, so the size stays put: (result, sorted repr of the
+    keys)."""
     target = make()
     source = {}
 
@@ -880,7 +881,8 @@ def _update_from_dict_swapping_keys(make):
         def __eq__(self, other):
             if "a" in source:
                 del source["a"]
-                source["z"] = 0
+                if add:
+                    source["z"] = 0
             return False
 
     target[Swap()] = 0
@@ -897,9 +899,10 @@ def _update_from_dict_swapping_keys(make):
     )
 
 
-def test_update_from_dict_that_swaps_keys_matches_dict(map_cls):
-    assert _update_from_dict_swapping_keys(map_cls) == _update_from_dict_swapping_keys(
-        dict
+@pytest.mark.parametrize("add", [True, False])
+def test_update_from_dict_that_swaps_keys_matches_dict(map_cls, add):
+    assert _update_from_dict_swapping_keys(map_cls, add) == (
+        _update_from_dict_swapping_keys(dict, add)
     )
 
 
