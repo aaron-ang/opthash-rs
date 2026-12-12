@@ -461,6 +461,9 @@ where
     }
 }
 
+// Forced inline: `contains`, `get`, `remove` and `take` each forward to the
+// map's keyed operation, which already settles whether its lookup runs in the
+// caller.
 #[allow(clippy::inline_always)]
 impl<T, P> HashSet<T, P>
 where
@@ -470,32 +473,48 @@ where
     crate::macros::keyed_methods! {
         key = T;
 
-        /// Returns `true` if the set contains a value equal to `value`.
-        #[must_use]
-        pub fn contains<Q>(&self, value: &Q) -> bool => contains_in_place, contains_by_call {
-            self.map.contains_key(value)
-        }
-
-        /// Returns a reference to the value equal to `value`, if any.
-        #[must_use]
-        pub fn get<Q>(&self, value: &Q) -> Option<&T> => get_in_place, get_by_call {
-            self.map.get_key_value(value).map(|(k, ())| k)
-        }
-
         /// Inserts `value`. Returns `true` if it was newly added.
         pub fn insert(&mut self, value: T) -> bool => insert_in_place, insert_by_call {
             self.map.insert(value, ()).is_none()
         }
+    }
 
-        /// Removes the value equal to `value`. Returns whether it was present.
-        pub fn remove<Q>(&mut self, value: &Q) -> bool => remove_in_place, remove_by_call {
-            self.map.remove(value).is_some()
-        }
+    /// Returns `true` if the set contains a value equal to `value`.
+    #[must_use]
+    #[inline(always)]
+    pub fn contains<Q>(&self, value: &Q) -> bool
+    where
+        Q: Hash + Equivalent<T> + ?Sized,
+    {
+        self.map.contains_key(value)
+    }
 
-        /// Removes and returns the value equal to `value`, if any.
-        pub fn take<Q>(&mut self, value: &Q) -> Option<T> => take_in_place, take_by_call {
-            self.map.remove_entry(value).map(|(k, ())| k)
-        }
+    /// Returns a reference to the value equal to `value`, if any.
+    #[must_use]
+    #[inline(always)]
+    pub fn get<Q>(&self, value: &Q) -> Option<&T>
+    where
+        Q: Hash + Equivalent<T> + ?Sized,
+    {
+        self.map.get_key_value(value).map(|(k, ())| k)
+    }
+
+    /// Removes the value equal to `value`. Returns whether it was present.
+    #[inline(always)]
+    pub fn remove<Q>(&mut self, value: &Q) -> bool
+    where
+        Q: Hash + Equivalent<T> + ?Sized,
+    {
+        self.map.remove(value).is_some()
+    }
+
+    /// Removes and returns the value equal to `value`, if any.
+    #[inline(always)]
+    pub fn take<Q>(&mut self, value: &Q) -> Option<T>
+    where
+        Q: Hash + Equivalent<T> + ?Sized,
+    {
+        self.map.remove_entry(value).map(|(k, ())| k)
     }
 
     /// Inserts `value` if absent, then returns a reference to the stored value.
