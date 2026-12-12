@@ -117,6 +117,32 @@ def test_copies_of_distinct_keys_do_not_compare(map_cls, set_cls, keys):
     assert len(s.copy()) == len(set_cls(s)) == len(set_cls(plain)) == 2
 
 
+def _assert_one_behind_raises(keys, make, op, snapshot):
+    """Run `op` on a fresh `make(first, second)` with each of two colliding
+    keys. Which key a lookup compares first is the backend's choice, so
+    exactly one call raises: the one for the key behind the other. That call
+    changes nothing and keeps iterators valid."""
+    first, second = keys
+    raised = 0
+    for behind in (second, first):
+        coll = make(first, second)
+        expected = snapshot(coll)
+        it = iter(coll)
+        arm()
+        try:
+            op(coll, behind)
+        except ValueError as error:
+            assert "eq" in str(error)
+        else:
+            continue
+        finally:
+            Key.armed = False
+        raised += 1
+        assert snapshot(coll) == expected
+        assert next(it) in (first, second)
+    assert raised == 1
+
+
 @pytest.mark.parametrize(
     "op",
     [
@@ -127,26 +153,9 @@ def test_copies_of_distinct_keys_do_not_compare(map_cls, set_cls, keys):
     ],
 )
 def test_map_op_on_key_behind_raising_key_changes_nothing(map_cls, keys, op):
-    first, second = keys
-    # Which of two colliding keys a lookup compares first is the backend's
-    # choice, so the key behind the other is the one whose lookup raises.
-    raised = 0
-    for behind in (second, first):
-        m = map_cls({first: 1, second: 2})
-        it = iter(m)
-        arm()
-        try:
-            op(m, behind)
-        except ValueError as error:
-            assert "eq" in str(error)
-        else:
-            continue
-        finally:
-            Key.armed = False
-        raised += 1
-        assert dict(m.items()) == {first: 1, second: 2}
-        assert next(it) in (first, second)
-    assert raised == 1
+    _assert_one_behind_raises(
+        keys, lambda a, b: map_cls({a: 1, b: 2}), op, lambda m: dict(m.items())
+    )
 
 
 @pytest.mark.parametrize(
@@ -160,22 +169,9 @@ def test_map_op_on_key_behind_raising_key_changes_nothing(map_cls, keys, op):
     ],
 )
 def test_set_op_on_element_behind_raising_element_changes_nothing(set_cls, keys, op):
-    first, second = keys
-    # As for the map: the element behind the other is the one that raises.
-    raised = 0
-    for behind in (second, first):
-        s = set_cls([first, second])
-        it = iter(s)
-        arm()
-        try:
-            op(s, behind, set_cls)
-        except ValueError as error:
-            assert "eq" in str(error)
-        else:
-            continue
-        finally:
-            Key.armed = False
-        raised += 1
-        assert set(s) == {first, second}
-        assert next(it) in (first, second)
-    assert raised == 1
+    _assert_one_behind_raises(
+        keys,
+        lambda a, b: set_cls([a, b]),
+        lambda s, k: op(s, k, set_cls),
+        set,
+    )

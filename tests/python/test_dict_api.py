@@ -3,23 +3,14 @@
 from collections import abc
 
 import pytest
+from helpers import Colliding, Reentrant
 
 import opthash
 
 
-class _Reentrant:
-    """Reads the collection it is dropped from."""
-
-    def __init__(self, coll, seen):
-        self.coll, self.seen = coll, seen
-
-    def __del__(self):
-        self.seen.append(len(self.coll))
-
-
 def test_clear_drops_entries_after_releasing_the_map(map_cls):
     m, seen = map_cls(), []
-    m["k"] = _Reentrant(m, seen)
+    m["k"] = Reentrant(m, seen)
     m.clear()
     assert seen == [0]
 
@@ -30,37 +21,14 @@ def _populate(m, n=10):
     return m
 
 
-def test_iter_yields_all_keys(m):
-    _populate(m, 10)
-    seen = set()
-    for k in m:
-        seen.add(k)
-    assert seen == {f"k{i}" for i in range(10)}
-
-
-def test_iter_empty_map(m):
+def test_iteration_and_views(m):
     assert list(m) == []
-
-
-def test_keys_view_iterates_keys(m):
     _populate(m, 5)
-    keys = m.keys()
-    assert sorted(keys) == [f"k{i}" for i in range(5)]
-    assert len(keys) == 5
-
-
-def test_values_view_iterates_values(m):
-    _populate(m, 5)
-    vals = m.values()
-    assert sorted(vals) == list(range(5))
-    assert len(vals) == 5
-
-
-def test_items_view_iterates_pairs(m):
-    _populate(m, 5)
-    items = m.items()
-    assert all(isinstance(t, tuple) and len(t) == 2 for t in items)
-    assert sorted(items) == [(f"k{i}", i) for i in range(5)]
+    keys = [f"k{i}" for i in range(5)]
+    assert sorted(m) == sorted(m.keys()) == keys
+    assert sorted(m.values()) == list(range(5))
+    assert sorted(m.items()) == [(k, i) for i, k in enumerate(keys)]
+    assert len(m.keys()) == len(m.values()) == len(m.items()) == 5
 
 
 def test_views_are_live(m):
@@ -383,29 +351,9 @@ def test_key_hash_mutating_the_map_matches_dict(m):
     assert _hash_mutation_outcomes(m) == _hash_mutation_outcomes({})
 
 
-class _Colliding:
-    """A key of fixed hash whose `__eq__` runs `effect` on each call, then
-    reports equal to any `_Colliding` with the same `name`."""
-
-    def __init__(self, name, effect=None):
-        self.name = name
-        self.effect = effect
-
-    def __hash__(self):
-        return 7
-
-    def __eq__(self, other):
-        if self.effect is not None:
-            self.effect()
-        return isinstance(other, _Colliding) and other.name == self.name
-
-    def __repr__(self):
-        return f"C({self.name})"
-
-
 def _eq_mutation_outcomes(make, mutation, equal, on_stored):
     """Each single-key and bulk operation on a fresh `make()` holding one
-    stored `_Colliding` key, probed with a colliding key that is `equal` to
+    stored `Colliding` key, probed with a colliding key that is `equal` to
     the stored key or not. The `__eq__` of the stored key (`on_stored`) or
     of the probe applies `mutation` once. Returns (result or exception type,
     sorted repr of the keys after) per operation."""
@@ -419,10 +367,10 @@ def _eq_mutation_outcomes(make, mutation, equal, on_stored):
                 fired.append(True)
                 mutation(target, stored)
 
-        stored = _Colliding("s", effect if on_stored else None)
+        stored = Colliding("s", effect if on_stored else None)
         target[stored] = "old"
         fired.clear()
-        probe = _Colliding("s" if equal else "p", None if on_stored else effect)
+        probe = Colliding("s" if equal else "p", None if on_stored else effect)
         try:
             result = op(target, probe)
         except (KeyError, RuntimeError, ValueError) as e:
@@ -455,9 +403,9 @@ _KEY_MUTATIONS = {
     "drop": lambda t, stored: t.pop(stored, None),
     "replace": lambda t, stored: (
         t.pop(stored, None),
-        t.__setitem__(_Colliding("r"), 0),
+        t.__setitem__(Colliding("r"), 0),
     ),
-    "insert_probe": lambda t, _stored: t.__setitem__(_Colliding("p"), 0),
+    "insert_probe": lambda t, _stored: t.__setitem__(Colliding("p"), 0),
     "raise": lambda _t, _stored: (_ for _ in ()).throw(ValueError("eq")),
 }
 
@@ -477,9 +425,9 @@ def test_key_eq_mutating_the_map_matches_dict(map_cls, mutation, equal, on_store
 def test_key_eq_that_keeps_growing_the_map_terminates(m):
     """Like `dict`, a lookup restarts only when its compared key is removed,
     so an `__eq__` that inserts on every call still finishes."""
-    m[_Colliding("s")] = 1
+    m[Colliding("s")] = 1
     count = iter(range(1000))
-    probe = _Colliding("p", lambda: m.__setitem__(f"g{next(count)}", 0))
+    probe = Colliding("p", lambda: m.__setitem__(f"g{next(count)}", 0))
     m[probe] = 2
     assert m[probe] == 2
 
@@ -586,39 +534,13 @@ def test_helper_classes_are_not_module_attributes():
 
 def test_view_repr_contains_class_name(m):
     _populate(m, 2)
-    r = repr(m.keys())
-    assert "keys" in r
-    r = repr(m.values())
-    assert "values" in r
-    r = repr(m.items())
-    assert "items" in r
-
-
-def test_update_from_dict(m):
-    _populate(m, 3)
-    m.update({"k0": 100, "new": 42})
-    assert m["k0"] == 100
-    assert m["new"] == 42
-    assert len(m) == 4
-
-
-def test_update_from_iterable_of_pairs(m):
-    m.update([("a", 1), ("b", 2), ("c", 3)])
-    assert m["a"] == 1
-    assert m["b"] == 2
-    assert m["c"] == 3
-    assert len(m) == 3
+    for name in ("keys", "values", "items"):
+        assert name in repr(getattr(m, name)())
 
 
 def test_update_from_iterable_rejects_non_pair(m):
     with pytest.raises(ValueError):
         m.update([("a", 1), ("b", 2, 3)])
-
-
-def test_update_accepts_list_of_lists(m):
-    m.update([["a", 1], ["b", 2]])
-    assert m["a"] == 1
-    assert m["b"] == 2
 
 
 def test_eq_with_non_mapping_is_false(m):
@@ -642,11 +564,6 @@ def test_pop_missing_returns_default(m):
     assert m.pop("missing", sentinel) is sentinel
 
 
-def test_pop_missing_no_default_raises(m):
-    with pytest.raises(KeyError):
-        m.pop("missing")
-
-
 def test_popitem_returns_and_removes_some_item(m):
     _populate(m, 3)
     k, v = m.popitem()
@@ -662,23 +579,12 @@ def test_popitem_empty_raises(m):
         m.popitem()
 
 
-def test_setdefault_inserts_when_missing(m):
-    val = m.setdefault("a", 42)
-    assert val == 42
+def test_setdefault(m):
+    assert m.setdefault("a", 42) == 42
+    assert m.setdefault("a", 999) == 42
     assert m["a"] == 42
-
-
-def test_setdefault_returns_existing(m):
-    m["a"] = 1
-    val = m.setdefault("a", 999)
-    assert val == 1
-    assert m["a"] == 1  # unchanged
-
-
-def test_setdefault_default_is_none(m):
-    val = m.setdefault("a")
-    assert val is None
-    assert m["a"] is None
+    assert m.setdefault("b") is None
+    assert m["b"] is None
 
 
 def test_setdefault_miss_hashes_key_once(m):

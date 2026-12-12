@@ -106,23 +106,20 @@ def test_repr_may_change_the_map(m):
     assert len(m) == 2
 
 
-def test_init_from_dict(map_cls):
-    m = map_cls({"a": 1, "b": 2})
-    assert len(m) == 2
-    assert m["a"] == 1 and m["b"] == 2
-
-
-def test_init_from_iterable_of_pairs(map_cls):
-    m = map_cls([("a", 1), ("b", 2)])
-    assert len(m) == 2
-    assert m["a"] == 1 and m["b"] == 2
-
-
-def test_init_from_other_map(map_cls):
-    src = map_cls({"a": 1, "b": 2})
-    m = map_cls(src)
-    assert len(m) == 2
-    assert m["a"] == 1 and m["b"] == 2
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(lambda _cls: {"a": 1, "b": 2}, id="dict"),
+        pytest.param(lambda _cls: [("a", 1), ("b", 2)], id="pairs"),
+        pytest.param(lambda _cls: [["a", 1], ["b", 2]], id="lists"),
+        pytest.param(lambda cls: cls({"a": 1, "b": 2}), id="same_type"),
+    ],
+)
+def test_init_and_update_from_source(map_cls, source):
+    assert dict(map_cls(source(map_cls))) == {"a": 1, "b": 2}
+    m = map_cls(a=0, c=3)
+    m.update(source(map_cls))
+    assert dict(m) == {"a": 1, "b": 2, "c": 3}
 
 
 def test_init_with_capacity_kwarg_only(map_cls):

@@ -1,6 +1,6 @@
 /// Empty-slot sentinel control byte.
 pub(crate) const CTRL_EMPTY: u8 = 0;
-/// Tombstone sentinel; like `CTRL_EMPTY` it leaves `OCCUPIED_BIT` clear.
+/// Tombstone sentinel control byte.
 pub(crate) const CTRL_TOMBSTONE: u8 = 0x01;
 /// Set on every occupied control byte and on neither sentinel, so a group
 /// scan tells live slots from free ones by the sign bit alone.

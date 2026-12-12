@@ -76,9 +76,8 @@ impl PreparedElasticRoute {
 
 const _: () = assert!(mem::size_of::<PreparedElasticRoute>() == 8);
 
-/// Full probe-schedule length per level count, computed at compile time so
-/// construction, resize, and clone size the schedule without walking every
-/// level's probes.
+/// Full probe-schedule length per level count, so sizing a schedule walks
+/// no probes.
 pub(super) const PROBE_SCHEDULE_CAPACITY: [usize; MAX_LEVELS + 1] = {
     let mut capacities = [0; MAX_LEVELS + 1];
     let mut level = 0;

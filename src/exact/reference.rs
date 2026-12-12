@@ -1,3 +1,6 @@
+//! Scalar models of the paper's Elastic and Funnel algorithms, which the
+//! backend tests hold the tables against.
+
 use alloc::vec;
 use alloc::vec::Vec;
 use core::num::{NonZeroU32, NonZeroU64, NonZeroU128, NonZeroUsize};
@@ -452,7 +455,16 @@ impl<O: ProbeOracle> ScalarFunnel<O> {
         .map(|probe| probe.index)
     }
 
-    #[allow(clippy::too_many_lines)]
+    /// The walk's outcome at `location`: a hit, the vacancy it stops at, or
+    /// `None` to go on.
+    fn visit(&self, identity: u64, location: ScalarFunnelLocation) -> Option<ScalarFunnelSearch> {
+        match self.slots[location.global_slot()] {
+            Some(stored) if stored == identity => Some(ScalarFunnelSearch::Hit(location)),
+            Some(_) => None,
+            None => Some(ScalarFunnelSearch::Vacant(location)),
+        }
+    }
+
     pub(crate) fn search(
         &self,
         identity: u64,
@@ -472,31 +484,14 @@ impl<O: ProbeOracle> ScalarFunnel<O> {
             let bucket = ((u128::from(word) * bucket_count as u128) >> u64::BITS) as usize;
             for slot_in_bucket in 0..self.plan.beta() {
                 logical_probes += 1;
-                let global_slot = offset + bucket * self.plan.beta() + slot_in_bucket;
-                match self.slots[global_slot] {
-                    Some(stored) if stored == identity => {
-                        return Ok((
-                            ScalarFunnelSearch::Hit(ScalarFunnelLocation::Ordinary {
-                                level,
-                                bucket,
-                                slot_in_bucket,
-                                global_slot,
-                            }),
-                            logical_probes,
-                        ));
-                    }
-                    Some(_) => {}
-                    None => {
-                        return Ok((
-                            ScalarFunnelSearch::Vacant(ScalarFunnelLocation::Ordinary {
-                                level,
-                                bucket,
-                                slot_in_bucket,
-                                global_slot,
-                            }),
-                            logical_probes,
-                        ));
-                    }
+                let location = ScalarFunnelLocation::Ordinary {
+                    level,
+                    bucket,
+                    slot_in_bucket,
+                    global_slot: offset + bucket * self.plan.beta() + slot_in_bucket,
+                };
+                if let Some(found) = self.visit(identity, location) {
+                    return Ok((found, logical_probes));
                 }
             }
         }
@@ -509,27 +504,12 @@ impl<O: ProbeOracle> ScalarFunnel<O> {
                 self.plan.special_primary_len(),
             )?;
             logical_probes += 1;
-            let global_slot = self.primary_offset + slot;
-            match self.slots[global_slot] {
-                Some(stored) if stored == identity => {
-                    return Ok((
-                        ScalarFunnelSearch::Hit(ScalarFunnelLocation::SpecialPrimary {
-                            slot,
-                            global_slot,
-                        }),
-                        logical_probes,
-                    ));
-                }
-                Some(_) => {}
-                None => {
-                    return Ok((
-                        ScalarFunnelSearch::Vacant(ScalarFunnelLocation::SpecialPrimary {
-                            slot,
-                            global_slot,
-                        }),
-                        logical_probes,
-                    ));
-                }
+            let location = ScalarFunnelLocation::SpecialPrimary {
+                slot,
+                global_slot: self.primary_offset + slot,
+            };
+            if let Some(found) = self.visit(identity, location) {
+                return Ok((found, logical_probes));
             }
         }
 
@@ -548,31 +528,15 @@ impl<O: ProbeOracle> ScalarFunnel<O> {
         for slot_in_bucket in 0..self.plan.fallback_bucket_width() {
             for bucket in [bucket_a, bucket_b] {
                 logical_probes += 1;
-                let global_slot = self.fallback_offset
-                    + bucket * self.plan.fallback_bucket_width()
-                    + slot_in_bucket;
-                match self.slots[global_slot] {
-                    Some(stored) if stored == identity => {
-                        return Ok((
-                            ScalarFunnelSearch::Hit(ScalarFunnelLocation::SpecialFallback {
-                                bucket,
-                                slot_in_bucket,
-                                global_slot,
-                            }),
-                            logical_probes,
-                        ));
-                    }
-                    Some(_) => {}
-                    None => {
-                        return Ok((
-                            ScalarFunnelSearch::Vacant(ScalarFunnelLocation::SpecialFallback {
-                                bucket,
-                                slot_in_bucket,
-                                global_slot,
-                            }),
-                            logical_probes,
-                        ));
-                    }
+                let location = ScalarFunnelLocation::SpecialFallback {
+                    bucket,
+                    slot_in_bucket,
+                    global_slot: self.fallback_offset
+                        + bucket * self.plan.fallback_bucket_width()
+                        + slot_in_bucket,
+                };
+                if let Some(found) = self.visit(identity, location) {
+                    return Ok((found, logical_probes));
                 }
             }
         }
@@ -647,5 +611,4 @@ impl<O: ProbeOracle> ScalarFunnel<O> {
     }
 }
 
-#[cfg(test)]
 mod tests;

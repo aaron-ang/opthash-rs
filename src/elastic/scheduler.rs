@@ -9,28 +9,23 @@ use super::level::Level;
 /// Schedule paper batches and allocation-epoch boundaries.
 ///
 /// The active batch is a function of the live count alone: batch `i` covers
-/// positions in `[batch_ends[i-1], batch_ends[i])`, the prefix-sum test the
-/// scalar oracle applies, so under deletion it tracks occupancy rather than
-/// an insert tally.
+/// `[batch_ends[i-1], batch_ends[i])`, the scalar oracle's prefix-sum test,
+/// so under deletion it tracks occupancy rather than an insert tally.
 ///
-/// It also counts removals, in the word next to the gate a removal closes:
-/// `repr(C)` keeps the two adjacent, so a removal writes both together. It
-/// also keeps the gate first, next to the placed count an insert reads with
-/// it.
+/// `repr(C)` keeps the gate first, beside the placed count an insert reads
+/// with it, and the removal count next, so a removal writes both together.
 #[derive(Clone)]
 #[repr(C)]
 pub(crate) struct BatchScheduler {
-    /// Exclusive bound of the cached batch's settled inserts, on the table's
-    /// placed count: the lower of `batch_end` and `settled_limit` plus the
-    /// removals the placed count still holds, or less where the
-    /// [`SettledPlan`](super::settled::SettledPlan) it opened on ends sooner, or zero since a removal or
-    /// a re-sync. Every path that lowers the table's live count or changes
-    /// those removals, and every insert that is not a settled one, closes it
-    /// through [`Self::note_removal`] or [`Self::close`], or re-syncs the
-    /// batch, and only the table raises it, to a plan's end and no further
-    /// than [`Self::reopened_end`], so a placed count under this bound is a
-    /// live count inside the cached batch that only settled inserts reached
-    /// since the gate opened.
+    /// Exclusive bound on the placed count for the cached batch's settled
+    /// inserts: [`Self::reopened_end`], or less where the
+    /// [`SettledPlan`](super::settled::SettledPlan) ends sooner, or zero once
+    /// closed. Every path that lowers the live count or changes the removals
+    /// the placed count holds, and every insert that is not settled, closes
+    /// it ([`Self::note_removal`], [`Self::close`]) or re-syncs the batch;
+    /// only the table raises it, to a plan's end. So a placed count under
+    /// this bound is a live count inside the cached batch that only settled
+    /// inserts reached since the gate opened.
     pub(super) settled_end: usize,
     /// Removals the table's filter still tolerates, counted down from
     /// [`membership::refresh_deletes`](crate::membership::refresh_deletes) less one, so the removal that
@@ -95,8 +90,7 @@ impl BatchScheduler {
         placed < self.settled_end
     }
 
-    /// Records a removal: counts it and closes the settled gate, whatever
-    /// the live count, with no test of where the count fell.
+    /// Counts a removal and closes the settled gate unconditionally.
     #[inline]
     pub(super) fn note_removal(&mut self) {
         self.deletes_left = self.deletes_left.wrapping_sub(1);
@@ -190,9 +184,8 @@ impl BatchScheduler {
         self.clone().target(len)
     }
 
-    /// Distinguish bootstrap placement from the level pair for later batches,
-    /// for a table holding `len` live entries. Re-syncs the cached batch when
-    /// `len` has left its window; the common case is two compares.
+    /// The batch target for a table holding `len` live entries, re-syncing
+    /// the cached batch when `len` has left its window.
     #[inline]
     pub(super) fn target(&mut self, len: usize) -> BatchTarget {
         if !self.covers(len) {

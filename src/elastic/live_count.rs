@@ -21,18 +21,13 @@ use crate::raw::arena::SlotEntry;
 pub(super) struct LiveCount(u32);
 
 impl LiveCount {
-    /// Counts one live entry turned into a tombstone, which raises
-    /// `tombstones` by one. The stored count of the settled level may pass
-    /// below zero here, and comes back with its uncounted inserts.
+    /// Counts one live entry turned into a tombstone. The settled level's
+    /// stored count may pass below zero here, and comes back with its
+    /// uncounted inserts.
     ///
-    /// The two counts are the halves of one 64-bit value, tombstones low,
-    /// which a target with registers that wide moves by one subtraction;
-    /// the live count is the high half, where passing below zero borrows
-    /// from nothing.
-    ///
-    /// The entry was live, so `tombstones` is below the level's slots and
-    /// cannot carry into the live count. The callers assert that bound,
-    /// which takes the level.
+    /// The two counts move as one 64-bit subtraction, tombstones in the low
+    /// half. The entry was live, so `tombstones` is below the level's slots
+    /// and cannot carry into the live count; callers assert that bound.
     #[allow(clippy::cast_possible_truncation)]
     #[inline]
     pub(super) fn entomb_one(&mut self, tombstones: &mut u32) {
@@ -104,7 +99,6 @@ where
     S: BuildHasher,
     A: Allocator + Clone,
 {
-    /// Live entries.
     #[inline]
     pub(super) fn live(&self) -> usize {
         self.placed - self.stale_membership()

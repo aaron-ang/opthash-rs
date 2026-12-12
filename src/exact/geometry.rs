@@ -55,12 +55,9 @@ impl PaperConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`FunnelPlanError`] when the concrete Funnel domain
-    /// (`delta <= 1/8`, or equivalently `reserve_exponent >= 3`) is not met, a
-    /// derived parameter overflows, the paper's special-array interval has no
-    /// compatible length, or the ordinary levels have no positive exact
-    /// partition. The paper's remaining preconditions are asymptotic and carry
-    /// no concrete constant to check.
+    /// Returns [`FunnelPlanError`] when `delta > 1/8`, a derived parameter
+    /// overflows, or no special length tiles the layout. The paper's remaining
+    /// preconditions are asymptotic and carry no concrete constant to check.
     pub(crate) fn funnel_plan(&self) -> Result<FunnelPlan, FunnelPlanError> {
         if self.reserve_exponent < MIN_FUNNEL_RESERVE_EXPONENT {
             return Err(FunnelPlanError::ExponentBelowMinimum {
@@ -130,10 +127,7 @@ impl PaperConfig {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ConfigError {
     /// The paper array has fewer than two slots.
-    NTooSmall {
-        /// The rejected array size.
-        n: usize,
-    },
+    NTooSmall { n: usize },
     /// `delta = 1 / 2^d` was given the invalid exponent `d = 0`.
     ExponentZero,
 }
@@ -141,9 +135,9 @@ pub(crate) enum ConfigError {
 /// A derived Funnel geometry parameter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum FunnelPlanParameter {
-    /// The ordinary-level count `alpha = 4 * reserve_exponent + 10`.
+    /// [`FunnelPlan::alpha`].
     Alpha,
-    /// The ordinary bucket length `beta = 2 * reserve_exponent`.
+    /// [`FunnelPlan::beta`].
     Beta,
 }
 
@@ -151,17 +145,10 @@ pub(crate) enum FunnelPlanParameter {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum FunnelPlanError {
     /// Funnel requires `delta <= 1/8`, or equivalently `reserve_exponent >= 3`.
-    ExponentBelowMinimum {
-        /// The rejected exponent.
-        reserve_exponent: u32,
-        /// The smallest accepted exponent.
-        minimum: u32,
-    },
+    ExponentBelowMinimum { reserve_exponent: u32, minimum: u32 },
     /// A derived parameter cannot be represented exactly.
     DerivedParameterOverflow {
-        /// The parameter whose checked derivation failed.
         parameter: FunnelPlanParameter,
-        /// The input exponent used by the failed derivation.
         reserve_exponent: u32,
     },
     /// No special length supports the complete finite logical layout.
@@ -169,17 +156,15 @@ pub(crate) enum FunnelPlanError {
     /// This reports a finite tiling incompatibility, not a rejection of the
     /// paper's asymptotic theorem domain. A compatible length must leave a
     /// beta-divisible feasible ordinary partition and at least one complete
-    /// fallback bucket.
+    /// fallback bucket. `beta`, `loglog_ceiling` and `fallback_bucket_width`
+    /// are the [`FunnelPlan`] values of the same names.
     NoCompatibleSpecialLayout {
         /// `ceil(delta * n / 2)`.
         lower: usize,
         /// `floor(3 * delta * n / 4)`.
         upper: usize,
-        /// The required ordinary-bucket length.
         beta: usize,
-        /// `max(1, ceil(log2(ceil(log2(n)))))`.
         loglog_ceiling: usize,
-        /// The exact fallback bucket width `2 * loglog_ceiling`.
         fallback_bucket_width: usize,
     },
 }
@@ -194,6 +179,7 @@ pub(crate) struct ElasticPlan {
 }
 
 /// A pure logical Funnel geometry plan.
+///
 /// No table or region storage is allocated. The ordinary bucket counts are
 /// produced by an exact-size iterator. Among valid sequences, construction
 /// chooses a first count nearest the real-valued estimate

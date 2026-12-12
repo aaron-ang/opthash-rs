@@ -8,28 +8,8 @@ macro_rules! backend_suite {
             use std::sync::Arc;
             use std::sync::atomic::{AtomicUsize, Ordering};
 
-            use crate::support::{Deterministic, $TestMap as HashMap};
+            use crate::support::{Deterministic, DropCounter, $TestMap as HashMap};
             use opthash::$Entry as Entry;
-
-            /// Value whose drop bumps a shared counter; used by the
-            /// consuming-iterator tests to prove every element is dropped once.
-            struct DropCounter {
-                counter: Arc<AtomicUsize>,
-            }
-
-            impl DropCounter {
-                fn new(counter: &Arc<AtomicUsize>) -> Self {
-                    Self {
-                        counter: Arc::clone(counter),
-                    }
-                }
-            }
-
-            impl Drop for DropCounter {
-                fn drop(&mut self) {
-                    self.counter.fetch_add(1, Ordering::SeqCst);
-                }
-            }
 
             #[test]
             fn entry_and_modify_runs_on_occupied() {
@@ -281,7 +261,7 @@ macro_rules! backend_suite {
             fn into_values_drops_keys() {
                 struct DropKey {
                     id: usize,
-                    counter: Arc<AtomicUsize>,
+                    _drop: DropCounter,
                 }
                 impl std::hash::Hash for DropKey {
                     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
@@ -294,11 +274,6 @@ macro_rules! backend_suite {
                     }
                 }
                 impl Eq for DropKey {}
-                impl Drop for DropKey {
-                    fn drop(&mut self) {
-                        self.counter.fetch_add(1, Ordering::SeqCst);
-                    }
-                }
 
                 let counter = Arc::new(AtomicUsize::new(0));
                 let n: usize = 32;
@@ -307,7 +282,7 @@ macro_rules! backend_suite {
                     map.insert(
                         DropKey {
                             id: i,
-                            counter: Arc::clone(&counter),
+                            _drop: DropCounter::new(&counter),
                         },
                         i,
                     );

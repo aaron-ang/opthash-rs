@@ -212,60 +212,40 @@ macro_rules! set_suite {
                 }
             }
 
+            /// Element compared and hashed by its first field only, so a
+            /// replace can tell the stored element from the probe.
+            #[derive(Debug)]
+            struct Tagged<T>(T, u32);
+
+            impl<T: PartialEq> PartialEq for Tagged<T> {
+                fn eq(&self, other: &Self) -> bool {
+                    self.0 == other.0
+                }
+            }
+
+            impl<T: Eq> Eq for Tagged<T> {}
+
+            impl<T: Hash> Hash for Tagged<T> {
+                fn hash<H: Hasher>(&self, h: &mut H) {
+                    self.0.hash(h);
+                }
+            }
+
             #[test]
             fn test_replace() {
-                use core::hash;
-
-                #[derive(Debug)]
-                #[expect(dead_code)]
-                struct Foo(&'static str, i32);
-
-                impl PartialEq for Foo {
-                    fn eq(&self, other: &Self) -> bool {
-                        self.0 == other.0
-                    }
-                }
-
-                impl Eq for Foo {}
-
-                impl hash::Hash for Foo {
-                    fn hash<H: hash::Hasher>(&self, h: &mut H) {
-                        self.0.hash(h);
-                    }
-                }
-
                 let mut s = HashSet::new();
-                assert_eq!(s.replace(Foo("a", 1)), None);
+                assert_eq!(s.replace(Tagged("a", 1)), None);
                 assert_eq!(s.len(), 1);
-                assert_eq!(s.replace(Foo("a", 2)), Some(Foo("a", 1)));
+                assert_eq!(s.replace(Tagged("a", 2)).map(|old| old.1), Some(1));
                 assert_eq!(s.len(), 1);
 
                 let mut it = s.iter();
-                assert_eq!(it.next(), Some(&Foo("a", 2)));
-                assert_eq!(it.next(), None);
+                assert_eq!(it.next().map(|kept| kept.1), Some(2));
+                assert!(it.next().is_none());
             }
 
             #[test]
             fn test_replace_among_removals() {
-                use core::hash;
-
-                #[derive(Debug)]
-                struct Tagged(u32, u32);
-
-                impl PartialEq for Tagged {
-                    fn eq(&self, other: &Self) -> bool {
-                        self.0 == other.0
-                    }
-                }
-
-                impl Eq for Tagged {}
-
-                impl hash::Hash for Tagged {
-                    fn hash<H: hash::Hasher>(&self, h: &mut H) {
-                        self.0.hash(h);
-                    }
-                }
-
                 const KEYS: u32 = 2_000;
                 let mut s = HashSet::new();
                 for id in 0..KEYS {

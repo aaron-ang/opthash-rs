@@ -26,7 +26,7 @@ pub(crate) struct IdentityBuildHasher;
 /// assertions either hold or fail deterministically instead of flaking with
 /// the process's random seed.
 pub(crate) use foldhash::fast::FixedState as FixedHashBuilder;
-pub(crate) const FIXED_HASH_SEED: u64 = 0xD1B5_4A32_D192_ED03;
+const FIXED_HASH_SEED: u64 = 0xD1B5_4A32_D192_ED03;
 
 pub(crate) fn fixed_hasher() -> FixedHashBuilder {
     FixedHashBuilder::with_seed(FIXED_HASH_SEED)

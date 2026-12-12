@@ -14,7 +14,8 @@ use crate::{EpochSnapshot, ReserveFraction};
 
 /// Forward a family of [`HashSet`] constructors to the same-named
 /// [`map::HashMap`] constructor. `-> Self` items wrap the map directly;
-/// `-> Result<Self, TryBuildError>` items wrap the `Ok` value.
+/// `-> Result<Self, TryBuildError>` items wrap the `Ok` value and link the
+/// map constructor's `# Errors`.
 macro_rules! forward_constructors {
     () => {};
     (
@@ -36,6 +37,13 @@ macro_rules! forward_constructors {
         $($rest:tt)*
     ) => {
         $(#[$attr])*
+        ///
+        /// # Errors
+        ///
+        #[doc = concat!(
+            "As for [`HashMap::", stringify!($name),
+            "`](crate::hash_map::HashMap::", stringify!($name), ")."
+        )]
         pub fn $name($($arg: $ty),*) -> Result<Self, TryBuildError> {
             map::HashMap::$name($($arg),*).map(|map| Self { map })
         }
@@ -155,7 +163,9 @@ macro_rules! set_iter {
     };
 }
 
-/// Use a table backend to store unique values.
+/// A hash set generic over its table backend `P`, stored as a map to `()`;
+/// name it through [`ElasticHashSet`](crate::ElasticHashSet) or
+/// [`FunnelHashSet`](crate::FunnelHashSet).
 pub struct HashSet<T, P: TableBackend<T, ()>> {
     map: map::HashMap<T, (), P>,
 }
@@ -189,9 +199,6 @@ where
         pub fn with_capacity_and_reserve(capacity: usize, reserve: ReserveFraction) -> Self;
 
         /// Fallible exact-reserve constructor.
-        ///
-        /// # Errors
-        /// Returns [`TryBuildError`] for policy, capacity, or allocation failures.
         pub fn try_with_capacity_and_reserve(
             capacity: usize,
             reserve: ReserveFraction,
@@ -222,9 +229,6 @@ where
         pub fn with_capacity_and_reserve_fraction(capacity: usize, reserve_fraction: f64) -> Self;
 
         /// Fallible compatibility constructor for an exact dyadic `f64` reserve.
-        ///
-        /// # Errors
-        /// Returns [`TryBuildError`] for invalid input or construction failure.
         #[deprecated(
             since = "0.12.0",
             note = "convert with `ReserveFraction::try_from` and call `try_with_capacity_and_reserve`"
@@ -345,9 +349,6 @@ where
         ) -> Self;
 
         /// Fallible full exact constructor.
-        ///
-        /// # Errors
-        /// Returns [`TryBuildError`] for policy, capacity, or allocation failures.
         pub fn try_with_capacity_and_reserve_and_hasher_in(
             capacity: usize,
             reserve: ReserveFraction,
@@ -439,19 +440,16 @@ where
     }
 
     /// Clears the set, returning every value as an iterator. Keeps the
-    /// allocated memory for reuse.
-    ///
-    /// The set is empty as soon as this returns. Dropping the iterator drops
-    /// the values it has not yielded; leaking it leaks them and the
-    /// allocation, and leaves the set empty and usable.
+    /// allocated memory for reuse. Drop and leak behave as for
+    /// [`HashMap::drain`](crate::hash_map::HashMap::drain).
     pub fn drain(&mut self) -> Drain<'_, T, P> {
         Drain {
             inner: self.map.drain(),
         }
     }
 
-    /// Removes and yields values for which `f` returns `true`. Retains the
-    /// rest, and retains any unvisited values if the iterator is dropped early.
+    /// Removes and yields values for which `f` returns `true`, as
+    /// [`HashMap::extract_if`](crate::hash_map::HashMap::extract_if).
     pub fn extract_if<F>(&mut self, f: F) -> ExtractIf<'_, T, P, F>
     where
         F: FnMut(&T) -> bool,
@@ -469,69 +467,35 @@ where
     T: Eq + Hash,
     P: TableBackend<T, ()>,
 {
-    // `contains`, `get`, `insert`, `remove` and `take` are each three
-    // functions, as the map's keyed methods are: the body in a forced-inline
-    // `*_in_place`, that body as a function to call in `*_by_call`, and the
-    // public function, forced inline, picking by the backend's
-    // `LOOKUP_IN_CALLER`. A backend that looks up in the caller then does
-    // so through the set as well.
+    crate::macros::keyed_methods! {
+        key = T;
 
-    /// Returns `true` if the set contains a value equal to `value`.
-    #[must_use]
-    #[inline(always)]
-    pub fn contains<Q>(&self, value: &Q) -> bool
-    where
-        Q: Hash + Equivalent<T> + ?Sized,
-    {
-        if P::LOOKUP_IN_CALLER {
-            self.contains_in_place(value)
-        } else {
-            self.contains_by_call(value)
+        /// Returns `true` if the set contains a value equal to `value`.
+        #[must_use]
+        pub fn contains<Q>(&self, value: &Q) -> bool => contains_in_place, contains_by_call {
+            self.map.contains_key(value)
         }
-    }
 
-    #[inline(always)]
-    fn contains_in_place<Q>(&self, value: &Q) -> bool
-    where
-        Q: Hash + Equivalent<T> + ?Sized,
-    {
-        self.map.contains_key(value)
-    }
-
-    fn contains_by_call<Q>(&self, value: &Q) -> bool
-    where
-        Q: Hash + Equivalent<T> + ?Sized,
-    {
-        self.contains_in_place(value)
-    }
-
-    /// Returns a reference to the value equal to `value`, if any.
-    #[must_use]
-    #[inline(always)]
-    pub fn get<Q>(&self, value: &Q) -> Option<&T>
-    where
-        Q: Hash + Equivalent<T> + ?Sized,
-    {
-        if P::LOOKUP_IN_CALLER {
-            self.get_in_place(value)
-        } else {
-            self.get_by_call(value)
+        /// Returns a reference to the value equal to `value`, if any.
+        #[must_use]
+        pub fn get<Q>(&self, value: &Q) -> Option<&T> => get_in_place, get_by_call {
+            self.map.get_key_value(value).map(|(k, ())| k)
         }
-    }
 
-    #[inline(always)]
-    fn get_in_place<Q>(&self, value: &Q) -> Option<&T>
-    where
-        Q: Hash + Equivalent<T> + ?Sized,
-    {
-        self.map.get_key_value(value).map(|(k, ())| k)
-    }
+        /// Inserts `value`. Returns `true` if it was newly added.
+        pub fn insert(&mut self, value: T) -> bool => insert_in_place, insert_by_call {
+            self.map.insert(value, ()).is_none()
+        }
 
-    fn get_by_call<Q>(&self, value: &Q) -> Option<&T>
-    where
-        Q: Hash + Equivalent<T> + ?Sized,
-    {
-        self.get_in_place(value)
+        /// Removes the value equal to `value`. Returns whether it was present.
+        pub fn remove<Q>(&mut self, value: &Q) -> bool => remove_in_place, remove_by_call {
+            self.map.remove(value).is_some()
+        }
+
+        /// Removes and returns the value equal to `value`, if any.
+        pub fn take<Q>(&mut self, value: &Q) -> Option<T> => take_in_place, take_by_call {
+            self.map.remove_entry(value).map(|(k, ())| k)
+        }
     }
 
     /// Inserts `value` if absent, then returns a reference to the stored value.
@@ -552,84 +516,9 @@ where
         self.map.get_or_insert_key_with(value, (), f)
     }
 
-    /// Inserts `value`. Returns `true` if it was newly added.
-    #[inline(always)]
-    pub fn insert(&mut self, value: T) -> bool {
-        if P::LOOKUP_IN_CALLER {
-            self.insert_in_place(value)
-        } else {
-            self.insert_by_call(value)
-        }
-    }
-
-    #[inline(always)]
-    fn insert_in_place(&mut self, value: T) -> bool {
-        self.map.insert(value, ()).is_none()
-    }
-
-    fn insert_by_call(&mut self, value: T) -> bool {
-        self.insert_in_place(value)
-    }
-
     /// Inserts `value`, replacing and returning any equal existing value.
     pub fn replace(&mut self, value: T) -> Option<T> {
         self.map.replace_key(value, ())
-    }
-
-    /// Removes the value equal to `value`. Returns whether it was present.
-    #[inline(always)]
-    pub fn remove<Q>(&mut self, value: &Q) -> bool
-    where
-        Q: Hash + Equivalent<T> + ?Sized,
-    {
-        if P::LOOKUP_IN_CALLER {
-            self.remove_in_place(value)
-        } else {
-            self.remove_by_call(value)
-        }
-    }
-
-    #[inline(always)]
-    fn remove_in_place<Q>(&mut self, value: &Q) -> bool
-    where
-        Q: Hash + Equivalent<T> + ?Sized,
-    {
-        self.map.remove(value).is_some()
-    }
-
-    fn remove_by_call<Q>(&mut self, value: &Q) -> bool
-    where
-        Q: Hash + Equivalent<T> + ?Sized,
-    {
-        self.remove_in_place(value)
-    }
-
-    /// Removes and returns the value equal to `value`, if any.
-    #[inline(always)]
-    pub fn take<Q>(&mut self, value: &Q) -> Option<T>
-    where
-        Q: Hash + Equivalent<T> + ?Sized,
-    {
-        if P::LOOKUP_IN_CALLER {
-            self.take_in_place(value)
-        } else {
-            self.take_by_call(value)
-        }
-    }
-
-    #[inline(always)]
-    fn take_in_place<Q>(&mut self, value: &Q) -> Option<T>
-    where
-        Q: Hash + Equivalent<T> + ?Sized,
-    {
-        self.map.remove_entry(value).map(|(k, ())| k)
-    }
-
-    fn take_by_call<Q>(&mut self, value: &Q) -> Option<T>
-    where
-        Q: Hash + Equivalent<T> + ?Sized,
-    {
-        self.take_in_place(value)
     }
 
     /// Find `value`, then take it only if `confirm` returns `true`; `Err`

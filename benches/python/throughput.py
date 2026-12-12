@@ -20,23 +20,15 @@ RESIZE_N = 8_000
 SEED = 42
 
 
-def _factory_dict(_n: int):
-    return {}
-
-
-def _factory_elastic(n: int):
-    return opthash.ElasticHashMap(capacity=n)
-
-
-def _factory_funnel(n: int):
-    return opthash.FunnelHashMap(capacity=n)
-
-
-IMPLS = [
-    pytest.param(_factory_dict, id="dict"),
-    pytest.param(_factory_elastic, id="elastic"),
-    pytest.param(_factory_funnel, id="funnel"),
-]
+# Every benchmark runs once per implementation, built by `factory(capacity)`.
+pytestmark = pytest.mark.parametrize(
+    "factory",
+    [
+        pytest.param(lambda _n: {}, id="dict"),
+        pytest.param(lambda n: opthash.ElasticHashMap(capacity=n), id="elastic"),
+        pytest.param(lambda n: opthash.FunnelHashMap(capacity=n), id="funnel"),
+    ],
+)
 
 
 def _fill(m, keys, value=0):
@@ -84,7 +76,6 @@ def resize_keys() -> list[str]:
 
 
 @pytest.mark.benchmark(group="insert")
-@pytest.mark.parametrize("factory", IMPLS)
 def test_insert(benchmark, factory, keys):
     def run():
         m = factory(N)
@@ -95,7 +86,6 @@ def test_insert(benchmark, factory, keys):
 
 
 @pytest.mark.benchmark(group="get_hit")
-@pytest.mark.parametrize("factory", IMPLS)
 def test_get_hit(benchmark, factory, keys):
     m = _fill(factory(N), keys)
 
@@ -107,7 +97,6 @@ def test_get_hit(benchmark, factory, keys):
 
 
 @pytest.mark.benchmark(group="get_miss")
-@pytest.mark.parametrize("factory", IMPLS)
 def test_get_miss(benchmark, factory, keys, miss_keys):
     m = _fill(factory(N), keys)
 
@@ -119,7 +108,6 @@ def test_get_miss(benchmark, factory, keys, miss_keys):
 
 
 @pytest.mark.benchmark(group="mixed")
-@pytest.mark.parametrize("factory", IMPLS)
 def test_mixed(benchmark, factory, keys, mixed_indices):
     m = _fill(factory(N), keys)
 
@@ -135,7 +123,6 @@ def test_mixed(benchmark, factory, keys, mixed_indices):
 
 
 @pytest.mark.benchmark(group="delete")
-@pytest.mark.parametrize("factory", IMPLS)
 def test_delete(benchmark, factory, keys):
     def run():
         m = factory(N)
@@ -148,7 +135,6 @@ def test_delete(benchmark, factory, keys):
 
 
 @pytest.mark.benchmark(group="tiny_lookup")
-@pytest.mark.parametrize("factory", IMPLS)
 def test_tiny_lookup(benchmark, factory, tiny_keys, tiny_query_keys):
     m = _fill(factory(TINY_N), tiny_keys)
 
@@ -160,7 +146,6 @@ def test_tiny_lookup(benchmark, factory, tiny_keys, tiny_query_keys):
 
 
 @pytest.mark.benchmark(group="resize")
-@pytest.mark.parametrize("factory", IMPLS)
 def test_resize(benchmark, factory, resize_keys):
     def run():
         m = factory(0)
@@ -171,7 +156,6 @@ def test_resize(benchmark, factory, resize_keys):
 
 
 @pytest.mark.benchmark(group="setdefault_hit")
-@pytest.mark.parametrize("factory", IMPLS)
 def test_setdefault_hit(benchmark, factory, keys):
     m = _fill(factory(N), keys)
 
@@ -183,7 +167,6 @@ def test_setdefault_hit(benchmark, factory, keys):
 
 
 @pytest.mark.benchmark(group="setdefault_miss")
-@pytest.mark.parametrize("factory", IMPLS)
 def test_setdefault_miss(benchmark, factory, keys, miss_keys):
     def run():
         m = factory(N)
@@ -196,7 +179,6 @@ def test_setdefault_miss(benchmark, factory, keys, miss_keys):
 
 
 @pytest.mark.benchmark(group="keys_contains_hit")
-@pytest.mark.parametrize("factory", IMPLS)
 def test_keys_contains_hit(benchmark, factory, keys):
     m = _fill(factory(N), keys)
     view = m.keys()
@@ -209,7 +191,6 @@ def test_keys_contains_hit(benchmark, factory, keys):
 
 
 @pytest.mark.benchmark(group="keys_contains_miss")
-@pytest.mark.parametrize("factory", IMPLS)
 def test_keys_contains_miss(benchmark, factory, keys, miss_keys):
     m = _fill(factory(N), keys)
     view = m.keys()
@@ -222,7 +203,6 @@ def test_keys_contains_miss(benchmark, factory, keys, miss_keys):
 
 
 @pytest.mark.benchmark(group="items_contains_hit")
-@pytest.mark.parametrize("factory", IMPLS)
 def test_items_contains_hit(benchmark, factory, keys):
     m = _fill(factory(N), keys)
     view = m.items()
@@ -236,7 +216,6 @@ def test_items_contains_hit(benchmark, factory, keys):
 
 
 @pytest.mark.benchmark(group="union")
-@pytest.mark.parametrize("factory", IMPLS)
 def test_union(benchmark, factory, keys, miss_keys):
     m = _fill(factory(N), keys)
     other = {k: 1 for k in miss_keys}
@@ -248,7 +227,6 @@ def test_union(benchmark, factory, keys, miss_keys):
 
 
 @pytest.mark.benchmark(group="runion")
-@pytest.mark.parametrize("factory", IMPLS)
 def test_runion(benchmark, factory, keys, miss_keys):
     m = _fill(factory(N), keys)
     other = {k: 1 for k in miss_keys}
@@ -260,7 +238,6 @@ def test_runion(benchmark, factory, keys, miss_keys):
 
 
 @pytest.mark.benchmark(group="eq_dict")
-@pytest.mark.parametrize("factory", IMPLS)
 def test_eq_dict(benchmark, factory, keys):
     m = _fill(factory(N), keys)
     other = {k: 0 for k in keys}
@@ -272,7 +249,6 @@ def test_eq_dict(benchmark, factory, keys):
 
 
 @pytest.mark.benchmark(group="fromkeys")
-@pytest.mark.parametrize("factory", IMPLS)
 def test_fromkeys(benchmark, factory, keys):
     cls = factory(0).__class__
 
@@ -283,7 +259,6 @@ def test_fromkeys(benchmark, factory, keys):
 
 
 @pytest.mark.benchmark(group="update_same")
-@pytest.mark.parametrize("factory", IMPLS)
 def test_update_same(benchmark, factory, keys, miss_keys):
     cls = factory(0).__class__
     a = _fill(factory(N), keys)
@@ -297,7 +272,6 @@ def test_update_same(benchmark, factory, keys, miss_keys):
 
 
 @pytest.mark.benchmark(group="eq_same")
-@pytest.mark.parametrize("factory", IMPLS)
 def test_eq_same(benchmark, factory, keys):
     cls = factory(0).__class__
     a = _fill(factory(N), keys)
@@ -310,7 +284,6 @@ def test_eq_same(benchmark, factory, keys):
 
 
 @pytest.mark.benchmark(group="update_dict")
-@pytest.mark.parametrize("factory", IMPLS)
 def test_update_dict(benchmark, factory, keys, miss_keys):
     other = {k: 1 for k in miss_keys}
 
@@ -324,7 +297,6 @@ def test_update_dict(benchmark, factory, keys, miss_keys):
 
 
 @pytest.mark.benchmark(group="values_contains_hit")
-@pytest.mark.parametrize("factory", IMPLS)
 def test_values_contains_hit(benchmark, factory, keys):
     sentinel = object()
     m = _fill(factory(N), keys, sentinel)
@@ -337,7 +309,6 @@ def test_values_contains_hit(benchmark, factory, keys):
 
 
 @pytest.mark.benchmark(group="values_contains_miss")
-@pytest.mark.parametrize("factory", IMPLS)
 def test_values_contains_miss(benchmark, factory, keys):
     m = _fill(factory(N), keys)
     view = m.values()
@@ -350,7 +321,6 @@ def test_values_contains_miss(benchmark, factory, keys):
 
 
 @pytest.mark.benchmark(group="copy")
-@pytest.mark.parametrize("factory", IMPLS)
 def test_copy(benchmark, factory, keys):
     m = _fill(factory(N), keys)
 

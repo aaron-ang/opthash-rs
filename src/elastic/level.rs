@@ -20,9 +20,9 @@ const _: () = assert!(GENERAL_REDUCTION <= u8::MAX as u32);
 const _: () = assert!(QUERY_PROBE_LIMIT <= u16::MAX as u64);
 const _: () = assert!(MAX_LEVELS < SENTINEL_LEVEL as usize);
 
-/// Descriptor for one sub-array `A_i`. Holds metadata + cached pointers
-/// into the map-level arena; owns no allocation. The actual ctrl bytes and
-/// [`SlotEntry`] data live contiguously in [`ElasticTable::arena`](super::ElasticTable::arena).
+/// Descriptor for one sub-array `A_i`: metadata and cached pointers into
+/// [`ElasticTable::arena`](super::ElasticTable::arena), which holds its ctrl
+/// bytes and [`SlotEntry`] data. Owns no allocation.
 #[repr(align(64))]
 pub(crate) struct Level<T> {
     /// Cached `arena.as_ptr() + ctrl_offset`, stamped at construction.
@@ -61,12 +61,11 @@ pub(super) struct LevelSearch {
     pub(super) settled: u32,
 }
 
-/// The countdown of a settled search over `budget` probes, which is not
-/// zero, of a level whose bit in a stored route summary is `summary_bit`:
-/// the bit in the low half and one under the budget above it. Each probe
-/// that finds no free slot takes [`SETTLED_PROBE`] off, and the one that
-/// spends the budget borrows, so the search needs no separate count; the
-/// low half keeps the summary bit throughout.
+/// The countdown of a settled search over a nonzero `budget` of probes:
+/// the level's route-summary bit in the low half, `budget - 1` above it.
+/// Each probe that finds no free slot takes [`SETTLED_PROBE`] off, and the
+/// one that spends the budget borrows, so the search needs no separate
+/// count.
 #[inline]
 pub(super) const fn settled_word(summary_bit: SummaryBin, budget: u16) -> u32 {
     debug_assert!(budget != 0);
@@ -89,9 +88,8 @@ pub(super) const fn settled_summary_bit(settled: u32) -> SummaryBin {
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 pub(super) struct LevelCounters {
-    // Ahead of the live count: on a little-endian target that is the order
-    // of the halves `LiveCount::entomb_one` moves as one 64-bit value.
-    // Elsewhere only its speed differs.
+    // Low half of the value `LiveCount::entomb_one` moves on a
+    // little-endian target; elsewhere only its speed differs.
     pub(super) tombstones: u32,
     pub(super) len: LiveCount,
 }
@@ -165,8 +163,7 @@ unsafe impl<T> ArenaSlots<T> for Level<T> {
 }
 
 impl<T> Level<T> {
-    /// Stamps a fresh descriptor at the given arena ptrs.
-    /// Caller advances the offset cursor.
+    /// Stamps a fresh descriptor at the given arena pointers.
     pub(super) fn new_at(
         level: usize,
         cap_u32: u32,

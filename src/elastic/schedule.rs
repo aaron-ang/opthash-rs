@@ -1,8 +1,6 @@
 //! The lookup schedule: one route per `(level, probe)` pair a lookup may
-//! visit, in query-position order, and each level's routes again as a run of
-//! their own for a lookup that has one level left to visit, and the routes
-//! of the first few levels again as a run per set of them for a lookup that
-//! has that set left.
+//! visit, in query-position order, plus a run per level and per set of the
+//! first few levels for a lookup with only that level or set left to visit.
 
 use alloc::vec::Vec;
 use core::mem::{ManuallyDrop, MaybeUninit};
@@ -27,8 +25,8 @@ use crate::raw::control::CTRL_EMPTY;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(C, align(32))]
 pub(super) struct PhiRoute {
-    /// The level's bit of a closed-level set, alone, so a step tests it
-    /// against the set and closes the level with it as they are.
+    /// The level's bit of a closed-level set, so a step tests and closes the
+    /// level with it as is.
     level_bit: u64,
     /// [`probe::elastic_sequence_index`] of the probe, as wide as the
     /// multiply that takes it.
@@ -81,8 +79,7 @@ impl PhiRoute {
         Self::new(0, region, 0)
     }
 
-    /// Steps `route` to the route after it and reads the two words a walk's
-    /// step takes there: the level's bit and the sequence index.
+    /// Steps `route` to the next route and reads its [`RouteStep`].
     ///
     /// # Safety
     ///
@@ -104,8 +101,7 @@ impl PhiRoute {
         }
     }
 
-    /// The two words a walk's probe reads at `route`: the index shift, as
-    /// [`Self::index_shift`] gives it, and the level's control bytes.
+    /// The index shift and control bytes a walk's probe reads at `route`.
     ///
     /// # Safety
     ///
@@ -171,13 +167,12 @@ const _: () = assert!(
 );
 
 /// Where a walk steps on from: the slot ahead of routes of several levels
-/// in query-position order, which is the direct route or the lead of a
-/// group's run, or the lead of one level's run, for a walk that has that
-/// level alone to visit or no level at all.
+/// (the direct route or a group's run lead), or the lead of one level's run
+/// for a walk with that level alone, or none, to visit.
 ///
-/// It is the address of the word the walk's step reads in the route after:
-/// a route's first word, or, for the lead of a level's run, its sequence
-/// index, which no route's own address is.
+/// It addresses the word the step reads in the next route: the first word,
+/// or, for a level's run lead, the sequence index, which no route's own
+/// address is.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(transparent)]
 pub(super) struct WalkStart(*const u8);
@@ -378,7 +373,6 @@ impl ProbeScheduleRoom {
             book: OwnedBook::new(book),
             slots,
         };
-        // The book counts no route yet.
         schedule.open(0);
         schedule.fill_starts();
         schedule
@@ -392,12 +386,9 @@ const WALK_STARTS: usize = 1 << SummaryBin::BITS;
 const LEVEL_ZERO_ALONE: SummaryBin = NO_LEVELS_OCCUPIED & !(1 << level_bit(0));
 
 /// Levels a schedule holds routes of while a walk speculates on
-/// [`LEVEL_ZERO_ALONE`]. The paper's first two batches place in levels zero
-/// and one alone, and level one takes entries only in the second, so while
-/// no deeper level holds an entry the walks have level zero alone open more
-/// often than any other set of levels. Once a deeper level does, the
-/// summaries spread over more levels and a branch on one of them is a guess
-/// the predictor misses.
+/// [`LEVEL_ZERO_ALONE`]. The paper's first two batches fill only levels zero
+/// and one, so until a deeper level holds an entry that is the commonest
+/// summary; after, summaries spread and a branch on one would mispredict.
 const SPECULATED_LEVELS: usize = 2;
 const _: () = assert!(SPECULATED_LEVELS < GROUPED_LEVELS);
 
@@ -522,11 +513,9 @@ const fn slot_count(levels: usize) -> usize {
 }
 
 /// Slots the routes in query-position order and the levels' runs share in
-/// the schedule of `levels` levels: room for the direct route and every
-/// route in query-position order with the sentinel that closes them, and
-/// one more slot per level and one over. A level's share holds its run
-/// where it has one ([`named_levels`]), and the last slot is the sentinel
-/// of the first level's run when it is full.
+/// the schedule of `levels` levels: the direct route, every route and their
+/// sentinel, and one slot per level and one more. [`run_lead`] lays out the
+/// levels' shares.
 const fn shared_slots(levels: usize) -> usize {
     PROBE_SCHEDULE_CAPACITY[levels] + FIXED_ROUTES + levels + 1
 }
@@ -759,15 +748,11 @@ const fn lone_level_summary(levels: usize, level: usize) -> Option<SummaryBin> {
 /// loads a route.
 #[repr(C)]
 pub(super) struct ProbeSchedule {
-    /// The direct route's [`PhiRoute::index_shift`] word and control bytes,
-    /// held beside its level's entries. [`ProbeScheduleRoom::schedule`]
-    /// alone writes them, from the route it puts first, but for the top
-    /// bits of the word ([`SPECULATED_SHIFT`]), which a shift by the word
-    /// does not read: the signed summary a walk takes its start for before
-    /// its own summary arrives, [`LEVEL_ZERO_ALONE`] while the schedule
-    /// holds routes of no more than [`SPECULATED_LEVELS`] levels and
-    /// [`NO_SPECULATION`] otherwise. [`Self::open`] writes them, and
-    /// [`Self::clone_onto`] copies them from its source.
+    /// The direct route's reduction word and control bytes, held beside its
+    /// level's entries and written by [`ProbeScheduleRoom::schedule`]. The
+    /// word's top bits ([`SPECULATED_SHIFT`]), which a shift by it does not
+    /// read, hold the summary a walk speculates on, set by [`speculating`]:
+    /// [`Self::open`] writes them and [`Self::clone_onto`] copies them.
     direct_reduction: u64,
     direct_control: *const u8,
     /// Level zero's first entry, or null for a table without levels.
@@ -776,7 +761,7 @@ pub(super) struct ProbeSchedule {
     entry_origin: *mut u8,
     book: OwnedBook,
     /// Every slot of the schedule. The slots never move and their count
-    /// never changes: [`Self::push`] and [`Self::clear`] only write them.
+    /// never changes.
     ///
     /// These hold a route or the sentinel, and no others are read: the
     /// direct route; the pushed routes after it and the sentinel after
@@ -885,7 +870,7 @@ impl ProbeSchedule {
         }
     }
 
-    /// [`PhiRoute::index_shift`] and [`PhiRoute::control`] of the direct
+    /// The index shift and [`PhiRoute::control`] of the direct
     /// route, without reading the route, and the entries of its level as
     /// [`Self::direct_entry`] takes them.
     #[inline]
@@ -900,7 +885,7 @@ impl ProbeSchedule {
 
     /// What a walk past the direct route reads of the schedule: the entry
     /// origin [`Self::entry_at`] adds to, and where a walk under `summary`
-    /// steps on from, as [`Self::walk_start`] gives it.
+    /// steps on from.
     #[inline]
     #[allow(clippy::cast_possible_truncation)]
     pub(super) fn walk_reach(&self, summary: SummaryBin) -> (*mut u8, WalkStart) {
@@ -923,17 +908,15 @@ impl ProbeSchedule {
                     .read_volatile()
             }
         } else {
-            // SAFETY: `starts` has an entry at every signed byte's distance.
+            // SAFETY: as above.
             unsafe { *zero_start.offset(isize::from(summary)) }
         };
         (entry_origin, start)
     }
 
-    /// The entry beside control byte `slot` of the control bytes at
-    /// `control`, by `entry_origin`, the origin [`Self::walk_reach`] gives:
-    /// the level's entries first, then the slot's among them. It is an
-    /// entry of the levels the schedule was built for when `control` is the
-    /// control bytes of one of them, `slot` one of its slots and `T` their
+    /// The entry beside control byte `slot` of the level at `control`, from
+    /// the `entry_origin` [`Self::walk_reach`] gives. Valid when `control`
+    /// is a level of this schedule, `slot` one of its slots and `T` its
     /// entry type.
     #[inline]
     pub(super) fn entry_at<T>(entry_origin: *mut u8, control: *const u8, slot: usize) -> *mut T {
@@ -943,10 +926,9 @@ impl ProbeSchedule {
             .wrapping_add(slot)
     }
 
-    /// Entry `slot` of level zero, by `direct_entries`, the entries
-    /// [`Self::direct_reach`] gives. It is an entry of the levels the
-    /// schedule was built for when `slot` is one of level zero's slots and
-    /// `T` their entry type.
+    /// Entry `slot` of level zero, from the `direct_entries`
+    /// [`Self::direct_reach`] gives. Valid when `slot` is a level-zero slot
+    /// and `T` the entry type.
     #[inline]
     pub(super) fn direct_entry<T>(direct_entries: *mut u8, slot: usize) -> *mut T {
         direct_entries.cast::<T>().wrapping_add(slot)
@@ -972,7 +954,6 @@ impl ProbeSchedule {
         copy
     }
 
-    /// Every slot of the schedule.
     #[cfg(test)]
     fn slots(&self) -> &[MaybeUninit<PhiRoute>] {
         if self.book.levels == 0 {
@@ -1019,14 +1000,11 @@ impl ProbeSchedule {
         self.entry_origin
     }
 
-    /// Points every walk start at a slot the walk may step on from: for
-    /// the summary that leaves one level open, the lead of that level's run
-    /// while it is whole; for the one that leaves a group's levels open,
-    /// the lead of that group's run while it is whole; for the one that
-    /// leaves none, the slot ahead of the last, a sentinel; for the others,
-    /// the direct route. Either way the walk probes what it would from the
-    /// direct route, where every route of a level the summary closes is a
-    /// step it skips.
+    /// Points every walk start at a slot the walk may step on from: the
+    /// lead of the whole run of the one level or group its summary leaves
+    /// open, the slot ahead of the last (a sentinel) where it leaves none,
+    /// and the direct route otherwise. Each probes what a walk from the
+    /// direct route would, less the steps it skips over closed levels.
     fn fill_starts(&mut self) {
         let first = self.slots.as_ptr().cast::<PhiRoute>();
         let slots = self.slots.len();
@@ -1068,9 +1046,7 @@ impl ProbeSchedule {
     /// as [`Self::rewind`] does for the first `after` levels.
     fn open(&mut self, after: usize) {
         let book = &mut *self.book;
-        // Every level's run is whole again, and empty: a sentinel follows
-        // its lead. So does one follow the direct route, and one is the
-        // last slot.
+        // Every level's run is whole and empty again.
         let runs = named_levels(book.levels);
         self.slots[1].write(SENTINEL);
         for level in 0..runs {
@@ -1310,11 +1286,8 @@ impl ProbeSchedule {
     }
 
     /// Whether every route is the one its level in `levels` gives, every
-    /// whole run holds its level's pushed routes in order and every whole
-    /// group's run its levels', and every walk start is the one its
-    /// summary has: the lead of the whole run of the one level or group it
-    /// leaves open, the slot ahead of the last where it leaves none open,
-    /// and the direct route otherwise.
+    /// whole run and whole group's run holds its pushed routes in order,
+    /// and every walk start is where [`Self::fill_starts`] puts it.
     #[cfg(test)]
     pub(super) fn addresses<T>(&self, levels: &[Level<T>]) -> bool {
         let book = &*self.book;

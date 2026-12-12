@@ -68,9 +68,8 @@ const KIND_MASK: usize = 0b11;
 /// Owning hashable wrapper for a `Py<PyAny>` map key. Caches `__hash__`
 /// and tag-packs `HashKind` into the pointer's low 2 bits; 16B on 64-bit.
 struct HashedAny {
-    /// `PyObject*` OR'd with `HashKind`. `Drop` calls `Py_DECREF` on the masked pointer.
+    /// `PyObject*` OR'd with `HashKind`.
     tagged: NonNull<ffi::PyObject>,
-    /// Cached `__hash__` result.
     hash: isize,
 }
 
@@ -148,8 +147,6 @@ impl HashedAny {
         ((self.tagged.as_ptr() as usize) & !KIND_MASK) as *mut ffi::PyObject
     }
 
-    /// Decoded `HashKind`. Exhaustive arms (not catch-all) so a new variant
-    /// can't silently alias `Other`.
     #[inline]
     fn kind(&self) -> HashKind {
         match (self.tagged.as_ptr() as usize) & KIND_MASK {
@@ -199,9 +196,7 @@ struct ProbeKey<'a> {
 }
 
 impl<'a> ProbeKey<'a> {
-    /// Borrow `ob`'s `PyObject*` and cached hash without bumping refcount.
-    /// The probe borrows `ob`, so the borrow checker keeps it from outliving
-    /// the live object — no `unsafe` at the call site.
+    /// Hash `ob` and borrow it without a refcount bump.
     fn from_bound(ob: &'a Bound<PyAny>) -> PyResult<Self> {
         let hash = ob.hash()?;
         let kind = HashedAny::detect_kind(ob);
@@ -430,7 +425,7 @@ trait VersionedMap: Keyed {
 }
 
 /// A Python collection's state: its table and the generation counter that
-/// changes with its key set. Implemented by [`define_pyclass_state!`].
+/// changes with its key set. Implemented by `define_pyclass_state!`.
 trait Keyed {
     type Table: StoredKey;
     fn table(&self) -> &Self::Table;
@@ -461,10 +456,7 @@ fn locked<T, R>(ob: &Bound<'_, T>, f: impl FnOnce() -> R) -> R {
 /// nested in it: a nested section that blocks resumes without the outer
 /// one, which would leave the receiver unlocked while it is borrowed.
 fn shares_lock<T: PyTypeCheck>(other: &Bound<'_, PyAny>) -> bool {
-    other.is_instance_of::<T>()
-        || other.is_instance_of::<PyDict>()
-        || other.is_instance_of::<PySet>()
-        || other.is_instance_of::<PyFrozenSet>()
+    other.is_instance_of::<T>() || other.is_instance_of::<PyDict>() || is_any_set(other)
 }
 
 /// [`locked`] over `slf` and, if it [shares the lock](shares_lock),
@@ -490,6 +482,27 @@ fn locked_peer<T: PyTypeCheck, R>(other: &Bound<'_, PyAny>, f: impl FnOnce() -> 
     } else {
         f()
     }
+}
+
+/// `len(ob)`, read inside its critical section.
+fn locked_len<C: PyClass + Keyed>(ob: &Bound<C>) -> PyResult<usize> {
+    locked(ob, || Ok(ob.try_borrow()?.table().len()))
+}
+
+/// Empty `ob` with `drain`. Dropping an entry can run `__del__`, so the
+/// drained entries drop with the borrow released.
+fn locked_clear<C: PyClass<Frozen = False> + Keyed, E>(
+    ob: &Bound<C>,
+    drain: impl FnOnce(&mut C) -> E,
+) -> PyResult<()> {
+    locked(ob, || {
+        let mut me = ob.try_borrow_mut()?;
+        let entries = drain(&mut me);
+        me.bump();
+        drop(me);
+        drop(entries);
+        Ok(())
+    })
 }
 
 /// Read access to the collection an operation works on, for an operation
@@ -1076,8 +1089,6 @@ where
     A: Write<Coll: Keyed<Table = MapTable<P>>>,
 {
     let len = dict.0.len();
-    // Before 3.13, `dict.update` raises once an entry is added to `dict`;
-    // from 3.13, once its size changes.
     let end = update_stops_at_added(dict.0.py()).then(|| dict.end());
     let mut copy = acc.write(|m| {
         m.table_mut().reserve(len);
@@ -1145,7 +1156,8 @@ fn plain_dict<'a, 'py>(other: &'a Bound<'py, PyAny>) -> Option<&'a Bound<'py, Py
 
 /// Apply `dict.update` semantics to the map behind `acc`: a map of its own
 /// type, then `PyDict`, `keys()` mapping, `(k, v)` iterable, and `kwargs`.
-/// `other` must not be the map itself.
+/// `other` must not be the map itself. Bumps the generation only on a new
+/// key, so an update that only replaces values keeps iterators valid.
 fn map_update<P, A>(
     acc: &mut A,
     other: Option<&Bound<PyAny>>,
@@ -1599,10 +1611,7 @@ fn detach<'py>(
     same_type: bool,
     set_op: bool,
 ) -> PyResult<Detached<'py>> {
-    if same_type
-        || is_builtin_container(other)
-        || (set_op && (other.is_instance_of::<PySet>() || other.is_instance_of::<PyFrozenSet>()))
-    {
+    if same_type || is_builtin_container(other) || (set_op && is_any_set(other)) {
         return Ok((other.clone(), None));
     }
     let items = PyList::empty(other.py());
@@ -1718,8 +1727,7 @@ macro_rules! define_pyclass_state {
 }
 
 /// Emits one Python-facing map surface (class + iterators + views) per
-/// backend; invoked once each for `Elastic` and `Funnel` to keep behavior in
-/// sync. State and bump helpers come from [`define_pyclass_state!`].
+/// backend, so both backends share one implementation.
 macro_rules! define_map_classes {
     (
         py_map = $PyMap:ident,
@@ -1867,8 +1875,7 @@ macro_rules! define_map_classes {
                 Ok(me)
             }
 
-            /// Runtime support for `Cls[K, V]` syntax via `types.GenericAlias`
-            /// — parity with the `Generic[K, V]` typing stub.
+            /// Runtime support for `Cls[K, V]` via `types.GenericAlias`.
             #[classmethod]
             fn __class_getitem__<'py>(
                 cls: &Bound<'py, PyType>,
@@ -1878,7 +1885,7 @@ macro_rules! define_map_classes {
             }
 
             fn __len__(slf: &Bound<Self>) -> PyResult<usize> {
-                locked(slf, || Ok(slf.try_borrow()?.inner.len()))
+                locked_len(slf)
             }
 
             #[getter]
@@ -1944,16 +1951,7 @@ macro_rules! define_map_classes {
             }
 
             fn clear(slf: &Bound<Self>) -> PyResult<()> {
-                locked(slf, || {
-                    let mut me = slf.try_borrow_mut()?;
-                    // Dropping an entry can run `__del__`, so drop them with
-                    // the borrow released.
-                    let entries: Vec<_> = me.inner.drain().collect();
-                    me.bump();
-                    drop(me);
-                    drop(entries);
-                    Ok(())
-                })
+                locked_clear(slf, |me| me.inner.drain().collect::<Vec<_>>())
             }
 
             /// `Name({k: v, ...})`, as a `dict` subclass names itself.
@@ -2004,9 +2002,6 @@ macro_rules! define_map_classes {
                 map_view::<$ItemsView>(slf.as_any(), &CLASS, "items")
             }
 
-            /// Mirror of `dict.update`; see [`map_update`] for the branch logic.
-            /// Bumps only on a new key, so an `update()` that only replaces
-            /// values keeps iterators valid.
             #[pyo3(signature = (other = None, **kwargs))]
             fn update(
                 slf: &Bound<Self>,
@@ -2144,8 +2139,7 @@ macro_rules! define_map_classes {
                 $PyMap::__iter__(self.map.bind(py))
             }
             fn __len__(&self, py: Python) -> PyResult<usize> {
-                let map = self.map.bind(py);
-                locked(map, || Ok(map.try_borrow()?.inner.len()))
+                locked_len(self.map.bind(py))
             }
             fn __contains__(&self, key: &Bound<PyAny>, py: Python) -> PyResult<bool> {
                 let probe = ProbeKey::from_bound(key)?;
@@ -2177,8 +2171,7 @@ macro_rules! define_map_classes {
                 $ValueIter::new(self.map.bind(py))
             }
             fn __len__(&self, py: Python) -> PyResult<usize> {
-                let map = self.map.bind(py);
-                locked(map, || Ok(map.try_borrow()?.inner.len()))
+                locked_len(self.map.bind(py))
             }
             /// Searches as `dict` does, comparing each current value in turn.
             /// A comparison that may run Python code runs after the borrow is
@@ -2258,8 +2251,7 @@ macro_rules! define_map_classes {
                 $ItemIter::new(self.map.bind(py))
             }
             fn __len__(&self, py: Python) -> PyResult<usize> {
-                let map = self.map.bind(py);
-                locked(map, || Ok(map.try_borrow()?.inner.len()))
+                locked_len(self.map.bind(py))
             }
             fn __contains__(&self, item: &Bound<PyAny>, py: Python) -> PyResult<bool> {
                 let Ok(tup) = item.cast::<PyTuple>() else {
@@ -2283,13 +2275,10 @@ macro_rules! define_map_classes {
     };
 }
 
-/// One iterator pyclass. `snapshot` is materialized eagerly at `__iter__`
-/// (trades memory for no self-referencing borrow). `__next__` checks
-/// `expected_gen` against the map's `generation` and raises on mismatch.
-///
-/// Slot type is `Option<Py<PyAny>>` (niche-packed, same size as `Py`); each
-/// `__next__` `.take()`s the slot rather than cloning — saves one atomic
-/// refcount bump per yield.
+/// A key iterator pyclass over a snapshot taken at `__iter__`, so it holds no
+/// borrow of its collection. `__next__` raises once the collection's
+/// generation differs from `expected_gen`, and takes each slot rather than
+/// cloning it, saving a refcount bump per yield.
 macro_rules! define_iter {
     ($Iter:ident, $iter_name:literal, $PyMap:ident) => {
         #[pyclass(name = $iter_name, module = "opthash")]
@@ -2448,7 +2437,7 @@ fn is_plain_scalar(ob: &Bound<PyAny>) -> bool {
 /// or anything registered with `collections.abc.Set`). Used by `__eq__` so a
 /// set never compares equal to a non-set (e.g. a list with the same elements).
 fn is_set_like(other: &Bound<PyAny>) -> PyResult<bool> {
-    if other.is_instance_of::<PySet>() || other.is_instance_of::<PyFrozenSet>() {
+    if is_any_set(other) {
         return Ok(true);
     }
     let set_abc = other.py().import("collections.abc")?.getattr("Set")?;
@@ -2476,12 +2465,21 @@ fn quietly<R>(op: impl FnOnce() -> PyResult<R>) -> PyResult<Option<R>> {
     Ok((!quiet.undecided()).then_some(result))
 }
 
+/// Whether `ob` is a `set` or `frozenset`, subclass or not.
+fn is_any_set(ob: &Bound<PyAny>) -> bool {
+    ob.is_instance_of::<PySet>() || ob.is_instance_of::<PyFrozenSet>()
+}
+
+/// Whether `ob` is exactly a `set` or `frozenset`.
+fn is_exact_set(ob: &Bound<PyAny>) -> bool {
+    ob.is_exact_instance_of::<PySet>() || ob.is_exact_instance_of::<PyFrozenSet>()
+}
+
 /// `true` if iterating `ob` runs no Python code.
 fn is_builtin_container(ob: &Bound<PyAny>) -> bool {
     ob.is_exact_instance_of::<PyList>()
         || ob.is_exact_instance_of::<PyTuple>()
-        || ob.is_exact_instance_of::<PySet>()
-        || ob.is_exact_instance_of::<PyFrozenSet>()
+        || is_exact_set(ob)
         || ob.is_exact_instance_of::<PyDict>()
 }
 
@@ -2489,16 +2487,15 @@ fn is_builtin_container(ob: &Bound<PyAny>) -> bool {
 /// elements whatever its `__iter__` does, as builtin set operations read
 /// such a set's table.
 fn elements<'py>(other: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyIterator>> {
-    let base =
-        if other.is_exact_instance_of::<PySet>() || other.is_exact_instance_of::<PyFrozenSet>() {
-            return other.try_iter();
-        } else if other.is_instance_of::<PySet>() {
-            &raw mut ffi::PySet_Type
-        } else if other.is_instance_of::<PyFrozenSet>() {
-            &raw mut ffi::PyFrozenSet_Type
-        } else {
-            return other.try_iter();
-        };
+    let base = if is_exact_set(other) {
+        return other.try_iter();
+    } else if other.is_instance_of::<PySet>() {
+        &raw mut ffi::PySet_Type
+    } else if other.is_instance_of::<PyFrozenSet>() {
+        &raw mut ffi::PyFrozenSet_Type
+    } else {
+        return other.try_iter();
+    };
     // SAFETY: `base` is a live static type whose `tp_iter` slot is set, and
     // `other` is an instance of it.
     unsafe {
@@ -2517,8 +2514,7 @@ fn elements<'py>(other: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyIterator>> 
 /// otherwise suspends the receiver's lock too. A GIL build takes no locks.
 #[cfg(Py_GIL_DISABLED)]
 fn locks_per_item(other: &Bound<PyAny>) -> bool {
-    (other.is_instance_of::<PySet>() || other.is_instance_of::<PyFrozenSet>())
-        && !python_at_least(other.py(), (3, 14, 4))
+    is_any_set(other) && !python_at_least(other.py(), (3, 14, 4))
 }
 
 #[cfg(not(Py_GIL_DISABLED))]
@@ -2564,9 +2560,7 @@ fn for_each_key<A: Read>(
     };
     // Iterating a builtin container runs no Python code, so the borrow can
     // stay held.
-    let builtin = is_builtin_container(other)
-        || other.is_instance_of::<PySet>()
-        || other.is_instance_of::<PyFrozenSet>();
+    let builtin = is_builtin_container(other) || is_any_set(other);
     let mut items = elements(other)?;
     loop {
         if !builtin {
@@ -2640,7 +2634,7 @@ where
         s.table_mut().reserve(hint);
         DistinctCopy::start(s)
     })?;
-    let distinct = other.is_instance_of::<PySet>() || other.is_instance_of::<PyFrozenSet>();
+    let distinct = is_any_set(other);
     for_each_key(acc, other, |acc, v| {
         let copied = distinct
             && acc.write(|s| {
@@ -2729,7 +2723,7 @@ where
 /// collected into a new `set`. Subclasses are copied: they may override
 /// `__contains__`, which builtin set operations ignore.
 fn lookup_set<'py>(other: &Bound<'py, PyAny>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-    if other.is_exact_instance_of::<PySet>() || other.is_exact_instance_of::<PyFrozenSet>() {
+    if is_exact_set(other) {
         return Ok(other.clone());
     }
     let set = PySet::empty(py)?;
@@ -2745,10 +2739,7 @@ fn lookup_size<S: PyClass + Keyed>(other: &Bound<PyAny>, dicts: bool) -> PyResul
     if let Ok(peer) = other.cast::<S>() {
         return Ok(Some(peer.try_borrow()?.table().len()));
     }
-    if other.is_instance_of::<PySet>()
-        || other.is_instance_of::<PyFrozenSet>()
-        || (dicts && other.is_exact_instance_of::<PyDict>())
-    {
+    if is_any_set(other) || (dicts && other.is_exact_instance_of::<PyDict>()) {
         return Ok(Some(set_len_of(other)?));
     }
     Ok(None)
@@ -2896,7 +2887,7 @@ where
 /// `len(other)` as `set`'s own operations read it: for a `set` or
 /// `frozenset`, subclass or not, the size of its table.
 fn set_len_of(other: &Bound<PyAny>) -> PyResult<usize> {
-    if other.is_instance_of::<PySet>() || other.is_instance_of::<PyFrozenSet>() {
+    if is_any_set(other) {
         // SAFETY: `other` is a live `set` or `frozenset`.
         let len = unsafe { ffi::PySet_Size(other.as_ptr()) };
         return usize::try_from(len).map_err(|_| PyErr::fetch(other.py()));
@@ -2907,7 +2898,7 @@ fn set_len_of(other: &Bound<PyAny>) -> PyResult<usize> {
 /// `value in other` as `set`'s own operations decide it: for a `set` or
 /// `frozenset`, subclass or not, a lookup in its table.
 fn set_contains_in(other: &Bound<PyAny>, value: Borrowed<PyAny>) -> PyResult<bool> {
-    if other.is_instance_of::<PySet>() || other.is_instance_of::<PyFrozenSet>() {
+    if is_any_set(other) {
         // SAFETY: `other` is a live `set` or `frozenset`; `value` is live.
         return match unsafe { ffi::PySet_Contains(other.as_ptr(), value.as_ptr()) } {
             found if found >= 0 => Ok(found == 1),
@@ -2931,9 +2922,7 @@ where
     // Unlike the other set operations, `set.isdisjoint` reads a `set`
     // subclass through its `__iter__`.
     let iterated;
-    let other = if !is_builtin_container(other)
-        && (other.is_instance_of::<PySet>() || other.is_instance_of::<PyFrozenSet>())
-    {
+    let other = if !is_builtin_container(other) && is_any_set(other) {
         iterated = other.try_iter()?.into_any();
         &iterated
     } else {
@@ -3037,8 +3026,7 @@ where
         let ordered = locked(set, || set_order_view(set, other, subset, strict))?;
         return Ok(PyBool::new(py, ordered).to_owned().into_any());
     }
-    if !(other.is_instance_of::<PySet>()
-        || other.is_instance_of::<PyFrozenSet>()
+    if !(is_any_set(other)
         || other.is_instance_of::<PyElasticHashSet>()
         || other.is_instance_of::<PyFunnelHashSet>())
     {
@@ -3116,9 +3104,7 @@ where
     {
         return Ok(equal);
     }
-    let builtin = other.cast::<S>().is_ok()
-        || other.is_instance_of::<PySet>()
-        || other.is_instance_of::<PyFrozenSet>();
+    let builtin = other.cast::<S>().is_ok() || is_any_set(other);
     if !builtin && !is_set_like(other)? {
         return Ok(false);
     }
@@ -3137,9 +3123,8 @@ where
     }
 }
 
-/// Emits one Python-facing set surface (class + element iterator) per backend.
-/// Mirrors `define_map_classes!`: invoked once each for `Elastic` and `Funnel`;
-/// state and bump helpers come from [`define_pyclass_state!`].
+/// Emits one Python-facing set surface (class + element iterator) per
+/// backend, as [`define_map_classes!`] does for maps.
 macro_rules! define_set_classes {
     (
         py_set = $PySet:ident,
@@ -3348,7 +3333,7 @@ macro_rules! define_set_classes {
             }
 
             fn __len__(slf: &Bound<Self>) -> PyResult<usize> {
-                locked(slf, || Ok(slf.try_borrow()?.inner.len()))
+                locked_len(slf)
             }
 
             #[getter]
@@ -3441,16 +3426,7 @@ macro_rules! define_set_classes {
             }
 
             fn clear(slf: &Bound<Self>) -> PyResult<()> {
-                locked(slf, || {
-                    let mut me = slf.try_borrow_mut()?;
-                    // Dropping an entry can run `__del__`, so drop them with
-                    // the borrow released.
-                    let entries: Vec<_> = me.inner.drain().collect();
-                    me.bump();
-                    drop(me);
-                    drop(entries);
-                    Ok(())
-                })
+                locked_clear(slf, |me| me.inner.drain().collect::<Vec<_>>())
             }
 
             fn isdisjoint(slf: &Bound<Self>, other: &Bound<PyAny>) -> PyResult<bool> {

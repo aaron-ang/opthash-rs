@@ -82,14 +82,12 @@ fn elastic_batches_use_exact_formula_and_cap_at_target() {
                 })
                 .collect();
 
-            assert_eq!(
-                actual, expected,
-                "n={n}, reserve_exponent={reserve_exponent}"
-            );
+            let at = format!("n={n}, reserve_exponent={reserve_exponent}");
+            assert_eq!(actual, expected, "{at}");
             assert_eq!(
                 actual.iter().sum::<usize>(),
                 config.max_insertions(),
-                "n={n}, reserve_exponent={reserve_exponent}"
+                "{at}"
             );
         }
     }
@@ -148,13 +146,8 @@ fn funnel_special_length_is_the_largest_compatible_choice() {
         let alpha = usize::try_from(4_u128 * u128::from(reserve_exponent) + 10).unwrap();
 
         assert!((plan.special_len() + 1..=upper).all(|candidate| {
-            !independent_special_is_compatible(
-                n,
-                candidate,
-                plan.beta(),
-                plan.fallback_bucket_width(),
-                alpha,
-            )
+            independent_ordinary_buckets(n, candidate, plan.beta(), plan.fallback_bucket_width())
+                .is_none_or(|total| total < alpha)
         }));
     }
 }
@@ -354,10 +347,8 @@ fn funnel_reachable_path_sums_are_contiguous_in_a_small_reference_model() {
 
             let mut next_states = std::collections::BTreeSet::new();
             for &(current, sum) in &states {
-                for next in 1..=current {
-                    if (4_u128 * next as u128).abs_diff(3_u128 * current as u128) <= 4 {
-                        next_states.insert((next, sum + next));
-                    }
+                for next in independent_next_counts(current) {
+                    next_states.insert((next, sum + next));
                 }
             }
             states = next_states;
@@ -365,7 +356,6 @@ fn funnel_reachable_path_sums_are_contiguous_in_a_small_reference_model() {
     }
 }
 
-#[allow(clippy::too_many_lines)]
 fn assert_funnel_invariants(n: usize, reserve_exponent: u32) {
     let config = PaperConfig::new(n, reserve_exponent).unwrap();
     let plan = config.funnel_plan().unwrap();
@@ -377,59 +367,26 @@ fn assert_funnel_invariants(n: usize, reserve_exponent: u32) {
     let expected_loglog_ceiling = independent_loglog_ceiling(n);
     let expected_fallback_width = 2 * expected_loglog_ceiling;
     let expected_target = n - n / usize::try_from(1_u128 << reserve_exponent).unwrap();
+    let at = format!("n={n}, reserve_exponent={reserve_exponent}");
 
-    assert_eq!(
-        plan.config(),
-        config,
-        "n={n}, reserve_exponent={reserve_exponent}"
-    );
-    assert_eq!(
-        plan.alpha(),
-        expected_alpha,
-        "n={n}, reserve_exponent={reserve_exponent}"
-    );
-    assert_eq!(
-        plan.beta(),
-        expected_beta,
-        "n={n}, reserve_exponent={reserve_exponent}"
-    );
-    assert_eq!(
-        plan.loglog_ceiling(),
-        expected_loglog_ceiling,
-        "n={n}, reserve_exponent={reserve_exponent}"
-    );
+    assert_eq!(plan.config(), config, "{at}");
+    assert_eq!(plan.alpha(), expected_alpha, "{at}");
+    assert_eq!(plan.beta(), expected_beta, "{at}");
+    assert_eq!(plan.loglog_ceiling(), expected_loglog_ceiling, "{at}");
     assert_eq!(
         plan.fallback_bucket_width(),
         expected_fallback_width,
-        "n={n}, reserve_exponent={reserve_exponent}"
+        "{at}"
     );
-    assert_eq!(
-        config.max_insertions(),
-        expected_target,
-        "n={n}, reserve_exponent={reserve_exponent}"
-    );
-    assert!(
-        (lower..=upper).contains(&plan.special_len()),
-        "n={n}, reserve_exponent={reserve_exponent}"
-    );
-    assert_eq!(
-        (n - plan.special_len()) % expected_beta,
-        0,
-        "n={n}, reserve_exponent={reserve_exponent}"
-    );
-    assert_eq!(
-        counts.len(),
-        expected_alpha,
-        "n={n}, reserve_exponent={reserve_exponent}"
-    );
-    assert!(
-        counts.iter().all(|&count| count > 0),
-        "n={n}, reserve_exponent={reserve_exponent}"
-    );
+    assert_eq!(config.max_insertions(), expected_target, "{at}");
+    assert!((lower..=upper).contains(&plan.special_len()), "{at}");
+    assert_eq!((n - plan.special_len()) % expected_beta, 0, "{at}");
+    assert_eq!(counts.len(), expected_alpha, "{at}");
+    assert!(counts.iter().all(|&count| count > 0), "{at}");
     assert_eq!(
         counts.iter().sum::<usize>(),
         (n - plan.special_len()) / expected_beta,
-        "n={n}, reserve_exponent={reserve_exponent}"
+        "{at}"
     );
     assert_eq!(
         lengths,
@@ -437,58 +394,52 @@ fn assert_funnel_invariants(n: usize, reserve_exponent: u32) {
             .iter()
             .map(|&count| count * expected_beta)
             .collect::<Vec<_>>(),
-        "n={n}, reserve_exponent={reserve_exponent}"
+        "{at}"
     );
     assert_eq!(
         lengths.iter().sum::<usize>() + plan.special_len(),
         n,
-        "n={n}, reserve_exponent={reserve_exponent}"
+        "{at}"
     );
     for adjacent in counts.windows(2) {
         let current = adjacent[0] as u128;
         let next = adjacent[1] as u128;
-        assert!(
-            next <= current,
-            "n={n}, reserve_exponent={reserve_exponent}"
-        );
+        assert!(next <= current, "{at}");
         assert!(
             (4_u128 * next).abs_diff(3_u128 * current) <= 4,
-            "n={n}, reserve_exponent={reserve_exponent}, current={current}, next={next}"
+            "{at}, current={current}, next={next}"
         );
     }
     assert_eq!(
         plan.special_primary_len() + plan.special_fallback_len(),
         plan.special_len(),
-        "n={n}, reserve_exponent={reserve_exponent}"
+        "{at}"
     );
     assert!(
         plan.special_primary_len() >= plan.special_fallback_len(),
-        "n={n}, reserve_exponent={reserve_exponent}"
+        "{at}"
     );
     assert!(
         plan.special_primary_len()
             .abs_diff(plan.special_fallback_len())
             <= 1,
-        "n={n}, reserve_exponent={reserve_exponent}"
+        "{at}"
     );
     assert!(
         plan.special_fallback_len() >= expected_fallback_width,
-        "n={n}, reserve_exponent={reserve_exponent}"
+        "{at}"
     );
     assert_eq!(
         plan.special_fallback_len() % expected_fallback_width,
         0,
-        "n={n}, reserve_exponent={reserve_exponent}"
+        "{at}"
     );
     assert_eq!(
         plan.fallback_bucket_count() * expected_fallback_width,
         plan.special_fallback_len(),
-        "n={n}, reserve_exponent={reserve_exponent}"
+        "{at}"
     );
-    assert!(
-        plan.fallback_bucket_count() > 0,
-        "n={n}, reserve_exponent={reserve_exponent}"
-    );
+    assert!(plan.fallback_bucket_count() > 0, "{at}");
 }
 
 fn assert_result_loglog(n: usize, expected: usize) {
@@ -520,30 +471,34 @@ fn brute_force_special_len(
         return None;
     }
     let fallback_width = 2 * independent_loglog_ceiling(n);
-
     (lower..=upper).rev().find(|&special_len| {
-        let main_len = n - special_len;
-        let fallback_len = special_len / 2;
-        main_len.is_multiple_of(beta)
-            && fallback_len >= fallback_width
-            && fallback_len.is_multiple_of(fallback_width)
-            && reachable_totals.contains(&(main_len / beta))
+        independent_ordinary_buckets(n, special_len, beta, fallback_width)
+            .is_some_and(|total| reachable_totals.contains(&total))
     })
 }
 
-fn independent_special_is_compatible(
+/// The ordinary bucket total left by `special_len`, when its main part tiles
+/// into `beta`-slot buckets and its fallback half into at least one
+/// `fallback_width` bucket.
+fn independent_ordinary_buckets(
     n: usize,
     special_len: usize,
     beta: usize,
     fallback_width: usize,
-    alpha: usize,
-) -> bool {
+) -> Option<usize> {
     let main_len = n - special_len;
     let fallback_len = special_len / 2;
-    main_len.is_multiple_of(beta)
+    (main_len.is_multiple_of(beta)
         && fallback_len >= fallback_width
-        && fallback_len.is_multiple_of(fallback_width)
-        && main_len / beta >= alpha
+        && fallback_len.is_multiple_of(fallback_width))
+    .then_some(main_len / beta)
+}
+
+/// The counts the next ordinary level may take after `current`:
+/// `|4 * next - 3 * current| <= 4`.
+fn independent_next_counts(current: usize) -> impl Iterator<Item = usize> {
+    (1..=current)
+        .filter(move |&next| (4_u128 * next as u128).abs_diff(3_u128 * current as u128) <= 4)
 }
 
 fn independent_reachable_totals(
@@ -555,10 +510,8 @@ fn independent_reachable_totals(
     for _ in 1..level_count {
         let mut next_states = std::collections::BTreeSet::new();
         for &(current, sum) in &states {
-            for next in 1..=current {
-                if (4_u128 * next as u128).abs_diff(3_u128 * current as u128) <= 4
-                    && sum + next <= maximum_total
-                {
+            for next in independent_next_counts(current) {
+                if sum + next <= maximum_total {
                     next_states.insert((next, sum + next));
                 }
             }

@@ -6,17 +6,11 @@
 /// implementation from reusing one counter stream for separate choices.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum ProbeDomain {
-    /// An ordinary Elastic level used by the dev-only scalar oracle.
+    /// An ordinary Elastic level, by zero-based index; dev-only scalar oracle.
     #[cfg(test)]
-    ElasticOrdinary {
-        /// The zero-based logical level index.
-        level: u64,
-    },
-    /// An ordinary Funnel level.
-    FunnelOrdinary {
-        /// The zero-based logical level index.
-        level: u64,
-    },
+    ElasticOrdinary { level: u64 },
+    /// An ordinary Funnel level, by zero-based index.
+    FunnelOrdinary { level: u64 },
     /// The primary choice in Funnel's special array.
     FunnelSpecialPrimary,
     /// Choice A when selecting a Funnel special-array fallback.
@@ -47,12 +41,8 @@ pub(crate) trait ProbeOracle {
     ) -> u64;
 }
 
-/// A seeded, copyable probe-word family for reproducible Elastic probing.
-///
-/// Every probe word of a key is a term of one double-hashing sequence: the
-/// key's folded word plus a sequence index times an odd stride taken from
-/// the same word ([`ElasticProbeSequence`]). A level reads the sequence at
-/// its own run of indices ([`elastic_level_run`]). It is an engineering
+/// A seeded, copyable probe-word family for reproducible Elastic probing:
+/// each key's words are one [`ElasticProbeSequence`]. It is an engineering
 /// random-oracle model only: its outputs are not evidence of statistical
 /// independence, and the construction is not cryptographic.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -67,8 +57,7 @@ pub(crate) struct CounterPrf {
 /// does not establish the paper's random-oracle assumptions.
 ///
 /// The first word of an ordinary level is the exception: it comes from
-/// [`Self::ordinary_multiplier`], not from a counter. Retries in that level
-/// and the special arrays draw counter words.
+/// [`Self::ordinary_multiplier`], not from a counter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct FunnelPrf {
     /// The seed plus [`DOMAIN_KIND_LANE`], so preparing a probe is one add
@@ -379,10 +368,6 @@ impl PreparedElasticProbe {
     /// passes its stored copy so the fold reads the constant instead of
     /// building it.
     ///
-    /// The origin and stride are the key's only probe state, so every level's
-    /// probes lie on the one sequence `origin + index * stride`
-    /// ([`ElasticProbeSequence`]).
-    ///
     /// The signature is xored with the multiplier before the multiply. A
     /// zero factor folds to a zero origin and a stride of one, whose words
     /// all reduce to slot zero; the xor moves that factor from the zero
@@ -458,9 +443,7 @@ impl PreparedElasticProbe {
 /// that takes a collision of the fold.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ElasticProbeSequence {
-    /// Word at sequence index zero, the key's level-zero first probe: both
-    /// halves of the signature's product with the fold multiplier, folded
-    /// together and multiplied again.
+    /// Word at sequence index zero, the key's level-zero first probe.
     origin: u64,
     /// Odd distance between the words of consecutive indices. Its high half
     /// is the origin's low half, which the top bits that pick a level-zero
@@ -633,9 +616,10 @@ pub(crate) const fn elastic_sequence_coordinates(sequence_index: u32) -> (u32, u
     (level, ((sequence_index - first) / step) as u64)
 }
 
+#[allow(clippy::cast_possible_truncation)]
 #[inline]
 pub(crate) const fn elastic_counter_level(counter: u32) -> u32 {
-    (counter >> ELASTIC_LEVEL_SHIFT) & 0x1f
+    (counter >> ELASTIC_LEVEL_SHIFT) & (ELASTIC_LEVEL_LIMIT as u32 - 1)
 }
 
 /// Packs one Funnel request into a collision-free library counter.
@@ -701,12 +685,11 @@ impl PreparedProbeRange {
     }
 }
 
-/// One exact range-reduction result and its random-word cost.
+/// One exact range-reduction result: the index in `[0, upper)` and the
+/// oracle words its logical probe consumed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ProbeIndex {
-    /// The sampled index in `[0, upper)`.
     pub index: usize,
-    /// The number of oracle words consumed by this one logical probe.
     pub random_word_count: u32,
 }
 
@@ -715,12 +698,9 @@ pub(crate) struct ProbeIndex {
 pub(crate) enum RangeReductionError {
     /// The requested range `[0, upper)` was empty.
     ZeroUpperBound,
-    /// Every permitted oracle word fell in the exact algorithm's rejection
-    /// interval.
-    RejectionLimitExceeded {
-        /// The number of rejected words consumed before returning.
-        random_word_count: u32,
-    },
+    /// Every permitted oracle word, `random_word_count` of them, fell in the
+    /// rejection interval.
+    RejectionLimitExceeded { random_word_count: u32 },
 }
 
 /// Samples an unbiased index in `[0, upper)` with multiply-high and rejection.
@@ -728,19 +708,13 @@ pub(crate) enum RangeReductionError {
 /// For a uniform 64-bit word, the high half of `word * upper` supplies the
 /// candidate. Rejecting low halves below `2^64 mod upper` removes the short
 /// residue classes, leaving exactly the same number of accepted source words
-/// for every output index. A low half equal to the threshold is accepted.
-/// Consequently, exact unbiasedness remains conditional on the oracle
-/// supplying uniform words for distinct retry tuples.
+/// for every output index. Exact unbiasedness remains conditional on the
+/// oracle supplying uniform words for distinct retry tuples.
 ///
-/// `max_random_words` explicitly bounds adversarial rejection. Passing zero is
-/// permitted and immediately returns
-/// [`RangeReductionError::RejectionLimitExceeded`] for a non-empty range.
-/// Retry words increment only `rejection_index`; they do not create additional
-/// logical probes.
-///
-/// Callers must surface a rejection-limit error, not recover by modulo
-/// reduction, by resetting the retry counter, or by treating the failure as a
-/// new logical probe.
+/// `max_random_words` bounds adversarial rejection; zero is permitted. Callers
+/// must surface a rejection-limit error, not recover by modulo reduction, by
+/// resetting the retry counter, or by treating the failure as a new logical
+/// probe.
 ///
 /// # Errors
 ///
@@ -852,11 +826,11 @@ pub(crate) fn unbiased_prepared_funnel_probe_index_in_range(
 /// one by less than `buckets` parts in `2^64`. A level with no buckets draws
 /// bucket zero.
 ///
-/// The random word of an ordinary level is the folded key times that level's
-/// multiplier, not a counter word: `key_out` already folds every bit of the
-/// key, and a distinct odd multiplier per level decorrelates the levels with
-/// one multiply. The multipliers are successive powers of one constant. The
-/// key whose folded word is zero draws bucket zero in every level.
+/// The random word is the folded key times the level's
+/// [`FunnelPrf::ordinary_multiplier`], not a counter word: the folded word
+/// already carries every bit of the key, and a distinct odd multiplier per
+/// level decorrelates the levels with one multiply. The key whose folded
+/// word is zero draws bucket zero in every level.
 #[inline]
 pub(crate) fn ordinary_funnel_bucket(
     probe: PreparedFastFunnelProbe,
@@ -945,21 +919,15 @@ fn reduce_probe_words(
 /// A coordinate rejected by [`elastic_phi`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PhiCoordinate {
-    /// The first, `i`, coordinate.
     I,
-    /// The second, `j`, coordinate.
     J,
 }
 
 /// A failure to construct the checked paper-style injection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PhiError {
-    /// A coordinate was zero even though coordinates are positive and
-    /// one-based.
-    ZeroCoordinate {
-        /// The coordinate whose value was zero.
-        coordinate: PhiCoordinate,
-    },
+    /// A coordinate was zero; coordinates are positive and one-based.
+    ZeroCoordinate { coordinate: PhiCoordinate },
     /// The self-delimiting bit string does not fit in `u128`.
     Overflow,
 }
@@ -974,8 +942,7 @@ pub(crate) enum PhiError {
 ///
 /// If `L(x)` is the positive binary length of `x`, the encoding has
 /// `2*L(j) + 1 + L(i)` bits. Since `2^L(x) <= 2*x`, every represented result
-/// satisfies `phi(i, j) < 16*i*j^2` (and therefore the weaker non-strict
-/// bound `phi(i, j) <= 16*i*j^2`).
+/// satisfies `phi(i, j) < 16*i*j^2`.
 ///
 /// # Errors
 ///
@@ -1103,18 +1070,14 @@ pub(crate) fn elastic_phi_inverse(encoded: u128) -> Option<(u128, u128)> {
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ElasticProbeBudgetError {
-    /// `free_slots` was outside the required interval
-    /// `0 < free_slots <= level_slots`.
+    /// `free_slots` was outside `0 < free_slots <= level_slots`.
     InvalidFreeSlots {
-        /// The rejected free-slot count.
         free_slots: usize,
-        /// The level size against which the count was validated.
         level_slots: usize,
     },
     /// The caller supplied `c == 0`.
     ZeroConstant,
-    /// A checked intermediate or final result was not representable as
-    /// `usize`.
+    /// A checked intermediate or the result did not fit `usize`.
     Overflow,
 }
 
@@ -1177,7 +1140,7 @@ pub(crate) const fn elastic_dyadic_probe_budget(
     Ok(budget)
 }
 
-/// [`elastic_dyadic_probe_budget`] of a level's own counters, for a caller
+/// `elastic_dyadic_probe_budget` of a level's own counters, for a caller
 /// that holds `0 < free_slots <= level_slots` already and so has no error
 /// to handle. Counters outside that range give some budget rather than a
 /// failure; the widths rule out overflow.
