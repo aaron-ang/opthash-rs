@@ -461,10 +461,7 @@ fn locked<T, R>(ob: &Bound<'_, T>, f: impl FnOnce() -> R) -> R {
 /// nested in it: a nested section that blocks resumes without the outer
 /// one, which would leave the receiver unlocked while it is borrowed.
 fn shares_lock<T: PyTypeCheck>(other: &Bound<'_, PyAny>) -> bool {
-    other.is_instance_of::<T>()
-        || other.is_instance_of::<PyDict>()
-        || other.is_instance_of::<PySet>()
-        || other.is_instance_of::<PyFrozenSet>()
+    other.is_instance_of::<T>() || other.is_instance_of::<PyDict>() || is_any_set(other)
 }
 
 /// [`locked`] over `slf` and, if it [shares the lock](shares_lock),
@@ -1599,10 +1596,7 @@ fn detach<'py>(
     same_type: bool,
     set_op: bool,
 ) -> PyResult<Detached<'py>> {
-    if same_type
-        || is_builtin_container(other)
-        || (set_op && (other.is_instance_of::<PySet>() || other.is_instance_of::<PyFrozenSet>()))
-    {
+    if same_type || is_builtin_container(other) || (set_op && is_any_set(other)) {
         return Ok((other.clone(), None));
     }
     let items = PyList::empty(other.py());
@@ -2448,7 +2442,7 @@ fn is_plain_scalar(ob: &Bound<PyAny>) -> bool {
 /// or anything registered with `collections.abc.Set`). Used by `__eq__` so a
 /// set never compares equal to a non-set (e.g. a list with the same elements).
 fn is_set_like(other: &Bound<PyAny>) -> PyResult<bool> {
-    if other.is_instance_of::<PySet>() || other.is_instance_of::<PyFrozenSet>() {
+    if is_any_set(other) {
         return Ok(true);
     }
     let set_abc = other.py().import("collections.abc")?.getattr("Set")?;
@@ -2476,12 +2470,21 @@ fn quietly<R>(op: impl FnOnce() -> PyResult<R>) -> PyResult<Option<R>> {
     Ok((!quiet.undecided()).then_some(result))
 }
 
+/// Whether `ob` is a `set` or `frozenset`, subclass or not.
+fn is_any_set(ob: &Bound<PyAny>) -> bool {
+    ob.is_instance_of::<PySet>() || ob.is_instance_of::<PyFrozenSet>()
+}
+
+/// Whether `ob` is exactly a `set` or `frozenset`.
+fn is_exact_set(ob: &Bound<PyAny>) -> bool {
+    ob.is_exact_instance_of::<PySet>() || ob.is_exact_instance_of::<PyFrozenSet>()
+}
+
 /// `true` if iterating `ob` runs no Python code.
 fn is_builtin_container(ob: &Bound<PyAny>) -> bool {
     ob.is_exact_instance_of::<PyList>()
         || ob.is_exact_instance_of::<PyTuple>()
-        || ob.is_exact_instance_of::<PySet>()
-        || ob.is_exact_instance_of::<PyFrozenSet>()
+        || is_exact_set(ob)
         || ob.is_exact_instance_of::<PyDict>()
 }
 
@@ -2489,16 +2492,15 @@ fn is_builtin_container(ob: &Bound<PyAny>) -> bool {
 /// elements whatever its `__iter__` does, as builtin set operations read
 /// such a set's table.
 fn elements<'py>(other: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyIterator>> {
-    let base =
-        if other.is_exact_instance_of::<PySet>() || other.is_exact_instance_of::<PyFrozenSet>() {
-            return other.try_iter();
-        } else if other.is_instance_of::<PySet>() {
-            &raw mut ffi::PySet_Type
-        } else if other.is_instance_of::<PyFrozenSet>() {
-            &raw mut ffi::PyFrozenSet_Type
-        } else {
-            return other.try_iter();
-        };
+    let base = if is_exact_set(other) {
+        return other.try_iter();
+    } else if other.is_instance_of::<PySet>() {
+        &raw mut ffi::PySet_Type
+    } else if other.is_instance_of::<PyFrozenSet>() {
+        &raw mut ffi::PyFrozenSet_Type
+    } else {
+        return other.try_iter();
+    };
     // SAFETY: `base` is a live static type whose `tp_iter` slot is set, and
     // `other` is an instance of it.
     unsafe {
@@ -2517,8 +2519,7 @@ fn elements<'py>(other: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyIterator>> 
 /// otherwise suspends the receiver's lock too. A GIL build takes no locks.
 #[cfg(Py_GIL_DISABLED)]
 fn locks_per_item(other: &Bound<PyAny>) -> bool {
-    (other.is_instance_of::<PySet>() || other.is_instance_of::<PyFrozenSet>())
-        && !python_at_least(other.py(), (3, 14, 4))
+    is_any_set(other) && !python_at_least(other.py(), (3, 14, 4))
 }
 
 #[cfg(not(Py_GIL_DISABLED))]
@@ -2564,9 +2565,7 @@ fn for_each_key<A: Read>(
     };
     // Iterating a builtin container runs no Python code, so the borrow can
     // stay held.
-    let builtin = is_builtin_container(other)
-        || other.is_instance_of::<PySet>()
-        || other.is_instance_of::<PyFrozenSet>();
+    let builtin = is_builtin_container(other) || is_any_set(other);
     let mut items = elements(other)?;
     loop {
         if !builtin {
@@ -2640,7 +2639,7 @@ where
         s.table_mut().reserve(hint);
         DistinctCopy::start(s)
     })?;
-    let distinct = other.is_instance_of::<PySet>() || other.is_instance_of::<PyFrozenSet>();
+    let distinct = is_any_set(other);
     for_each_key(acc, other, |acc, v| {
         let copied = distinct
             && acc.write(|s| {
@@ -2729,7 +2728,7 @@ where
 /// collected into a new `set`. Subclasses are copied: they may override
 /// `__contains__`, which builtin set operations ignore.
 fn lookup_set<'py>(other: &Bound<'py, PyAny>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-    if other.is_exact_instance_of::<PySet>() || other.is_exact_instance_of::<PyFrozenSet>() {
+    if is_exact_set(other) {
         return Ok(other.clone());
     }
     let set = PySet::empty(py)?;
@@ -2745,10 +2744,7 @@ fn lookup_size<S: PyClass + Keyed>(other: &Bound<PyAny>, dicts: bool) -> PyResul
     if let Ok(peer) = other.cast::<S>() {
         return Ok(Some(peer.try_borrow()?.table().len()));
     }
-    if other.is_instance_of::<PySet>()
-        || other.is_instance_of::<PyFrozenSet>()
-        || (dicts && other.is_exact_instance_of::<PyDict>())
-    {
+    if is_any_set(other) || (dicts && other.is_exact_instance_of::<PyDict>()) {
         return Ok(Some(set_len_of(other)?));
     }
     Ok(None)
@@ -2896,7 +2892,7 @@ where
 /// `len(other)` as `set`'s own operations read it: for a `set` or
 /// `frozenset`, subclass or not, the size of its table.
 fn set_len_of(other: &Bound<PyAny>) -> PyResult<usize> {
-    if other.is_instance_of::<PySet>() || other.is_instance_of::<PyFrozenSet>() {
+    if is_any_set(other) {
         // SAFETY: `other` is a live `set` or `frozenset`.
         let len = unsafe { ffi::PySet_Size(other.as_ptr()) };
         return usize::try_from(len).map_err(|_| PyErr::fetch(other.py()));
@@ -2907,7 +2903,7 @@ fn set_len_of(other: &Bound<PyAny>) -> PyResult<usize> {
 /// `value in other` as `set`'s own operations decide it: for a `set` or
 /// `frozenset`, subclass or not, a lookup in its table.
 fn set_contains_in(other: &Bound<PyAny>, value: Borrowed<PyAny>) -> PyResult<bool> {
-    if other.is_instance_of::<PySet>() || other.is_instance_of::<PyFrozenSet>() {
+    if is_any_set(other) {
         // SAFETY: `other` is a live `set` or `frozenset`; `value` is live.
         return match unsafe { ffi::PySet_Contains(other.as_ptr(), value.as_ptr()) } {
             found if found >= 0 => Ok(found == 1),
@@ -2931,9 +2927,7 @@ where
     // Unlike the other set operations, `set.isdisjoint` reads a `set`
     // subclass through its `__iter__`.
     let iterated;
-    let other = if !is_builtin_container(other)
-        && (other.is_instance_of::<PySet>() || other.is_instance_of::<PyFrozenSet>())
-    {
+    let other = if !is_builtin_container(other) && is_any_set(other) {
         iterated = other.try_iter()?.into_any();
         &iterated
     } else {
@@ -3037,8 +3031,7 @@ where
         let ordered = locked(set, || set_order_view(set, other, subset, strict))?;
         return Ok(PyBool::new(py, ordered).to_owned().into_any());
     }
-    if !(other.is_instance_of::<PySet>()
-        || other.is_instance_of::<PyFrozenSet>()
+    if !(is_any_set(other)
         || other.is_instance_of::<PyElasticHashSet>()
         || other.is_instance_of::<PyFunnelHashSet>())
     {
@@ -3116,9 +3109,7 @@ where
     {
         return Ok(equal);
     }
-    let builtin = other.cast::<S>().is_ok()
-        || other.is_instance_of::<PySet>()
-        || other.is_instance_of::<PyFrozenSet>();
+    let builtin = other.cast::<S>().is_ok() || is_any_set(other);
     if !builtin && !is_set_like(other)? {
         return Ok(false);
     }
