@@ -168,9 +168,7 @@ impl<K, V, S, A: Allocator + Clone> fmt::Debug for ElasticTable<K, V, S, A> {
 
 impl<K, V, S, A: Allocator + Clone> Drop for ElasticTable<K, V, S, A> {
     fn drop(&mut self) {
-        let levels = &mut self.levels;
-        self.arena
-            .drop_table(&self.alloc, || arena::RegionSet::drop_all_values(levels));
+        self.arena.drop_table(&self.alloc, &mut self.levels);
     }
 }
 

@@ -75,14 +75,18 @@ impl Arena {
         unsafe { alloc.deallocate(self.ptr, self.layout) };
     }
 
-    /// Tears down the arena from a map's `Drop`: swaps it out, drops live
-    /// values via `drop_values`, and frees the allocation even if a value's
+    /// Tears down the arena from a map's `Drop`: swaps it out, drops the
+    /// live values in `regions`, and frees the allocation even if a value's
     /// `Drop` unwinds.
     #[inline]
-    pub(crate) fn drop_table<A: Allocator>(&mut self, alloc: &A, drop_values: impl FnOnce()) {
+    pub(crate) fn drop_table<A: Allocator, T, R: ArenaSlots<T>>(
+        &mut self,
+        alloc: &A,
+        regions: &mut [R],
+    ) {
         let arena = mem::replace(self, Arena::empty());
         let guard = DeallocGuard::new(arena, alloc);
-        drop_values();
+        drop_values(regions);
         drop(guard);
     }
 }

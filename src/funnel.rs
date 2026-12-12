@@ -117,10 +117,8 @@ impl<K, V, S, A: Allocator + Clone> fmt::Debug for FunnelTable<K, V, S, A> {
 
 impl<K, V, S, A: Allocator + Clone> Drop for FunnelTable<K, V, S, A> {
     fn drop(&mut self) {
-        let storage = &mut self.storage;
-        self.arena.drop_table(&self.alloc, || {
-            arena::drop_values(core::slice::from_mut(storage));
-        });
+        self.arena
+            .drop_table(&self.alloc, core::slice::from_mut(&mut self.storage));
     }
 }
 
