@@ -1,5 +1,6 @@
 //! Build script: emits the `opthash_*` control-group `cfg`s (and their
-//! `check-cfg` declarations) chosen from the target architecture.
+//! `check-cfg` declarations) chosen from the target architecture, and with
+//! the `python` feature the interpreter `cfg`s such as `Py_GIL_DISABLED`.
 
 fn main() {
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ARCH");
@@ -20,4 +21,7 @@ fn main() {
         _ => "opthash_scalar_group",
     };
     println!("cargo:rustc-cfg={group}");
+
+    #[cfg(feature = "python")]
+    pyo3_build_config::use_pyo3_cfgs();
 }

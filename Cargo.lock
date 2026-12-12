@@ -399,6 +399,7 @@ dependencies = [
  "hashbrown",
  "opthash-bench-harness",
  "pyo3",
+ "pyo3-build-config",
 ]
 
 [[package]]

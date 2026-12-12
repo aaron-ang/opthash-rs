@@ -35,7 +35,7 @@ rustdoc-args = ["--generate-link-to-definition"]
 default = ["std", "default-hasher"]
 default-hasher = ["dep:foldhash"]
 std = ["foldhash?/std", "allocator-api2/std"]
-python = ["std", "dep:pyo3"]
+python = ["std", "dep:pyo3", "dep:pyo3-build-config"]
 nightly = ["allocator-api2/nightly", "foldhash?/nightly"]
 
 [dependencies]
@@ -48,6 +48,9 @@ pyo3 = { version = "0.30", features = [
     "extension-module",
     "abi3-py310",
 ], optional = true }
+
+[build-dependencies]
+pyo3-build-config = { version = "0.30", optional = true }
 
 [dev-dependencies]
 criterion = { version = "6", package = "codspeed-criterion-compat", default-features = false, features = ["cargo_bench_support", "rayon"] }

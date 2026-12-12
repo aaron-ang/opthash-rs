@@ -1068,7 +1068,8 @@ where
 }
 
 /// Insert every entry of `dict` into the map behind `acc`. Like
-/// `dict.update`, raises if a comparison changes `dict`'s size.
+/// `dict.update`, raises if a comparison changes `dict`: from 3.13 its size,
+/// before that [an added entry](update_stops_at_added).
 fn map_put_dict<P, A>(acc: &mut A, dict: &LockedDict) -> PyResult<()>
 where
     P: TableBackend<HashedAny, Py<PyAny>>,
@@ -1104,11 +1105,26 @@ where
     Ok(())
 }
 
+/// Whether the running interpreter is at least `version`. The version is
+/// cached in a std `OnceLock`: a `PyOnceLock` would detach the thread on
+/// first use, suspending the caller's critical sections while a borrow is
+/// held, and reading the version runs no Python code.
+fn python_at_least(py: Python, version: (u8, u8, u8)) -> bool {
+    static RUNNING: std::sync::OnceLock<(u8, u8, u8)> = std::sync::OnceLock::new();
+    *RUNNING.get_or_init(|| {
+        let v = py.version_info();
+        (v.major, v.minor, v.patch)
+    }) >= version
+}
+
 /// Whether this Python's `dict.update` stops at an entry added to its
-/// operand, as before 3.13, rather than at a change in its size.
+/// operand, as before 3.13, rather than at a change in its size. Those
+/// versions compare its entry count, which the limited API hides, so an
+/// entry past the old end stands in for it. The two disagree once entries
+/// are deleted or the table rebuilt: a key added then removed goes unseen,
+/// and a rebuild can move an entry past the old end without a new one.
 fn update_stops_at_added(py: Python) -> bool {
-    static ADDS: PyOnceLock<bool> = PyOnceLock::new();
-    *ADDS.get_or_init(py, || py.version_info() < (3, 13))
+    !python_at_least(py, (3, 13, 0))
 }
 
 /// `other` as a `dict` if `dict.update` reads its table: a `dict` whose
@@ -1158,8 +1174,7 @@ where
             }
         } else {
             // A `set` iterator's lock could suspend the receiver's, so the
-            // borrow is given up before each item. Its first call imports.
-            acc.release();
+            // borrow is given up before each item.
             let per_item = locks_per_item(other);
             if let Ok(hint) = other.len() {
                 acc.write(|m| m.table_mut().reserve(hint))?;
@@ -2499,20 +2514,16 @@ fn elements<'py>(other: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyIterator>> 
 /// Whether `other` is a `set` or `frozenset` whose iterator could suspend a
 /// two-object section holding it: free-threaded Python before 3.14.4 skips
 /// the iterator's nested lock only for the section's first object, and
-/// otherwise suspends the receiver's lock too. The first call imports
-/// `sysconfig`, so no borrow may be held across it.
+/// otherwise suspends the receiver's lock too. A GIL build takes no locks.
+#[cfg(Py_GIL_DISABLED)]
 fn locks_per_item(other: &Bound<PyAny>) -> bool {
-    static NESTS: PyOnceLock<bool> = PyOnceLock::new();
-    let py = other.py();
     (other.is_instance_of::<PySet>() || other.is_instance_of::<PyFrozenSet>())
-        && !*NESTS.get_or_init(py, || {
-            let free_threaded = py
-                .import("sysconfig")
-                .and_then(|m| m.call_method1("get_config_var", ("Py_GIL_DISABLED",)))
-                .and_then(|v| v.extract::<Option<i64>>())
-                .is_ok_and(|v| v == Some(1));
-            !free_threaded || py.version_info() >= (3, 14, 4)
-        })
+        && !python_at_least(other.py(), (3, 14, 4))
+}
+
+#[cfg(not(Py_GIL_DISABLED))]
+fn locks_per_item(_: &Bound<PyAny>) -> bool {
+    false
 }
 
 /// Run `op` on each hashed element of `other` until it returns `true`;
