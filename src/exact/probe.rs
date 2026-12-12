@@ -618,7 +618,7 @@ pub(crate) const fn elastic_sequence_coordinates(sequence_index: u32) -> (u32, u
 
 #[allow(clippy::cast_possible_truncation)]
 #[inline]
-pub(crate) const fn elastic_counter_level(counter: u32) -> u32 {
+const fn elastic_counter_level(counter: u32) -> u32 {
     (counter >> ELASTIC_LEVEL_SHIFT) & (ELASTIC_LEVEL_LIMIT as u32 - 1)
 }
 
