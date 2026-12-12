@@ -549,22 +549,12 @@ where
     type Storage = FunnelGeneration<K, V>;
 
     fn take_storage(&mut self) -> FunnelGeneration<K, V> {
-        let shape = FunnelShape::empty();
         // A shape without slots lays out a zero-size arena, which allocates
         // nothing and so cannot fail.
-        let Ok((arena, storage, membership)) = storage::try_allocate_storage(&shape, &self.alloc)
+        let Ok(mut detached) =
+            FunnelGeneration::try_allocate(FunnelShape::empty(), self.prf, &self.alloc)
         else {
             unreachable!("an empty Funnel shape allocates nothing");
-        };
-        let mut detached = FunnelGeneration {
-            shape,
-            storage,
-            len: 0,
-            arena,
-            exceptional_placement: false,
-            prf: self.prf,
-            membership,
-            stale_membership: 0,
         };
         self.swap_generation(&mut detached);
         self.refreshed_deletes = 0;

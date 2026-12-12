@@ -113,25 +113,13 @@ where
         shape: FunnelShape,
         transition: EpochTransition,
     ) -> Result<(), TryReserveError> {
-        let (arena, storage, membership) = storage::try_allocate_storage(&shape, &self.alloc)?;
         let prf = if matches!(transition, EpochTransition::PlacementRecovery) {
             self.prf.reseeded(FUNNEL_RESEED_STEP)
         } else {
             self.prf
         };
-        let recovered = rebuild::rebuild(
-            self,
-            FunnelGeneration {
-                shape,
-                storage,
-                len: 0,
-                arena,
-                exceptional_placement: false,
-                prf,
-                membership,
-                stale_membership: 0,
-            },
-        );
+        let generation = FunnelGeneration::try_allocate(shape, prf, &self.alloc)?;
+        let recovered = rebuild::rebuild(self, generation);
         self.refreshed_deletes = 0;
         self.epoch.start_epoch(transition, recovered);
         Ok(())

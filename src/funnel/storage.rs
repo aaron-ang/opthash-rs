@@ -239,6 +239,27 @@ unsafe impl<K: Send, V: Send> Send for FunnelGeneration<K, V> {}
 // SAFETY: as above; `&FunnelGeneration` only reads.
 unsafe impl<K: Sync, V: Sync> Sync for FunnelGeneration<K, V> {}
 
+impl<K, V> FunnelGeneration<K, V> {
+    /// An empty generation for `shape` under `prf`, in a fresh arena.
+    pub(super) fn try_allocate<A: Allocator>(
+        shape: FunnelShape,
+        prf: FunnelPrf,
+        alloc: &A,
+    ) -> Result<Self, TryReserveError> {
+        let (arena, storage, membership) = try_allocate_storage(&shape, alloc)?;
+        Ok(Self {
+            shape,
+            storage,
+            len: 0,
+            arena,
+            exceptional_placement: false,
+            prf,
+            membership,
+            stale_membership: 0,
+        })
+    }
+}
+
 impl<K, V> fmt::Debug for FunnelGeneration<K, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FunnelGeneration").finish_non_exhaustive()
