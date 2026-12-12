@@ -111,7 +111,6 @@ where
     K: Eq + Hash,
     S: BuildHasher,
 {
-    type Table<K, V, S> = FunnelTable<K, V, S>;
     let shape = &table.shape;
     let probe = table.prf.prepare(hash);
     let mut slots = Vec::new();
@@ -135,7 +134,7 @@ where
     };
     if shape.n != 0 {
         for level in &shape.levels {
-            let bucket = Table::<K, V, S>::sample_ordinary(probe, level);
+            let bucket = level.bucket_of(probe);
             slots.extend(bucket_slots(shape, level, bucket));
         }
         special(&mut slots);

@@ -13,7 +13,7 @@ use super::filter::{
     OVERFLOW_LEVEL, OVERFLOW_LEVEL_BIT, SHALLOWEST_LEVEL, UNIT_BIN_BITS, WideLevelBin,
 };
 use super::head::HeadLevel;
-use super::shape::{FunnelShape, LevelShape};
+use super::shape::FunnelShape;
 use super::{FunnelTable, bucket, filter};
 use crate::exact::probe::{self, PreparedFastFunnelProbe};
 use crate::raw::arena::{ArenaSlots, SlotEntry};
@@ -98,12 +98,6 @@ where
     S: BuildHasher,
     A: Allocator + Clone,
 {
-    /// Bucket of the key in the ordinary level of shape `level`.
-    #[inline]
-    pub(super) fn sample_ordinary(probe: PreparedFastFunnelProbe, level: &LevelShape) -> usize {
-        probe::ordinary_funnel_bucket(probe, level.multiplier, level.buckets)
-    }
-
     /// The ordered walk, read-only: the buckets of [`Self::search_vacancy`]
     /// in the same order, restricted to the levels set in the key's bin
     /// `levels`, shallowest first. It stops only at a real EMPTY and skips
@@ -320,7 +314,7 @@ where
     {
         let shape = &self.shape;
         let level = &shape.levels[index];
-        let bucket = Self::sample_ordinary(probe, level);
+        let bucket = level.bucket_of(probe);
         let ctrl_ptr = self.storage.ctrl_ptr();
         let mut inspect = |slot: usize| {
             // SAFETY: a matched lane lies inside the bucket and carries the
@@ -386,7 +380,7 @@ where
                 let index = ordinary.leading_zeros();
                 ordinary ^= SHALLOWEST_LEVEL >> index;
                 let level = &shape.levels[index as usize];
-                let bucket = Self::sample_ordinary(probe, level);
+                let bucket = level.bucket_of(probe);
                 // SAFETY: a tail ends at or before `slots`, and the control
                 // array pads a group past them; a matched lane lies inside
                 // the tail and carries the fingerprint, so it is occupied.

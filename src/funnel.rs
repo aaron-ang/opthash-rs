@@ -246,7 +246,7 @@ where
             return;
         };
         let probe = self.prf.prepare(key_hash);
-        let bucket = Self::sample_ordinary(probe, level);
+        let bucket = level.bucket_of(probe);
         self.storage
             .prefetch_slot(FunnelShape::head_start(level, bucket));
     }
