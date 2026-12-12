@@ -1097,6 +1097,22 @@ where
     Ok(())
 }
 
+/// `other` as a `dict` if `dict.update` reads its table: a `dict` whose
+/// type keeps `dict`'s `__iter__`. Any other mapping is read through
+/// `keys()`.
+fn plain_dict<'a, 'py>(other: &'a Bound<'py, PyAny>) -> Option<&'a Bound<'py, PyDict>> {
+    let dict = other.cast::<PyDict>().ok()?;
+    if dict.is_exact_instance_of::<PyDict>() {
+        return Some(dict);
+    }
+    // SAFETY: both types are live, and `Py_tp_iter` is a valid slot.
+    let same_iter = unsafe {
+        ffi::PyType_GetSlot(dict.get_type().as_type_ptr(), ffi::Py_tp_iter)
+            == ffi::PyType_GetSlot(&raw mut ffi::PyDict_Type, ffi::Py_tp_iter)
+    };
+    same_iter.then_some(dict)
+}
+
 /// Apply `dict.update` semantics to the map behind `acc`: a map of its own
 /// type, then `PyDict`, `keys()` mapping, `(k, v)` iterable, and `kwargs`.
 /// `other` must not be the map itself.
@@ -1113,7 +1129,7 @@ where
     if let Some(other) = other {
         if let Ok(peer) = other.cast::<A::Coll>() {
             map_merge(acc, peer, py)?;
-        } else if let Ok(dict) = other.cast::<PyDict>() {
+        } else if let Some(dict) = plain_dict(other) {
             map_put_dict(acc, &LockedDict(dict))?;
         } else if other.hasattr("keys")? {
             if let Ok(hint) = other.len() {
@@ -1549,11 +1565,14 @@ fn detach<'py>(
     Ok((items.into_any(), None))
 }
 
-/// [`detach`] for a `dict.update` operand: a mapping other than an exact
-/// `dict` is read through `keys()` and `__getitem__` into `(key, value)`
-/// pairs, which [`map_update`] accepts as an iterable.
+/// [`detach`] for a `dict.update` operand: a [`plain_dict`] passes through,
+/// and any other mapping is read through `keys()` and `__getitem__` into
+/// `(key, value)` pairs, which [`map_update`] accepts as an iterable.
 fn detach_mapping<'py>(other: &Bound<'py, PyAny>, same_type: bool) -> PyResult<Detached<'py>> {
-    if same_type || other.is_exact_instance_of::<PyDict>() || !other.hasattr("keys")? {
+    if plain_dict(other).is_some() {
+        return Ok((other.clone(), None));
+    }
+    if same_type || !other.hasattr("keys")? {
         return detach(other, same_type, false);
     }
     let py = other.py();

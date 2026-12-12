@@ -922,3 +922,44 @@ def test_update_from_a_set_subclass_iterates_it_as_dict_does(map_cls):
     m |= other
     assert dict(m) == want
     assert dict(map_cls(other)) == dict(other)
+
+
+class _KeysDict(dict):
+    """A `dict` subclass whose `__iter__`, `keys` and `__getitem__` report
+    other entries than its table holds."""
+
+    def __iter__(self):
+        return iter(["x"])
+
+    def keys(self):
+        return ["x"]
+
+    def __getitem__(self, key):
+        return 1
+
+
+class _TableDict(dict):
+    """A `dict` subclass that keeps `dict`'s `__iter__`, so `dict.update`
+    reads its table, not its `keys` and `__getitem__`."""
+
+    def keys(self):
+        return ["x"]
+
+    def __getitem__(self, key):
+        return 1
+
+
+@pytest.mark.parametrize("cls", [_KeysDict, _TableDict])
+def test_update_from_a_dict_subclass_reads_it_as_dict_does(map_cls, cls):
+    other = cls(a=2)
+    want = {}
+    want.update(other)
+    for m in (map_cls(), map_cls(b=3)):
+        expected = {**dict(m.items()), **want}
+        m.update(other)
+        assert dict(m.items()) == expected
+    m = map_cls()
+    m |= other
+    assert dict(m.items()) == want
+    assert dict(map_cls(other).items()) == want
+    assert dict((map_cls() | other).items()) == want
