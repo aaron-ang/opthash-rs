@@ -172,9 +172,11 @@ def test_iterator_mutation_detection(set_cls):
             s.add(99)
 
 
-def test_repr(set_cls):
-    s = set_cls([1])
-    assert repr(s).startswith(set_cls.__name__)
+def test_repr_shows_contents_like_a_set_subclass(set_cls):
+    name = set_cls.__name__
+    assert repr(set_cls()) == f"{name}()"
+    assert repr(set_cls([1])) == f"{name}({{1}})"
+    assert repr(set_cls(["a"])) == f"{name}({{'a'}})"
 
 
 @pytest.mark.parametrize(

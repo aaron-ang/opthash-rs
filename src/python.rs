@@ -635,6 +635,46 @@ fn dict_item<'py>(
     }
 }
 
+/// `Name({item, ...})` for container `ob` holding `items`, `Name()` when
+/// empty, and `Name(...)` when `ob` is reached again while its own repr runs,
+/// as `set` subclasses print. `write_item` appends one item's repr.
+fn container_repr<T>(
+    ob: &Bound<PyAny>,
+    items: Vec<T>,
+    mut write_item: impl FnMut(&mut String, T) -> PyResult<()>,
+) -> PyResult<String> {
+    /// Leaves the `Py_ReprEnter` recursion guard of the object it holds.
+    struct ReprGuard<'a, 'py>(&'a Bound<'py, PyAny>);
+    impl Drop for ReprGuard<'_, '_> {
+        fn drop(&mut self) {
+            // SAFETY: the guard exists only after `Py_ReprEnter` returned 0
+            // for this object, with the interpreter attached.
+            unsafe { ffi::Py_ReprLeave(self.0.as_ptr()) };
+        }
+    }
+
+    let name = ob.get_type().name()?;
+    if items.is_empty() {
+        return Ok(format!("{name}()"));
+    }
+    // SAFETY: `ob` is a live object and the interpreter is attached.
+    match unsafe { ffi::Py_ReprEnter(ob.as_ptr()) } {
+        0 => {}
+        entered if entered > 0 => return Ok(format!("{name}(...)")),
+        _ => return Err(PyErr::fetch(ob.py())),
+    }
+    let _guard = ReprGuard(ob);
+    let mut out = format!("{name}({{");
+    for (i, item) in items.into_iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        write_item(&mut out, item)?;
+    }
+    out.push_str("})");
+    Ok(out)
+}
+
 /// A read-only proxy of `map`, as a `dict` view's `mapping` is.
 fn mapping_proxy<'py>(map: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     static PROXY: PyOnceLock<Py<PyType>> = PyOnceLock::new();
@@ -1041,12 +1081,21 @@ macro_rules! define_map_classes {
                 self.bump();
             }
 
-            fn __repr__(&self) -> String {
-                format!(
-                    concat!($py_map_name, "(len={}, capacity={})"),
-                    self.inner.len(),
-                    self.inner.capacity()
-                )
+            /// `Name({k: v, ...})`, as a `dict` subclass names itself.
+            fn __repr__(slf: &Bound<Self>) -> PyResult<String> {
+                let py = slf.py();
+                let entries: Vec<(Py<PyAny>, Py<PyAny>)> = slf
+                    .try_borrow()?
+                    .inner
+                    .iter()
+                    .map(|(k, v)| (k.obj_clone_ref(py), v.clone_ref(py)))
+                    .collect();
+                container_repr(slf.as_any(), entries, |out, (k, v)| {
+                    out.push_str(&k.bind(py).repr()?.to_cow()?);
+                    out.push_str(": ");
+                    out.push_str(&v.bind(py).repr()?.to_cow()?);
+                    Ok(())
+                })
             }
 
             fn __iter__(slf: &Bound<Self>) -> PyResult<$KeyIter> {
@@ -1923,12 +1972,19 @@ macro_rules! define_set_classes {
                 $KeyIter::new(slf, snapshot)
             }
 
-            fn __repr__(&self) -> String {
-                format!(
-                    concat!($py_set_name, "(len={}, capacity={})"),
-                    self.inner.len(),
-                    self.inner.capacity()
-                )
+            /// `Name({x, ...})`, as a `set` subclass names itself.
+            fn __repr__(slf: &Bound<Self>) -> PyResult<String> {
+                let py = slf.py();
+                let elements: Vec<Py<PyAny>> = slf
+                    .try_borrow()?
+                    .inner
+                    .iter()
+                    .map(|x| x.obj_clone_ref(py))
+                    .collect();
+                container_repr(slf.as_any(), elements, |out, x| {
+                    out.push_str(&x.bind(py).repr()?.to_cow()?);
+                    Ok(())
+                })
             }
 
             fn copy(&self, py: Python) -> Self {

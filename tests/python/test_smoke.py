@@ -81,11 +81,29 @@ def test_value_is_preserved_by_reference(m):
     assert m["a"] is obj
 
 
-def test_repr_contains_class_name_and_len(m):
+def test_repr_shows_contents_like_a_dict_subclass(m):
+    name = type(m).__name__
+    assert repr(m) == f"{name}()"
     m["a"] = 1
-    text = repr(m)
-    assert "len=1" in text
-    assert "HashMap" in text
+    assert repr(m) == f"{name}({{'a': 1}})"
+    m["self"] = m
+    assert repr(m) in (
+        f"{name}({{'a': 1, 'self': {name}(...)}})",
+        f"{name}({{'self': {name}(...), 'a': 1}})",
+    )
+
+
+def test_repr_may_change_the_map(m):
+    """Element reprs run after the borrow is released."""
+
+    class Grows:
+        def __repr__(self):
+            m[len(m)] = 0
+            return "G"
+
+    m["a"] = Grows()
+    assert "'a': G" in repr(m)
+    assert len(m) == 2
 
 
 def test_init_from_dict(map_cls):
