@@ -434,7 +434,7 @@ fn shrink_of_a_full_table_drops_the_slots_its_limit_does_not_need() {
 
 /// Whether `slot` is a padding lane of an ordinary bucket, which no entry
 /// may occupy.
-fn is_padding<V>(table: &FunnelTable<u64, V, IdentityBuildHasher>, slot: usize) -> bool {
+fn is_padding<K, V, S>(table: &FunnelTable<K, V, S>, slot: usize) -> bool {
     slot < table.shape.primary_offset && slot % GROUP_SIZE >= table.shape.beta
 }
 
@@ -1167,7 +1167,7 @@ fn assert_matches_model(
             let control = unsafe { table.storage.control_at(slot) };
             assert_eq!(
                 control == CTRL_PADDING,
-                slot % GROUP_SIZE >= table.shape.beta,
+                is_padding(table, slot),
                 "slot {slot} holds {control:#x}"
             );
         }
@@ -1191,10 +1191,7 @@ fn assert_matches_model(
             0,
             "{key:?} lost its level bit"
         );
-        assert!(
-            slot >= table.shape.primary_offset || slot % GROUP_SIZE < table.shape.beta,
-            "{key:?} sits in a padding lane"
-        );
+        assert!(!is_padding(table, slot), "{key:?} sits in a padding lane");
         coverage.overflow_entries |= slot >= overflow_start;
         coverage.zero_word_keys |= key.hash == table.prf.zero_word_hash();
     }
