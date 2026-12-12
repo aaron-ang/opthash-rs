@@ -81,6 +81,16 @@ impl ProbeOracle for FunnelFirstBucketOracle {
     }
 }
 
+/// A scalar Funnel whose every draw picks bucket or slot zero.
+fn first_bucket_funnel() -> ScalarFunnel<FunnelFirstBucketOracle> {
+    let config = PaperConfig::new(32_768, 3).unwrap();
+    ScalarFunnel::new(
+        config,
+        FunnelFirstBucketOracle::new(config),
+        NonZeroU32::new(1).unwrap(),
+    )
+}
+
 #[test]
 #[allow(clippy::too_many_lines)]
 fn elastic_reference_has_a_hand_checked_batch_and_query_trace() {
@@ -196,12 +206,7 @@ fn elastic_reference_has_a_hand_checked_batch_and_query_trace() {
 
 #[test]
 fn funnel_reference_has_a_hand_checked_level_transition() {
-    let config = PaperConfig::new(32_768, 3).unwrap();
-    let mut scalar = ScalarFunnel::new(
-        config,
-        FunnelFirstBucketOracle::new(config),
-        NonZeroU32::new(1).unwrap(),
-    );
+    let mut scalar = first_bucket_funnel();
 
     for (identity, slot_in_bucket) in (0_u64..6).zip(0_usize..6) {
         assert_eq!(
@@ -257,12 +262,7 @@ fn funnel_reference_has_a_hand_checked_level_transition() {
 
 #[test]
 fn funnel_reference_reports_len_and_occupied_locations() {
-    let config = PaperConfig::new(32_768, 3).unwrap();
-    let mut scalar = ScalarFunnel::new(
-        config,
-        FunnelFirstBucketOracle::new(config),
-        NonZeroU32::new(1).unwrap(),
-    );
+    let mut scalar = first_bucket_funnel();
 
     scalar.insert(10).unwrap();
     scalar.insert(20).unwrap();

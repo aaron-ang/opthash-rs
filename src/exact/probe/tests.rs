@@ -1,4 +1,42 @@
+use core::hash::BuildHasher;
+
 use super::*;
+
+const FIXED_SEED: u64 = 0x1234_5678_9abc_def0;
+const SAMPLE_KEY: u64 = 0xd1b5_4a32_d192_ed03;
+/// Keys at both ends of the word and one mixed key.
+const SAMPLE_KEYS: [u64; 4] = [0, 1, u64::MAX, SAMPLE_KEY];
+/// Levels whose budgets every free count is checked at.
+const EXHAUSTIVE_LEVELS: u32 = if cfg!(miri) { 70 } else { 600 };
+
+/// A named way to turn an index into a key hash.
+type Family = (&'static str, fn(u64) -> u64);
+/// Key families that do not know the seed: a mixing hasher, and keys an
+/// identity hasher passes through unmixed.
+const SEEDLESS_FAMILIES: [Family; 4] = [
+    ("mixed", |index| {
+        crate::test_support::fixed_hasher().hash_one(index)
+    }),
+    ("sequential", |index| index),
+    ("multiplicative", |index| {
+        index.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    }),
+    ("shifted", |index| index << 32),
+];
+
+/// Free counts at the edges and middle of a level of `level` slots.
+fn edge_frees(level: usize) -> [usize; 8] {
+    [
+        1,
+        2,
+        3,
+        level / 3,
+        level / 2,
+        level / 2 + 1,
+        level - 1,
+        level,
+    ]
+}
 
 #[test]
 #[cfg_attr(
@@ -67,8 +105,8 @@ fn bounded_elastic_phi_rejects_zero_and_unrepresentable_coordinates() {
 
 #[test]
 fn prepared_elastic_probe_is_bit_identical_to_the_full_counter_prf() {
-    let oracle = CounterPrf::new(0x1234_5678_9abc_def0);
-    for key in [0, 1, u64::MAX, 0xd1b5_4a32_d192_ed03] {
+    let oracle = CounterPrf::new(FIXED_SEED);
+    for key in SAMPLE_KEYS {
         let prepared = oracle.prepare_elastic(key);
         for level in [0, 1, 17, ELASTIC_LEVEL_LIMIT - 1] {
             let domain = ProbeDomain::ElasticOrdinary { level };
@@ -86,8 +124,8 @@ fn prepared_elastic_probe_is_bit_identical_to_the_full_counter_prf() {
 
 #[test]
 fn prepared_power_of_two_reduction_is_bit_identical_to_generic_reduction() {
-    let oracle = CounterPrf::new(0x1234_5678_9abc_def0);
-    for key in [0, 1, u64::MAX, 0xd1b5_4a32_d192_ed03] {
+    let oracle = CounterPrf::new(FIXED_SEED);
+    for key in SAMPLE_KEYS {
         let prepared = oracle.prepare_elastic(key);
         for level in [0, 1, 17, ELASTIC_LEVEL_LIMIT - 1] {
             let domain = ProbeDomain::ElasticOrdinary { level };
@@ -178,7 +216,7 @@ fn all_zero_and_all_one_signatures_probe_many_slots() {
 
 #[test]
 fn elastic_counter_permutation_has_fixed_golden_vectors() {
-    let oracle = CounterPrf::new(0x1234_5678_9abc_def0);
+    let oracle = CounterPrf::new(FIXED_SEED);
     let cases = [
         (0, 0, 0, 0, 0x0000_0000, 0x03dc_8f3b_0012_13da),
         (1, 31, 8_191, 7, 0x001f_ffff, 0x077e_7748_26d1_cae4),
@@ -224,7 +262,6 @@ fn elastic_counter_permutation_has_fixed_golden_vectors() {
     }
 }
 
-const FIXED_SEED: u64 = 0x1234_5678_9abc_def0;
 const DISTRIBUTION_SAMPLES: u64 = 1 << 18;
 const EXPECTED_PER_BUCKET: usize = 512;
 
@@ -352,8 +389,8 @@ fn fast_funnel_counter_pack_is_injective_and_checked() {
 
 #[test]
 fn fast_funnel_narrow_indices_match_checked_counter_encoding() {
-    let oracle = FunnelPrf::new(0x1234_5678_9abc_def0);
-    let key = 0xd1b5_4a32_d192_ed03;
+    let oracle = FunnelPrf::new(FIXED_SEED);
+    let key = SAMPLE_KEY;
     let domain = ProbeDomain::FunnelSpecialPrimary;
     let prepared = oracle.prepare(key).prepare_domain(domain).unwrap();
 
@@ -380,7 +417,7 @@ fn scalar_ordinary_first_word(seed: u64, key: u64, level: u64) -> u64 {
 #[test]
 fn fast_funnel_prepared_words_and_reductions_match_the_generic_oracle() {
     let oracle = FunnelPrf::new(FIXED_SEED);
-    for key in [0, 1, u64::MAX, 0xd1b5_4a32_d192_ed03] {
+    for key in SAMPLE_KEYS {
         let prepared = oracle.prepare(key);
         for domain in [
             ProbeDomain::FunnelOrdinary { level: 0 },
@@ -442,7 +479,7 @@ fn fast_funnel_prepared_words_and_reductions_match_the_generic_oracle() {
 
 #[test]
 fn fast_funnel_counter_permutation_has_fixed_golden_vectors() {
-    let oracle = FunnelPrf::new(0x1234_5678_9abc_def0);
+    let oracle = FunnelPrf::new(FIXED_SEED);
     let cases = [
         (
             0,
@@ -516,7 +553,7 @@ fn fast_funnel_counter_permutation_has_fixed_golden_vectors() {
 #[test]
 #[allow(clippy::cast_possible_truncation)]
 fn fast_funnel_retries_and_exhaustion_use_distinct_checked_counters() {
-    let oracle = FunnelPrf::new(0x1234_5678_9abc_def0);
+    let oracle = FunnelPrf::new(FIXED_SEED);
     let range = PreparedProbeRange::new((1_usize << 63) + 1).unwrap();
     // Restates the range reduction's acceptance test, so it pins the formula
     // and is not an independent model.
@@ -575,7 +612,7 @@ fn fast_funnel_reducer_accepts_the_full_rejection_index_lane() {
     const LOGICAL_PROBE_INDEX: u8 = u8::MAX;
     const UPPER: usize = 2;
     const REJECTION_THRESHOLD: u64 = 0xfe17_cfc8_112e_3a20;
-    let prepared = FunnelPrf::new(0x1234_5678_9abc_def0)
+    let prepared = FunnelPrf::new(FIXED_SEED)
         .prepare(KEY)
         .prepare_domain(ProbeDomain::FunnelSpecialPrimary)
         .unwrap();
@@ -613,8 +650,8 @@ fn fast_funnel_reducer_accepts_the_full_rejection_index_lane() {
 
 #[test]
 fn fast_funnel_reducer_rejects_counts_above_its_counter_encoding() {
-    let prepared = FunnelPrf::new(0x1234_5678_9abc_def0)
-        .prepare(0xd1b5_4a32_d192_ed03)
+    let prepared = FunnelPrf::new(FIXED_SEED)
+        .prepare(SAMPLE_KEY)
         .prepare_domain(ProbeDomain::FunnelSpecialPrimary)
         .unwrap();
 
@@ -726,30 +763,24 @@ fn ordinary_level_multipliers_are_odd_and_distinct() {
 /// it stays within an eighth over the levels of a walk taken together, and
 /// in no level does it lose more than one bit of the fingerprint.
 fn assert_fingerprints_stay_spread_within_a_bucket(buckets: usize) {
-    use core::hash::BuildHasher;
     const KEYS: u64 = 1 << 17;
     const VALUES: usize = 128;
     // One past the last level of the plan with the largest reserve exponent.
     const LEVELS: u64 = 4 * (u64::BITS as u64 - 1) + 10;
-    type Family = (&'static str, fn(u64) -> u64);
     let oracle = FunnelPrf::new(FIXED_SEED);
     let zero = oracle.zero_word_hash();
-    let seedless: [Family; 6] = [
-        ("mixed", |index| {
-            crate::test_support::fixed_hasher().hash_one(index)
-        }),
-        ("sequential", |index| index),
-        ("multiplicative", |index| {
-            index.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        }),
-        ("shifted", |index| index << 32),
+    let stepped: [Family; 2] = [
         ("stepped", |index| index * VALUES as u64),
         ("thousands", |index| index * 1_000),
     ];
-    let seedless = seedless.map(|(family, key_of)| {
-        let probes = (0..KEYS).map(|index| oracle.prepare(key_of(index)));
-        (family, false, probes.collect::<alloc::vec::Vec<_>>())
-    });
+    let seedless = SEEDLESS_FAMILIES
+        .into_iter()
+        .chain(stepped)
+        .map(|(family, key_of)| {
+            let probes = (0..KEYS).map(|index| oracle.prepare(key_of(index)));
+            (family, false, probes.collect::<alloc::vec::Vec<_>>())
+        });
+    let seedless = seedless.collect::<alloc::vec::Vec<_>>();
     let seed_centred = [0_u32, 7, 18, 19, 20, 21].map(|shift| {
         let probes = (0..KEYS).map(|index| oracle.prepare((index << shift).wrapping_add(zero)));
         ("seed-centred", true, probes.collect::<alloc::vec::Vec<_>>())
@@ -898,20 +929,9 @@ fn ordinary_draw_gives_every_bucket_one_even_run_of_words() {
 #[test]
 #[cfg_attr(miri, ignore = "draws hundreds of thousands of buckets")]
 fn ordinary_draws_fill_buckets_evenly_for_every_key_family() {
-    use core::hash::BuildHasher;
-
     const KEYS: u64 = 1 << 17;
-    type Family = (&'static str, fn(u64) -> u64);
     let oracle = FunnelPrf::new(FIXED_SEED);
-    let families: [Family; 6] = [
-        ("mixed", |index| {
-            crate::test_support::fixed_hasher().hash_one(index)
-        }),
-        ("sequential", |index| index),
-        ("multiplicative", |index| {
-            index.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        }),
-        ("shifted", |index| index << 32),
+    let unusual: [Family; 2] = [
         ("reversed", u64::reverse_bits),
         ("around the zero word", |index| {
             FunnelPrf::new(FIXED_SEED)
@@ -920,7 +940,7 @@ fn ordinary_draws_fill_buckets_evenly_for_every_key_family() {
         }),
     ];
     for buckets in [8_usize, 1_000, 4_096] {
-        for (family, key_of) in families {
+        for (family, key_of) in SEEDLESS_FAMILIES.into_iter().chain(unusual) {
             for level in [0, 1, 7] {
                 let multiplier = FunnelPrf::ordinary_multiplier(level).unwrap();
                 let mut counts = alloc::vec![0_u64; buckets];
@@ -949,23 +969,14 @@ fn ordinary_draws_fill_buckets_evenly_for_every_key_family() {
 
 #[test]
 fn elastic_budget_run_counts_the_inserts_that_keep_the_budget() {
-    let exhaustive_levels: u32 = if cfg!(miri) { 70 } else { 600 };
-    let levels = (1..=exhaustive_levels).chain([1 << 15, (1 << 15) + 1, u32::MAX]);
+    let levels = (1..=EXHAUSTIVE_LEVELS).chain([1 << 15, (1 << 15) + 1, u32::MAX]);
     for level in levels {
-        let frees: &mut dyn Iterator<Item = u32> = if level <= exhaustive_levels {
+        let frees: &mut dyn Iterator<Item = u32> = if level <= EXHAUSTIVE_LEVELS {
             &mut (1..=level)
         } else {
-            &mut [
-                1,
-                2,
-                3,
-                level / 3,
-                level / 2,
-                level / 2 + 1,
-                level - 1,
-                level,
-            ]
-            .into_iter()
+            &mut edge_frees(level as usize)
+                .into_iter()
+                .map(|free| u32::try_from(free).unwrap())
         };
         for free in frees {
             for exponent in [1, 3, 4, 64, u32::MAX] {
@@ -1014,8 +1025,7 @@ fn elastic_probe_budget_matches_the_ceiling_quotient_form() {
             }
         }
     };
-    let exhaustive_levels: usize = if cfg!(miri) { 70 } else { 600 };
-    for level in 1..=exhaustive_levels {
+    for level in 1..=EXHAUSTIVE_LEVELS as usize {
         for free in 1..=level {
             check(free, level);
         }
@@ -1024,16 +1034,7 @@ fn elastic_probe_budget_matches_the_ceiling_quotient_form() {
         let power = 1_usize << shift;
         // `u32::MAX` is the widest level the `u32` form takes.
         for level in [power - 1, power, power + 1, u32::MAX as usize, usize::MAX] {
-            for free in [
-                1,
-                2,
-                3,
-                level / 3,
-                level / 2,
-                level / 2 + 1,
-                level - 1,
-                level,
-            ] {
+            for free in edge_frees(level) {
                 check(free, level);
             }
         }
