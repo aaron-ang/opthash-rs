@@ -76,6 +76,30 @@ enum Walked {
     Full,
 }
 
+impl Walked {
+    fn hit(self) -> Option<usize> {
+        match self {
+            Self::Hit(slot) => Some(slot),
+            Self::Vacant(_) | Self::Full => None,
+        }
+    }
+
+    fn vacant(self) -> Option<usize> {
+        match self {
+            Self::Vacant(slot) => Some(slot),
+            Self::Hit(_) | Self::Full => None,
+        }
+    }
+}
+
+/// Every level bit `shape` can record: one per level, and the overflow bit.
+/// A bit past the last level would index out of bounds.
+fn every_level_bit(shape: &FunnelShape) -> u16 {
+    (0..shape.levels.len()).fold(OVERFLOW_LEVEL_BIT, |bits, level| {
+        bits | filter::level_bit_of(level)
+    })
+}
+
 /// The ordered walk one control at a time: the key's bucket in each ordinary
 /// level, shallowest first, then the primary probes, then the two fallback
 /// buckets a lane of each in turn. It ends at the key or at the first EMPTY,
@@ -324,6 +348,20 @@ fn smallest_wide_shape() -> (u32, FunnelShape) {
         .map(|d| (d, budget_shape(1, d)))
         .find(|(_, shape)| shape.beta > GROUP_SIZE)
         .unwrap()
+}
+
+/// `(slots, reserve exponent)` of the tables the placement-walk comparisons
+/// fill: narrow buckets at three sizes, the smallest wide shape, and a large
+/// exponent.
+fn placement_shapes() -> [(usize, u32); 5] {
+    let (wide, wide_shape) = smallest_wide_shape();
+    [
+        (344, 4),
+        (4096, 3),
+        (1 << 14, 3),
+        (wide_shape.n, wide),
+        (21_856, 10),
+    ]
 }
 
 fn raw_table(n: usize, d: u32) -> FunnelTable<u64, u64, IdentityBuildHasher> {
@@ -618,14 +656,7 @@ fn replace_key_leaves_the_table_of_a_present_key_as_it_was() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn frameless_insert_places_and_records_like_the_placement_walk() {
-    let (wide, wide_shape) = smallest_wide_shape();
-    for (n, d) in [
-        (344, 4),
-        (4096, 3),
-        (1 << 14, 3),
-        (wide_shape.n, wide),
-        (21_856, 10),
-    ] {
+    for (n, d) in placement_shapes() {
         let mut inline = raw_table(n, d);
         let mut walked = raw_table(n, d);
         let budget = inline.shape.max_insertions as u64;
@@ -674,14 +705,7 @@ fn frameless_insert_places_and_records_like_the_placement_walk() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn rebuild_places_and_records_like_the_placement_walk() {
-    let (wide, wide_shape) = smallest_wide_shape();
-    for (n, d) in [
-        (344, 4),
-        (4096, 3),
-        (1 << 14, 3),
-        (wide_shape.n, wide),
-        (21_856, 10),
-    ] {
+    for (n, d) in placement_shapes() {
         let rebuilt = assert_rebuild_matches_placement_walk(n, d, |index| index);
         assert!(!rebuild_prefetches(&rebuilt), "n {n} d {d}");
     }
@@ -944,14 +968,7 @@ fn vacant_entry_insert_places_like_the_placement_walk() {
         ]
     }
 
-    let (wide, wide_shape) = smallest_wide_shape();
-    for (n, d) in [
-        (0, 3),
-        (344, 4),
-        (4096, 3),
-        (1 << 14, 3),
-        (wide_shape.n, wide),
-    ] {
+    for (n, d) in core::iter::once((0, 3)).chain(placement_shapes()) {
         let mut entered = raw_table(n, d);
         let mut walked = raw_table(n, d);
         let budget = match entered.shape.max_insertions {
@@ -1130,9 +1147,7 @@ fn assert_matches_model(
     let every_level = if table.shape.n == 0 {
         0
     } else {
-        (0..table.shape.levels.len()).fold(OVERFLOW_LEVEL_BIT, |bits, level| {
-            bits | filter::level_bit_of(level)
-        })
+        every_level_bit(&table.shape)
     };
     let overflow_start = table
         .shape
@@ -1229,10 +1244,7 @@ fn insert_checking_the_head_walk(
         missed => {
             assert!(previous.is_none() || table.exceptional_placement, "{key:?}");
             if previous.is_none() {
-                let vacant = match missed {
-                    Walked::Vacant(slot) => Some(slot),
-                    _ => None,
-                };
+                let vacant = missed.vacant();
                 assert_eq!(walk.map(|vacancy| vacancy.slot), vacant, "{key:?}");
             }
         }
@@ -2101,13 +2113,10 @@ fn vacancy_walk_matches_the_ordered_walk_for_absent_keys() {
             let exact = ordered_walk(table, &key, hash);
             assert_eq!(
                 table.search_vacancy(probe),
-                match exact {
-                    Walked::Vacant(slot) => Some(table.vacancy_at(slot)),
-                    Walked::Hit(_) | Walked::Full => None,
-                },
+                exact.vacant().map(|slot| table.vacancy_at(slot)),
                 "{label} key={key}"
             );
-            vacant += usize::from(matches!(exact, Walked::Vacant(_)));
+            vacant += usize::from(exact.vacant().is_some());
         }
         assert!(vacant > 0, "{label}: fixture never reached a vacancy");
     });
@@ -2120,19 +2129,12 @@ fn vacancy_walk_matches_the_ordered_walk_for_absent_keys() {
 #[cfg_attr(miri, ignore)]
 fn lookup_walk_matches_the_ordered_walk_hits() {
     check_full_then_tombstoned(|table, live, label| {
-        // Every bit `level_bit` can record for this shape; a bit past the
-        // last level would index out of bounds.
-        let every_level = (0..table.shape.levels.len()).fold(OVERFLOW_LEVEL_BIT, |mask, level| {
-            mask | filter::level_bit_of(level)
-        });
+        let every_level = every_level_bit(&table.shape);
         for key in 0..live + 4_096 {
             let hash = table.hash_builder.hash_one(key);
             let fingerprint = table.prf.prepare(hash).fingerprint();
             let probe = FunnelPrf::new(FUNNEL_PROBE_SEED).prepare(hash);
-            let expected = match ordered_walk(table, &key, hash) {
-                Walked::Hit(slot) => Some(slot),
-                Walked::Vacant(_) | Walked::Full => None,
-            };
+            let expected = ordered_walk(table, &key, hash).hit();
             assert_eq!(
                 table.lookup_recorded_levels(&key, probe, fingerprint, every_level),
                 expected,
@@ -2321,8 +2323,9 @@ fn funnel_locations_match_the_independent_scalar_oracle() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn funnel_search_reaches_primary_and_alternating_fallback_in_order() {
+    type Table = FunnelTable<u64, u64, IdentityBuildHasher>;
+
     fn sample(identity: u64, domain: ProbeDomain, logical: u64, upper: usize) -> usize {
         probe::unbiased_probe_index(
             &FunnelPrf::new(FUNNEL_PROBE_SEED),
@@ -2335,22 +2338,17 @@ fn funnel_search_reaches_primary_and_alternating_fallback_in_order() {
         .unwrap()
         .index
     }
-
-    /// The slot the placement walk gives a key hashing to `identity`.
-    fn placement_walk(
-        table: &FunnelTable<u64, u64, IdentityBuildHasher>,
-        identity: u64,
-    ) -> Option<usize> {
-        table
-            .search_vacancy(table.prf.prepare(identity))
-            .map(|vacancy| vacancy.slot)
+    /// The ordered walk and the placement walk of a key hashing to
+    /// `identity` both end on `slot`.
+    fn assert_walks_end_at(table: &Table, identity: u64, slot: usize) {
+        assert_eq!(
+            ordered_walk(table, &identity, identity),
+            Walked::Vacant(slot)
+        );
+        let placed = table.search_vacancy(table.prf.prepare(identity));
+        assert_eq!(placed.map(|vacancy| vacancy.slot), Some(slot));
     }
-    fn occupy(
-        table: &mut FunnelTable<u64, u64, IdentityBuildHasher>,
-        slot: usize,
-        key: u64,
-        fingerprint: u8,
-    ) {
+    fn occupy(table: &mut Table, slot: usize, key: u64, fingerprint: u8) {
         if control::is_free(table.storage.checked_control(slot)) {
             // SAFETY: `checked_control` bounds-checked `slot`.
             unsafe {
@@ -2367,19 +2365,17 @@ fn funnel_search_reaches_primary_and_alternating_fallback_in_order() {
 
     let mut table = raw_table(32_768, 3);
     let fallback_count = table.shape.fallback_bucket_range.upper();
+    let fallback_buckets = |identity| {
+        [
+            ProbeDomain::FunnelSpecialFallbackChoiceA,
+            ProbeDomain::FunnelSpecialFallbackChoiceB,
+        ]
+        .map(|domain| sample(identity, domain, 0, fallback_count))
+    };
     let identity = (0..10_000_u64)
         .find(|&identity| {
-            sample(
-                identity,
-                ProbeDomain::FunnelSpecialFallbackChoiceA,
-                0,
-                fallback_count,
-            ) != sample(
-                identity,
-                ProbeDomain::FunnelSpecialFallbackChoiceB,
-                0,
-                fallback_count,
-            )
+            let [first, second] = fallback_buckets(identity);
+            first != second
         })
         .unwrap();
     let fingerprint = table.prf.prepare(identity).fingerprint();
@@ -2387,115 +2383,41 @@ fn funnel_search_reaches_primary_and_alternating_fallback_in_order() {
 
     for level_index in 0..table.shape.levels.len() {
         let level = table.shape.levels[level_index];
-        let bucket = sample(
-            identity,
-            ProbeDomain::FunnelOrdinary {
-                level: level_index as u64,
-            },
-            0,
-            level.buckets,
-        );
+        let domain = ProbeDomain::FunnelOrdinary {
+            level: level_index as u64,
+        };
+        let bucket = sample(identity, domain, 0, level.buckets);
         for slot in bucket_slots(&table.shape, &level, bucket) {
             occupy(&mut table, slot, u64::MAX - slot as u64, dummy_fingerprint);
         }
     }
 
-    let first_primary = sample(
-        identity,
-        ProbeDomain::FunnelSpecialPrimary,
-        0,
-        table.shape.primary_range.upper(),
-    );
-    assert_eq!(
-        ordered_walk(&table, &identity, identity),
-        Walked::Vacant(table.shape.primary_offset + first_primary)
-    );
-    assert_eq!(
-        placement_walk(&table, identity),
-        Some(table.shape.primary_offset + first_primary)
-    );
-    for logical in 0..table.shape.loglog_ceiling {
-        let local = sample(
-            identity,
-            ProbeDomain::FunnelSpecialPrimary,
-            u64::try_from(logical).unwrap(),
-            table.shape.primary_range.upper(),
-        );
-        let slot = table.shape.primary_offset + local;
-        occupy(&mut table, slot, u64::MAX - local as u64, dummy_fingerprint);
+    let primary: Vec<usize> = (0..table.shape.loglog_ceiling)
+        .map(|logical| {
+            let logical = u64::try_from(logical).unwrap();
+            let upper = table.shape.primary_range.upper();
+            table.shape.primary_offset
+                + sample(identity, ProbeDomain::FunnelSpecialPrimary, logical, upper)
+        })
+        .collect();
+    assert_walks_end_at(&table, identity, primary[0]);
+    for &slot in &primary {
+        occupy(&mut table, slot, u64::MAX - slot as u64, dummy_fingerprint);
     }
 
-    let first_fallback_bucket = sample(
-        identity,
-        ProbeDomain::FunnelSpecialFallbackChoiceA,
-        0,
-        fallback_count,
-    );
-    let second_fallback_bucket = sample(
-        identity,
-        ProbeDomain::FunnelSpecialFallbackChoiceB,
-        0,
-        fallback_count,
-    );
-    assert_ne!(first_fallback_bucket, second_fallback_bucket);
+    // The fallback buckets a lane of each in turn.
     let width = table.shape.fallback_bucket_width;
-    let first_bucket_slot_zero = table.shape.fallback_offset + first_fallback_bucket * width;
-    let second_bucket_slot_zero = table.shape.fallback_offset + second_fallback_bucket * width;
-    assert_eq!(
-        ordered_walk(&table, &identity, identity),
-        Walked::Vacant(first_bucket_slot_zero)
-    );
-    assert_eq!(
-        placement_walk(&table, identity),
-        Some(first_bucket_slot_zero)
-    );
-
-    occupy(
-        &mut table,
-        first_bucket_slot_zero,
-        u64::MAX - 1,
-        dummy_fingerprint,
-    );
-    occupy(
-        &mut table,
-        second_bucket_slot_zero,
-        u64::MAX - 2,
-        dummy_fingerprint,
-    );
-    let first_bucket_slot_one = first_bucket_slot_zero + 1;
-    let second_bucket_slot_one = second_bucket_slot_zero + 1;
-    assert_eq!(
-        ordered_walk(&table, &identity, identity),
-        Walked::Vacant(first_bucket_slot_one)
-    );
-    assert_eq!(
-        placement_walk(&table, identity),
-        Some(first_bucket_slot_one)
-    );
-    occupy(
-        &mut table,
-        first_bucket_slot_one,
-        u64::MAX - 3,
-        dummy_fingerprint,
-    );
-    assert_eq!(
-        ordered_walk(&table, &identity, identity),
-        Walked::Vacant(second_bucket_slot_one)
-    );
-    assert_eq!(
-        placement_walk(&table, identity),
-        Some(second_bucket_slot_one)
-    );
-
-    occupy(&mut table, second_bucket_slot_one, identity, fingerprint);
-    let direct = core::ptr::from_ref(table.find_entry(&identity, identity).unwrap());
-    assert_eq!(
-        direct,
-        table
-            .storage
-            .checked_slot_ptr(second_bucket_slot_one)
-            .cast_const()
-    );
+    let [first, second] =
+        fallback_buckets(identity).map(|bucket| table.shape.fallback_offset + bucket * width);
+    for slot in [first, second, first + 1] {
+        assert_walks_end_at(&table, identity, slot);
+        occupy(&mut table, slot, u64::MAX - slot as u64, dummy_fingerprint);
+    }
+    let last = second + 1;
+    assert_walks_end_at(&table, identity, last);
+    occupy(&mut table, last, identity, fingerprint);
+    let found = core::ptr::from_ref(table.find_entry(&identity, identity).unwrap());
+    assert_eq!(found, table.storage.checked_slot_ptr(last).cast_const());
 }
 
 #[test]
@@ -3344,14 +3266,6 @@ fn removal_by_key_agrees_with_a_model_on_every_lookup_path() {
     }
 }
 
-/// The slot the ordered walk finds `key` in.
-fn walked_hit(table: &DifferentialTable, key: HashedKey) -> Option<usize> {
-    match ordered_walk(table, &key, key.hash) {
-        Walked::Hit(slot) => Some(slot),
-        Walked::Vacant(_) | Walked::Full => None,
-    }
-}
-
 /// Checks that a lookup and an entry search of each of `keys` find the slot
 /// the ordered walk ends on. Returns how many of the keys sit in the special
 /// arrays and how many in a bucket's tail.
@@ -3364,7 +3278,7 @@ fn assert_keyed_lookups_answer_as_the_walk(
         |level: &LevelShape| level.offset + level.buckets * table.shape.beta.max(GROUP_SIZE);
     let (mut special, mut tail) = (0_usize, 0_usize);
     for key in keys {
-        let walk = walked_hit(table, key);
+        let walk = ordered_walk(table, &key, key.hash).hit();
         let levels = table.membership_gate(key.hash).levels();
         assert_eq!(
             table.find_location_by_walk(&key, key.hash, levels),
@@ -3426,7 +3340,7 @@ fn keyed_operations_answer_as_the_ordered_walk_for_every_bucket_width() {
         // Present keys: an insert replaces the value in place.
         for id in (0..budget).step_by(5) {
             let key = key_of(id);
-            let slot = walked_hit(&table, key);
+            let slot = ordered_walk(&table, &key, key.hash).hit();
             assert_eq!(table.insert(key, !id, key.hash), Some(id), "d {d} id {id}");
             assert_eq!(table.find(&key, key.hash), slot, "d {d} id {id}");
             assert_eq!(
@@ -3437,7 +3351,7 @@ fn keyed_operations_answer_as_the_ordered_walk_for_every_bucket_width() {
         // Removals take the slot the walk ends on and leave a tombstone.
         for id in (0..2 * budget).step_by(3) {
             let key = key_of(id);
-            let slot = walked_hit(&table, key);
+            let slot = ordered_walk(&table, &key, key.hash).hit();
             let taken = table.take(&key, key.hash);
             assert_eq!(
                 taken.map(|(key, _)| key.id),
