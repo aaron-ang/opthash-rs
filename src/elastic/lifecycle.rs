@@ -118,10 +118,18 @@ where
     #[cold]
     #[inline(never)]
     pub(super) fn enter_batch(&mut self) {
-        if self.levels.iter().any(Level::needs_cleanup) {
+        self.clean_up_tombstones();
+        self.scheduler.sync(self.live());
+    }
+
+    /// Runs a same-size cleanup epoch when a level passed its tombstone
+    /// threshold, and reports whether it ran.
+    pub(super) fn clean_up_tombstones(&mut self) -> bool {
+        let due = self.levels.iter().any(Level::needs_cleanup);
+        if due {
             self.resize_with_transition(self.total_slots, EpochTransition::TombstoneCleanup);
         }
-        self.scheduler.sync(self.live());
+        due
     }
 
     pub(super) fn resize_with_transition(

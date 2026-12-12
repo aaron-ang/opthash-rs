@@ -5,13 +5,12 @@ use core::hash::{BuildHasher, Hash};
 use allocator_api2::alloc::Allocator;
 use equivalent::Equivalent;
 
-use crate::epoch::EpochTransition;
 use crate::map;
 use crate::membership;
 use crate::raw::control;
 
 use super::ElasticTable;
-use super::level::{self, Level};
+use super::level;
 use super::live_count::Uncounted;
 use super::lookup::{self, ScheduleSearch};
 use super::route::PreparedElasticRoute;
@@ -147,9 +146,7 @@ where
     #[cold]
     #[inline(never)]
     pub(super) fn maintain_after_deletes(&mut self) {
-        if self.levels.iter().any(Level::needs_cleanup) {
-            self.resize_with_transition(self.total_slots, EpochTransition::TombstoneCleanup);
-        } else {
+        if !self.clean_up_tombstones() {
             self.refresh_membership();
         }
     }
