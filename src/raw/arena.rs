@@ -3,11 +3,12 @@ use core::mem::{self, MaybeUninit};
 use core::ptr;
 
 use allocator_api2::alloc::{Allocator, Layout};
+use equivalent::Equivalent;
 
 use super::config::CACHE_LINE;
 use super::control::{self, CTRL_TOMBSTONE};
+use super::hint;
 use super::iter::OccupiedIndices;
-use super::prefetch;
 use crate::error::TryReserveError;
 
 /// Owns one allocation backing a map's ctrl bytes + slot data.
@@ -46,11 +47,9 @@ impl Arena {
             .map_err(|_| TryReserveError::AllocError)?
             .cast::<u8>();
         debug_assert!(ctrl_bytes <= layout.size(), "ctrl prefix exceeds layout");
-        if ctrl_bytes > 0 {
-            // SAFETY: `ptr` is a fresh allocation of `layout`, whose ctrl
-            // prefix spans `ctrl_bytes` by construction in `layout_for_extents`.
-            unsafe { ptr::write_bytes(ptr.as_ptr(), 0, ctrl_bytes) };
-        }
+        // SAFETY: `ptr` is a fresh allocation of `layout`, whose ctrl prefix
+        // spans `ctrl_bytes` by construction in `layout_for_extents`.
+        unsafe { ptr::write_bytes(ptr.as_ptr(), 0, ctrl_bytes) };
         Ok(Self { ptr, layout })
     }
 
@@ -77,14 +76,18 @@ impl Arena {
         unsafe { alloc.deallocate(self.ptr, self.layout) };
     }
 
-    /// Tears down the arena from a map's `Drop`: swaps it out, drops live
-    /// values via `drop_values`, and frees the allocation even if a value's
+    /// Tears down the arena from a map's `Drop`: swaps it out, drops the
+    /// live values in `regions`, and frees the allocation even if a value's
     /// `Drop` unwinds.
     #[inline]
-    pub(crate) fn drop_table<A: Allocator>(&mut self, alloc: &A, drop_values: impl FnOnce()) {
+    pub(crate) fn drop_table<A: Allocator, T, R: ArenaSlots<T>>(
+        &mut self,
+        alloc: &A,
+        regions: &mut [R],
+    ) {
         let arena = mem::replace(self, Arena::empty());
         let guard = DeallocGuard::new(arena, alloc);
-        drop_values();
+        drop_values(regions);
         drop(guard);
     }
 }
@@ -128,10 +131,8 @@ impl<T> LayoutCursor<T> {
         Ok(Self {
             base,
             ctrl_off: 0,
-            data_off: u32::try_from(data_base_off)
-                .map_err(|_| TryReserveError::CapacityOverflow)?,
-            slot_size: u32::try_from(mem::size_of::<T>())
-                .map_err(|_| TryReserveError::CapacityOverflow)?,
+            data_off: offset_u32(data_base_off)?,
+            slot_size: offset_u32(mem::size_of::<T>())?,
             _marker: PhantomData,
         })
     }
@@ -141,10 +142,8 @@ impl<T> LayoutCursor<T> {
     /// offset skips as many slots, which keeps every region's slots at one
     /// fixed displacement from its ctrl bytes.
     pub(crate) fn reserve_ctrl_header<H>(&mut self) -> Result<(), TryReserveError> {
-        let align =
-            u32::try_from(mem::align_of::<H>()).map_err(|_| TryReserveError::CapacityOverflow)?;
-        let size =
-            u32::try_from(mem::size_of::<H>()).map_err(|_| TryReserveError::CapacityOverflow)?;
+        let align = offset_u32(mem::align_of::<H>())?;
+        let size = offset_u32(mem::size_of::<H>())?;
         let next_ctrl_off = self
             .ctrl_off
             .checked_next_multiple_of(align)
@@ -195,6 +194,11 @@ impl<T> LayoutCursor<T> {
         self.data_off = next_data_off;
         Ok((ctrl_ptr, data_ptr))
     }
+}
+
+/// `bytes` as a [`LayoutCursor`] offset width.
+fn offset_u32(bytes: usize) -> Result<u32, TryReserveError> {
+    u32::try_from(bytes).map_err(|_| TryReserveError::CapacityOverflow)
 }
 
 /// O(N²) alias check for APIs like
@@ -343,6 +347,36 @@ pub(crate) fn drop_values<T, R: ArenaSlots<T>>(regions: &mut [R]) {
     .drop_rest();
 }
 
+/// The first entry across `regions` whose control byte is `fingerprint` and
+/// whose key `key` matches, with its region and slot index. A scan of every
+/// slot, for keys placed off their probe routes.
+pub(crate) fn find_by_fingerprint<'a, K, V, Q, R>(
+    regions: &'a [R],
+    fingerprint: u8,
+    key: &Q,
+) -> Option<(usize, usize, &'a SlotEntry<K, V>)>
+where
+    Q: Equivalent<K> + ?Sized,
+    R: ArenaSlots<SlotEntry<K, V>>,
+{
+    if !control::is_occupied(fingerprint) {
+        return None;
+    }
+    regions.iter().enumerate().find_map(|(index, region)| {
+        (0..region.capacity()).find_map(|slot| {
+            // SAFETY: `slot` is in bounds, and a control byte equal to an
+            // occupied one marks an initialized slot.
+            unsafe {
+                if region.control_at(slot) != fingerprint {
+                    return None;
+                }
+                let entry = region.get_ref(slot);
+                key.equivalent(&entry.key).then_some((index, slot, entry))
+            }
+        })
+    })
+}
+
 /// One slot's `(key, value)` pair. Co-located so `read`/`drop_in_place`
 /// touches both in one shot.
 // The value leads, so a borrow of it is the entry's own address and a
@@ -403,8 +437,8 @@ pub(crate) unsafe trait ArenaSlots<T> {
     /// hint.
     #[inline]
     fn prefetch_slot(&self, idx: usize) {
-        prefetch::prefetch_write(self.ctrl_ptr().wrapping_add(idx));
-        prefetch::prefetch_write(self.data_ptr().wrapping_add(idx));
+        hint::prefetch_write(self.ctrl_ptr().wrapping_add(idx));
+        hint::prefetch_write(self.data_ptr().wrapping_add(idx));
     }
 
     /// Bounds-checked [`control_at`](Self::control_at) for test assertions.

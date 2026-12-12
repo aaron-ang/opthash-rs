@@ -90,6 +90,14 @@ pub(super) struct ElasticGeometry {
 }
 
 impl ElasticGeometry {
+    /// The geometry of a zero-capacity table.
+    pub(super) const EMPTY: Self = Self {
+        total_slots: 0,
+        max_insertions: 0,
+        level_capacities: PlanBuffer::EMPTY,
+        batch_plan: PlanBuffer::EMPTY,
+    };
+
     pub(super) fn for_insert_budget(
         requested_insertions: usize,
         reserve_fraction: ReserveFraction,
@@ -108,12 +116,7 @@ impl ElasticGeometry {
             return None;
         }
         if total_slots == 0 {
-            return Some(Self {
-                total_slots: 0,
-                max_insertions: 0,
-                level_capacities: PlanBuffer::EMPTY,
-                batch_plan: PlanBuffer::EMPTY,
-            });
+            return Some(Self::EMPTY);
         }
 
         // Public construction rounds positive maps up to INITIAL_CAPACITY, so

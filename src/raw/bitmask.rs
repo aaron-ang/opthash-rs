@@ -1,8 +1,6 @@
 use super::config::GROUP_SIZE;
 use super::simd;
 
-pub(crate) type BitMaskWord = u64;
-
 /// Bits per slot in [`BitMask`]: 8 for NEON/SWAR-8, 1 elsewhere.
 #[cfg(any(opthash_neon_group, opthash_scalar_group))]
 pub(crate) const BITMASK_STRIDE: u32 = 8;
@@ -31,7 +29,7 @@ pub(crate) const LEAD_ORIGIN: usize = if simd::LEADS_FROM_LAST_LANE {
 
 /// Per-slot match mask over a control group.
 #[derive(Debug, Clone)]
-pub(crate) struct BitMask(pub(crate) BitMaskWord);
+pub(crate) struct BitMask(pub(crate) u64);
 
 impl BitMask {
     /// How far the lead match lies from [`LEAD_ORIGIN`], in mask bits. The

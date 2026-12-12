@@ -228,7 +228,7 @@ impl FunnelPlan {
     /// Returns `B = ceil(special_len / 2)`, the special primary length.
     #[must_use]
     pub(crate) const fn special_primary_len(&self) -> usize {
-        self.special_len / 2 + self.special_len % 2
+        self.special_len.div_ceil(2)
     }
 
     /// Returns `C = floor(special_len / 2)`, the special fallback length.
@@ -273,10 +273,7 @@ impl ElasticPlan {
     /// slots. Thus the lengths sum to `n`, are non-empty, and each next length
     /// is within one of half the preceding length in the real-valued sense.
     pub(crate) fn level_lengths(&self) -> impl ExactSizeIterator<Item = usize> + Clone {
-        LevelLengths {
-            remaining_slots: self.config.n,
-            remaining_levels: self.level_count(),
-        }
+        self.levels()
     }
 
     /// Iterates over the exact Elastic batch quotas from paper §4, capped in
@@ -291,13 +288,17 @@ impl ElasticPlan {
     /// Trailing quotas are zero once the insertion target is reached.
     pub(crate) fn batch_quotas(&self) -> impl ExactSizeIterator<Item = usize> + Clone {
         BatchQuotas {
-            levels: LevelLengths {
-                remaining_slots: self.config.n,
-                remaining_levels: self.level_count(),
-            },
+            levels: self.levels(),
             previous_level: None,
             remaining_insertions: self.config.max_insertions(),
             reserve_exponent: self.config.reserve_exponent,
+        }
+    }
+
+    const fn levels(&self) -> LevelLengths {
+        LevelLengths {
+            remaining_slots: self.config.n,
+            remaining_levels: self.level_count(),
         }
     }
 }
@@ -352,7 +353,7 @@ impl Iterator for LevelLengths {
         let length = if self.remaining_levels == 1 {
             self.remaining_slots
         } else {
-            self.remaining_slots / 2 + self.remaining_slots % 2
+            self.remaining_slots.div_ceil(2)
         };
         self.remaining_slots -= length;
         self.remaining_levels -= 1;
@@ -446,8 +447,7 @@ fn largest_compatible_special_layout(
 
     let minimum_main_candidate = n - maximum_special_len;
     let maximum_main_candidate = n - minimum_special_len;
-    let minimum_main_multiple =
-        minimum_main_candidate / beta + usize::from(!minimum_main_candidate.is_multiple_of(beta));
+    let minimum_main_multiple = minimum_main_candidate.div_ceil(beta);
     if minimum_main_multiple > maximum_main_candidate / beta {
         return None;
     }
@@ -492,35 +492,14 @@ const fn greatest_common_divisor(mut left: usize, mut right: usize) -> usize {
 fn nearest_feasible_first_count(total_buckets: usize, level_count: usize) -> Option<usize> {
     let maximum_first = total_buckets.checked_sub(level_count.checked_sub(1)?)?;
 
-    let mut lower_left = 1;
-    let mut lower_right = maximum_first;
-    if !maximum_path_sum_at_least(maximum_first, level_count, total_buckets) {
-        return None;
-    }
-    while lower_left < lower_right {
-        let middle = lower_left + (lower_right - lower_left) / 2;
-        if maximum_path_sum_at_least(middle, level_count, total_buckets) {
-            lower_right = middle;
-        } else {
-            lower_left = middle + 1;
-        }
-    }
-    let first_lower = lower_left;
-
-    let mut upper_left = 1;
-    let mut upper_right = maximum_first;
-    if !minimum_path_sum_at_most(upper_left, level_count, total_buckets) {
-        return None;
-    }
-    while upper_left < upper_right {
-        let middle = upper_left + (upper_right - upper_left) / 2 + 1;
-        if minimum_path_sum_at_most(middle, level_count, total_buckets) {
-            upper_left = middle;
-        } else {
-            upper_right = middle - 1;
-        }
-    }
-    let first_upper = upper_left;
+    // A larger first count raises both path sums, so each test below flips
+    // once over `1..=maximum_first`.
+    let first_lower = first_true(1, maximum_first + 1, |first| {
+        maximum_path_sum_at_least(first, level_count, total_buckets)
+    });
+    let first_upper = first_true(1, maximum_first + 1, |first| {
+        !minimum_path_sum_at_most(first, level_count, total_buckets)
+    }) - 1;
     if first_lower > first_upper {
         return None;
     }
@@ -545,6 +524,20 @@ fn nearest_feasible_first_count(total_buckets: usize, level_count: usize) -> Opt
     } else {
         None
     }
+}
+
+/// The least `x` in `low..high` with `pred(x)`, or `high` if there is none,
+/// for a `pred` that is false and then true over the range.
+fn first_true(mut low: usize, mut high: usize, pred: impl Fn(usize) -> bool) -> usize {
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if pred(middle) {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    low
 }
 
 fn select_largest_feasible_next(
@@ -598,28 +591,15 @@ const fn minimum_next_bucket_count(current: usize) -> usize {
 }
 
 const fn maximum_next_bucket_count(current: usize) -> usize {
-    let remainder = if current.is_multiple_of(4) { 0 } else { 1 };
-    let ceil_quarter = current / 4 + remainder;
-    let maximum = current - ceil_quarter + 1;
+    let maximum = current - current.div_ceil(4) + 1;
     if maximum > current { current } else { maximum }
 }
 
-// Both casts are guarded by `exponent < u128::BITS`.
-#[allow(clippy::cast_possible_truncation)]
 const fn ceil_div_pow2(value: usize, exponent: u64) -> usize {
-    if value == 0 {
-        0
-    } else if exponent >= u128::BITS as u64 {
-        1
+    if exponent >= usize::BITS as u64 {
+        (value != 0) as usize
     } else {
-        let value = value as u128;
-        let denominator = 1_u128 << exponent as u32;
-        let remainder = if value.is_multiple_of(denominator) {
-            0
-        } else {
-            1
-        };
-        (value / denominator + remainder) as usize
+        value.div_ceil(1 << exponent)
     }
 }
 

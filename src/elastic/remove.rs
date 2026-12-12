@@ -5,15 +5,15 @@ use core::hash::{BuildHasher, Hash};
 use allocator_api2::alloc::Allocator;
 use equivalent::Equivalent;
 
-use crate::epoch::EpochTransition;
 use crate::map;
 use crate::membership;
 use crate::raw::control;
+use crate::raw::hint;
 
 use super::ElasticTable;
-use super::level::{self, Level};
+use super::level;
 use super::live_count::Uncounted;
-use super::lookup::{self, ScheduleSearch};
+use super::lookup::ScheduleSearch;
 use super::route::PreparedElasticRoute;
 
 impl<K, V, S, A> ElasticTable<K, V, S, A>
@@ -30,13 +30,6 @@ where
         self.uncounted = Uncounted::none_at(self.placed);
         self.scheduler
             .rearm(membership::refresh_deletes(self.max_insertions));
-    }
-
-    /// Departed keys reached [`membership::refresh_deletes`], so the deletes
-    /// since the last maintenance pay for a pass over the live entries.
-    #[inline]
-    pub(super) fn maintenance_is_due(&self) -> bool {
-        self.scheduler.maintenance_is_due()
     }
 
     /// Deletes since the filter was last recorded from the live entries.
@@ -65,7 +58,7 @@ where
         let filter = self.route_filter(prepared);
         if !filter.maybe_present {
             // A removal mostly names a key the table holds.
-            lookup::unlikely_path();
+            hint::cold_path();
             return None;
         }
         let read = filter.read;
@@ -146,7 +139,7 @@ where
     /// otherwise a filter refresh. The cleanup rebuilds the filter too, so
     /// the two never stack.
     ///
-    /// A single removal runs this only once [`Self::maintenance_is_due`], so
+    /// A single removal runs this only once [`BatchScheduler::maintenance_is_due`](super::scheduler::BatchScheduler::maintenance_is_due), so
     /// removals alone rebuild at most once per capacity's worth of deletes.
     /// Tombstones cost a removal nothing and a present key's lookup nothing;
     /// the insert that reuses one in a level past its threshold asks for the
@@ -154,9 +147,7 @@ where
     #[cold]
     #[inline(never)]
     pub(super) fn maintain_after_deletes(&mut self) {
-        if self.levels.iter().any(Level::needs_cleanup) {
-            self.resize_with_transition(self.total_slots, EpochTransition::TombstoneCleanup);
-        } else {
+        if !self.clean_up_tombstones() {
             self.refresh_membership();
         }
     }

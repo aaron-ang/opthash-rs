@@ -54,7 +54,7 @@ where
 pub(crate) fn assert_usable_while_storage_detached<P>()
 where
     P: TableBackend<u64, String, Hasher = FixedHashBuilder, Alloc = Global>
-        + Rebuildable<Generation = <P as TableBackend<u64, String>>::Storage>,
+        + Rebuildable<u64, String>,
 {
     const OLD: core::ops::Range<u64> = 0..48;
     const NEW: core::ops::Range<u64> = 100..148;

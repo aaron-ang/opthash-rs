@@ -1,7 +1,6 @@
 use core::fmt;
 use core::hash::{BuildHasher, Hash};
 use core::mem;
-use core::ptr;
 
 use allocator_api2::alloc::{Allocator, Global};
 use equivalent::Equivalent;
@@ -9,15 +8,14 @@ use equivalent::Equivalent;
 use crate::ReserveFraction;
 use crate::epoch::{EpochSnapshot, EpochState, EpochTransition};
 use crate::error::{TryBuildError, TryReserveError};
-use crate::exact::probe;
 use crate::hasher::DefaultHashBuilder;
 use crate::macros;
 use crate::map;
 use crate::membership::MembershipRegion;
 use crate::raw::arena::{self, Arena, ArenaSlots, SlotEntry};
 use crate::raw::control;
+use crate::raw::hint;
 use crate::raw::iter::OccupiedIndices;
-use crate::raw::prefetch;
 use crate::raw::rebuild::Rebuildable;
 
 mod geometry;
@@ -170,9 +168,7 @@ impl<K, V, S, A: Allocator + Clone> fmt::Debug for ElasticTable<K, V, S, A> {
 
 impl<K, V, S, A: Allocator + Clone> Drop for ElasticTable<K, V, S, A> {
     fn drop(&mut self) {
-        let levels = &mut self.levels;
-        self.arena
-            .drop_table(&self.alloc, || arena::RegionSet::drop_all_values(levels));
+        self.arena.drop_table(&self.alloc, &mut self.levels);
     }
 }
 
@@ -380,7 +376,8 @@ where
 
     #[inline]
     fn insert_for_vacant(&mut self, key: K, value: V, hash: u64) -> (usize, usize) {
-        self.insert_for_vacant_entry(key, value, hash)
+        let prepared = PreparedElasticRoute::new(hash);
+        self.insert_absent(key, value, prepared, control::control_fingerprint_low(hash))
     }
 
     #[allow(clippy::inline_always)]
@@ -441,7 +438,7 @@ where
         // this table names an occupied in-bounds slot of one of its levels.
         let removed = unsafe { self.levels.get_unchecked_mut(level_idx).take(slot_idx) };
         self.extract_finish((level_idx, slot_idx));
-        if self.maintenance_is_due() {
+        if self.scheduler.maintenance_is_due() {
             self.maintain_after_deletes();
         }
         (removed.key, removed.value)
@@ -474,22 +471,14 @@ where
 
     #[inline]
     fn extract_finish(&mut self, (level_idx, slot_idx): (usize, usize)) {
-        {
-            // SAFETY: a live location names one of this table's levels.
-            let level = unsafe { self.levels.get_unchecked_mut(level_idx) };
-            // SAFETY: and an in-bounds slot of it.
-            unsafe { level.mark_tombstone(slot_idx) };
-            level.counters_mut().remove_one();
-            debug_assert!(
-                level.tombstones() <= level.capacity,
-                "a level counts more tombstones than it has slots"
-            );
-        }
+        // SAFETY: a live location names an in-bounds slot of one of this
+        // table's levels.
+        unsafe { self.levels.get_unchecked_mut(level_idx).entomb(slot_idx) };
         self.scheduler.note_removal();
     }
 
     fn finish_deferred_removals(&mut self) {
-        if self.maintenance_is_due() || self.levels.iter().any(Level::needs_cleanup) {
+        if self.scheduler.maintenance_is_due() || self.levels.iter().any(Level::needs_cleanup) {
             self.maintain_after_deletes();
         }
     }
@@ -557,11 +546,10 @@ where
         hash_builder: S,
         alloc: A,
     ) -> Self {
-        Self::with_capacity_and_reserve_and_hasher_in(
-            capacity,
-            reserve_fraction,
-            hash_builder,
-            alloc,
+        let geometry = ElasticGeometry::for_insert_budget(capacity, reserve_fraction)
+            .expect("capacity overflow");
+        Self::try_from_geometry(&geometry, reserve_fraction, hash_builder, alloc).unwrap_or_else(
+            |_| geometry::handle_elastic_alloc_error::<K, V>(&geometry.level_capacities),
         )
     }
 
@@ -572,12 +560,14 @@ where
         hash_builder: S,
         alloc: A,
     ) -> Result<Self, TryBuildError> {
-        Self::try_with_capacity_and_reserve_and_hasher_in(
-            capacity,
+        let geometry = ElasticGeometry::for_insert_budget(capacity, reserve_fraction)
+            .ok_or(TryReserveError::CapacityOverflow)?;
+        Ok(Self::try_from_geometry(
+            &geometry,
             reserve_fraction,
             hash_builder,
             alloc,
-        )
+        )?)
     }
 
     fn resize(&mut self, new_capacity: usize) {
@@ -639,28 +629,28 @@ where
 
         let (arena, levels) = guard.disarm();
 
-        let mut cloned = Self {
+        let generation = ElasticGeneration {
             levels,
             placed: self.placed,
+            uncounted: self.uncounted,
             total_slots: self.total_slots,
             max_insertions: self.max_insertions,
-            reserve_fraction: self.reserve_fraction,
             scheduler,
-            hash_builder,
-            alloc,
             metadata_scale: MetadataPlace::scale(membership.words),
             metadata_words: geometry::metadata_words(&arena, membership),
             arena,
-            epoch: self.epoch,
             probe_high_water: self.probe_high_water,
             scheduled_levels: self.scheduled_levels,
-            uncounted: self.uncounted,
             probe_schedule,
-            settled_level: ptr::null_mut(),
-            settled_fallback: ptr::null_mut(),
-            fold_multiplier: probe::ELASTIC_FOLD_MULTIPLIER,
             membership,
         };
+        let mut cloned = Self::from_generation(
+            generation,
+            self.reserve_fraction,
+            self.epoch,
+            hash_builder,
+            alloc,
+        );
         // The copied gate is open on the source's settled level, whose
         // uncounted inserts the copy counts.
         cloned.scheduler.close();
@@ -676,21 +666,25 @@ where
                 &mut cloned.levels[settled].counters_mut().len,
             );
         }
-        cloned.copy_membership_from(self);
+        // SAFETY: each region was laid out for its own table's arena.
+        unsafe {
+            cloned.membership.copy_from::<TailWord>(
+                &mut cloned.arena,
+                self.membership,
+                &self.arena,
+            );
+        };
         cloned
     }
 }
 
-impl<K, V, S, A> Rebuildable for ElasticTable<K, V, S, A>
+impl<K, V, S, A> Rebuildable<K, V> for ElasticTable<K, V, S, A>
 where
     K: Eq + Hash,
     S: BuildHasher,
     A: Allocator + Clone,
 {
-    type Key = K;
-    type Value = V;
     type Region = Level<SlotEntry<K, V>>;
-    type Generation = ElasticGeneration<K, V>;
 
     fn swap_generation(&mut self, other: &mut ElasticGeneration<K, V>) {
         mem::swap(&mut self.levels, &mut other.levels);
@@ -730,16 +724,12 @@ where
         generation.arena.deallocate(&self.alloc);
     }
 
-    fn hash_key(&self, key: &K) -> u64 {
-        self.hash_builder.hash_one(key)
-    }
-
     #[inline]
     fn prefetch_placement(&self, key_hash: u64) {
         let prepared = PreparedElasticRoute::new(key_hash);
         if self.metadata_scale != 0 {
             let place = MetadataPlace::new(prepared.signature(), self.metadata_scale);
-            prefetch::prefetch_write(self.membership_ptr().wrapping_add(place.word()));
+            hint::prefetch_write(self.metadata_words.wrapping_add(place.word()));
         }
         // The level whose first probe `choose_slot` reads, judged
         // from the cached batch; a stale batch only misdirects the hint.

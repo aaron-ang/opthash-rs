@@ -9,7 +9,7 @@ use super::route::{ELASTIC_PROBE_SEED, H11_COUNTER_BASE, LEVEL_PROBE_LIMIT, QUER
 use super::schedule::{PhiRoute, ProbeScheduleRoom, SENTINEL_BIT, SENTINEL_LEVEL};
 use super::*;
 use crate::capacity;
-use crate::exact::probe::{CounterPrf, PreparedElasticProbe};
+use crate::exact::probe::{self, CounterPrf, PreparedElasticProbe};
 use crate::membership;
 
 use core::hash::{BuildHasher, Hasher};
@@ -761,7 +761,7 @@ fn level_counters_sit_ahead_of_their_control_bytes_without_overlap() {
         // Filling every level leaves each count equal to its occupancy, so
         // no control byte or entry was written over a counter.
         for key in 0..capacity as u64 {
-            let hash = table.hash_key(&key);
+            let hash = table.hash(&key);
             table.insert(key, key, hash);
         }
         for level in &table.levels {
@@ -773,7 +773,7 @@ fn level_counters_sit_ahead_of_their_control_bytes_without_overlap() {
             assert_eq!(level.tombstones(), 0);
         }
         for key in 0..capacity as u64 {
-            let hash = table.hash_key(&key);
+            let hash = table.hash(&key);
             assert!(table.find(&key, hash).is_some());
         }
     }
@@ -828,17 +828,14 @@ fn elastic_metadata_is_appended_without_moving_control_or_data() {
     )
     .unwrap();
     assert_eq!(
-        table.membership_ptr().addr(),
+        table.metadata_words.addr(),
         // SAFETY: the membership offset lies within the arena layout.
         unsafe { table.arena.as_ptr().add(layout.membership.offset) }.addr()
     );
-    assert_eq!(
-        table.membership_ptr().addr() % mem::align_of::<TailWord>(),
-        0
-    );
+    assert_eq!(table.metadata_words.addr() % mem::align_of::<TailWord>(), 0);
     for word in 0..table.membership.words {
         // SAFETY: `word < words` indexes an initialized metadata word.
-        let metadata = unsafe { *table.membership_ptr().add(word) };
+        let metadata = unsafe { *table.metadata_words.add(word) };
         assert_eq!(metadata.membership, 0);
         assert_eq!(metadata.level_bins, [NO_LEVELS_OCCUPIED; SUMMARY_BINS]);
     }
@@ -1123,7 +1120,7 @@ fn finite_probe_exhaustion_uses_observable_exceptional_recovery() {
     );
 
     let before = table.epoch.snapshot(table.live());
-    let location = table.insert_for_vacant_entry(u64::MAX, 7, 0);
+    let location = TableBackend::insert_for_vacant(&mut table, u64::MAX, 7, 0);
     let after = table.epoch.snapshot(table.live());
     assert_eq!(after.generation, before.generation + 1);
     assert_eq!(after.placement_recoveries, before.placement_recoveries + 1);
@@ -1140,7 +1137,7 @@ fn finite_probe_exhaustion_uses_observable_exceptional_recovery() {
     block_every_route(&mut table, &mut next_key);
     assert!(table.live() < table.max_insertions);
     let before = table.epoch.snapshot(table.live());
-    let location = table.insert_for_vacant_entry(u64::MAX - 1, 8, 0);
+    let location = TableBackend::insert_for_vacant(&mut table, u64::MAX - 1, 8, 0);
     let after = table.epoch.snapshot(table.live());
     assert_eq!(after.generation, before.generation);
     assert_eq!(after.placement_recoveries, before.placement_recoveries + 1);
@@ -1248,7 +1245,7 @@ fn vacant_insert_uses_the_table_insertion_limit() {
 
     let key = bootstrap_quota;
     let hash = table.hash_builder.hash_one(key);
-    table.insert_for_vacant_entry(key, key, hash);
+    TableBackend::insert_for_vacant(&mut table, key, key, hash);
 
     assert!(table.total_slots > previous_slots);
     let len = table.live();
@@ -2044,7 +2041,7 @@ fn assert_counters_match_controls<K: Eq + Hash, V>(table: &ElasticTable<K, V, Fi
     // the sentinel's bit clear.
     for word in 0..table.membership.words {
         // SAFETY: `word < words` indexes an initialized metadata word.
-        let metadata = unsafe { *table.membership_ptr().add(word) };
+        let metadata = unsafe { *table.metadata_words.add(word) };
         for bin in metadata.level_bins {
             assert_eq!(u64::from(bin) & SENTINEL_BIT, 0);
         }
@@ -3577,7 +3574,10 @@ fn assert_lookup_off_the_schedule_returns_the_stored_value<K, V>(
     let mut placed = Vec::new();
     for key in keys {
         let hash = table.hash_builder.hash_one(key);
-        placed.push((key, table.insert_for_vacant_entry(key, value_of(key), hash)));
+        placed.push((
+            key,
+            TableBackend::insert_for_vacant(&mut table, key, value_of(key), hash),
+        ));
     }
     let hash = table.hash_builder.hash_one(stray);
     let prepared = PreparedElasticRoute::new(hash);
@@ -3842,7 +3842,7 @@ fn a_removal_takes_an_entry_placed_off_the_schedule() {
     let mut table = table_with_slots(1_024, fixed_hasher());
     for key in 0..200_u64 {
         let hash = table.hash_builder.hash_one(key);
-        table.insert_for_vacant_entry(key, !key, hash);
+        TableBackend::insert_for_vacant(&mut table, key, !key, hash);
     }
     let strays = [u64::MAX, u64::MAX - 1];
     for stray in strays {

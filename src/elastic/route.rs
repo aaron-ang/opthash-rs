@@ -167,7 +167,10 @@ where
         key_hash: u64,
         logical_index: u64,
     ) -> Option<usize> {
-        let probe = CounterPrf::new(ELASTIC_PROBE_SEED).prepare_elastic(key_hash);
-        self.route_prepared(level, probe, logical_index)
+        self.route_prepared(
+            level,
+            PreparedElasticRoute::new(key_hash).probe,
+            logical_index,
+        )
     }
 }

@@ -308,31 +308,6 @@ pub trait TableBackend<K, V>: Sized {
     /// Attempt to resize while leaving the table intact on `Err`.
     fn try_resize(&mut self, new_capacity: usize) -> Result<(), TryReserveError>;
 
-    /// Ensure room for `additional` entries.
-    fn reserve(&mut self, additional: usize) {
-        let needed = self.len().saturating_add(additional);
-        if needed <= self.capacity() {
-            return;
-        }
-        let new_capacity = self.grow_capacity_for(needed).expect("capacity overflow");
-        self.resize(new_capacity);
-    }
-
-    /// Attempt to reserve room for `additional` entries.
-    fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
-        let needed = self
-            .len()
-            .checked_add(additional)
-            .ok_or(TryReserveError::CapacityOverflow)?;
-        if needed <= self.capacity() {
-            return Ok(());
-        }
-        let new_capacity = self
-            .grow_capacity_for(needed)
-            .ok_or(TryReserveError::CapacityOverflow)?;
-        self.try_resize(new_capacity)
-    }
-
     /// Shrink capacity toward `min_capacity` without dropping entries.
     fn shrink_to(&mut self, min_capacity: usize) {
         if self.len() == 0 && min_capacity == 0 {
@@ -457,8 +432,7 @@ impl<K, V, P: TableBackend<K, V>> HashMap<K, V, P> {
         hash_builder: P::Hasher,
         alloc: P::Alloc,
     ) -> Result<Self, TryBuildError> {
-        let reserve = ReserveFraction::try_from(reserve_fraction)
-            .map_err(TryBuildError::InvalidReserveFraction)?;
+        let reserve = ReserveFraction::try_from(reserve_fraction)?;
         Self::try_with_capacity_and_reserve_and_hasher_in(capacity, reserve, hash_builder, alloc)
     }
 
@@ -510,7 +484,15 @@ impl<K, V, P: TableBackend<K, V>> HashMap<K, V, P> {
     ///
     /// Panics if the new capacity overflows `usize`.
     pub fn reserve(&mut self, additional: usize) {
-        self.table.reserve(additional);
+        let needed = self.len().saturating_add(additional);
+        if needed <= self.capacity() {
+            return;
+        }
+        let new_capacity = self
+            .table
+            .grow_capacity_for(needed)
+            .expect("capacity overflow");
+        self.table.resize(new_capacity);
     }
 
     /// Fallible [`reserve`](Self::reserve).
@@ -518,7 +500,18 @@ impl<K, V, P: TableBackend<K, V>> HashMap<K, V, P> {
     /// # Errors
     /// Returns [`TryReserveError`] on capacity overflow or allocator failure.
     pub fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
-        self.table.try_reserve(additional)
+        let needed = self
+            .len()
+            .checked_add(additional)
+            .ok_or(TryReserveError::CapacityOverflow)?;
+        if needed <= self.capacity() {
+            return Ok(());
+        }
+        let new_capacity = self
+            .table
+            .grow_capacity_for(needed)
+            .ok_or(TryReserveError::CapacityOverflow)?;
+        self.table.try_resize(new_capacity)
     }
 
     /// Shrinks capacity to fit the current length.
@@ -575,15 +568,6 @@ where
         unsafe { &mut *self.table.slot_ptr(loc) }
     }
 
-    #[inline(always)]
-    fn lookup_entry<Q>(&self, key: &Q) -> Option<&SlotEntry<K, V>>
-    where
-        Q: Hash + Equivalent<K> + ?Sized,
-    {
-        let hash = self.table.hash(key);
-        self.table.find_entry(key, hash)
-    }
-
     /// Inserts `key`/`value`. Returns the previous value for `key`, if any.
     // Forced inline: the caller hashes the key, so a loop of inserts builds
     // the hasher's constants once.
@@ -608,7 +592,8 @@ where
         pub fn get_key_value<Q>(&self, key: &Q) -> Option<(&K, &V)>
             => get_key_value_in_place, get_key_value_by_call
         {
-            let entry = self.lookup_entry(key)?;
+            let hash = self.table.hash(key);
+            let entry = self.table.find_entry(key, hash)?;
             Some((&entry.key, &entry.value))
         }
 
@@ -701,14 +686,8 @@ where
     where
         Q: Hash + Equivalent<K> + ?Sized,
     {
-        let locations = self.locate_disjoint(keys);
-        arena::check_disjoint_aliasing(&locations);
-        core::array::from_fn(|i| {
-            locations[i].map(|loc| {
-                // SAFETY: locations are live and unique among the hits (asserted above).
-                unsafe { &mut self.slot_entry_mut(loc).value }
-            })
-        })
+        self.get_disjoint_key_value_mut(keys)
+            .map(|hit| hit.map(|(_, value)| value))
     }
 
     /// Like [`get_disjoint_mut`](Self::get_disjoint_mut) but yields `(&K, &mut V)`.
@@ -766,19 +745,10 @@ where
     /// # Errors
     /// [`OccupiedError`] when `key` is already present.
     pub fn try_insert(&mut self, key: K, value: V) -> Result<&mut V, OccupiedError<'_, K, V, P>> {
-        let hash = self.table.hash(&key);
-        let vacant = match self.table.find_for_entry(&key, hash) {
-            Ok(loc) => {
-                return Err(OccupiedError {
-                    entry: OccupiedEntry { map: self, loc },
-                    value,
-                });
-            }
-            Err(vacant) => vacant,
-        };
-        let loc = self.table.insert_for_vacant(key, value, vacant);
-        // SAFETY: `loc` was just inserted into this table.
-        Ok(unsafe { &mut self.slot_entry_mut(loc).value })
+        match self.entry(key) {
+            Entry::Occupied(entry) => Err(OccupiedError { entry, value }),
+            Entry::Vacant(entry) => Ok(entry.insert(value)),
+        }
     }
 
     /// Gets the [`Entry`] for `key` for in-place manipulation.
@@ -1463,12 +1433,7 @@ where
     P::Scan: Clone,
 {
     fn clone(&self) -> Self {
-        Self {
-            table: self.table,
-            scan: self.scan.clone(),
-            remaining: self.remaining,
-            _marker: PhantomData,
-        }
+        Self::remaining(self.table, &self.scan, self.remaining)
     }
 }
 
@@ -1525,7 +1490,7 @@ where
     P::Scan: Clone,
 {
     /// Shared view of the entries not yet yielded.
-    pub(crate) fn view(&self) -> Iter<'_, K, V, P> {
+    fn view(&self) -> Iter<'_, K, V, P> {
         // SAFETY: `&self` blocks `next`, and the cloned scan visits only
         // slots not yet yielded, so these shared borrows alias no handed-out
         // `&mut V`.

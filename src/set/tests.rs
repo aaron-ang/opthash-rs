@@ -9,11 +9,10 @@ use crate::{ElasticHashSet, FunnelHashSet};
 /// enough for the sets to grow and to hold tombstones.
 const VALUES: u64 = if cfg!(miri) { 96 } else { 600 };
 
-/// `contains`, `get`, `insert`, `remove` and `take` answer alike through the
-/// public function, which takes the form the backend selects, and through
-/// the by-call form: on an empty set, over present, absent and removed
-/// values, and after the removed values are inserted again. `in_caller` is
-/// the form the backend is expected to select.
+/// `insert` answers alike through the public function, which takes the form
+/// the backend selects, and through the by-call form: on an empty set, over
+/// present, absent and removed values, and after the removed values are
+/// inserted again. `in_caller` is the form the backend is expected to select.
 fn assert_forms_agree<P>(mut public: HashSet<u64, P>, mut by_call: HashSet<u64, P>, in_caller: bool)
 where
     P: TableBackend<u64, ()>,
@@ -30,11 +29,11 @@ where
         if value % 2 == 0 {
             let removed = model.remove(&value);
             assert_eq!(public.remove(&value), removed);
-            assert_eq!(by_call.remove_by_call(&value), removed);
+            assert_eq!(by_call.remove(&value), removed);
         } else {
             let taken = model.take(&value);
             assert_eq!(public.take(&value), taken);
-            assert_eq!(by_call.take_by_call(&value), taken);
+            assert_eq!(by_call.take(&value), taken);
         }
     }
     assert_lookups_agree(&public, &by_call, &model);
@@ -48,7 +47,7 @@ where
     assert_lookups_agree(&public, &by_call, &model);
 }
 
-/// Looks every value of the universe up in every form.
+/// Looks every value of the universe up in both sets.
 fn assert_lookups_agree<P>(
     public: &HashSet<u64, P>,
     by_call: &HashSet<u64, P>,
@@ -61,11 +60,9 @@ fn assert_lookups_agree<P>(
     for value in 0..VALUES * 2 {
         let expected = model.get(&value);
         assert_eq!(public.contains(&value), expected.is_some());
-        assert_eq!(by_call.contains_by_call(&value), expected.is_some());
-        assert_eq!(by_call.contains_in_place(&value), expected.is_some());
+        assert_eq!(by_call.contains(&value), expected.is_some());
         assert_eq!(public.get(&value), expected);
-        assert_eq!(by_call.get_by_call(&value), expected);
-        assert_eq!(by_call.get_in_place(&value), expected);
+        assert_eq!(by_call.get(&value), expected);
     }
 }
 

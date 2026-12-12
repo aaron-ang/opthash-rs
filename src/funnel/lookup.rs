@@ -13,19 +13,14 @@ use super::filter::{
     OVERFLOW_LEVEL, OVERFLOW_LEVEL_BIT, SHALLOWEST_LEVEL, UNIT_BIN_BITS, WideLevelBin,
 };
 use super::head::HeadLevel;
-use super::shape::{FunnelShape, LevelShape};
+use super::shape::FunnelShape;
 use super::{FunnelTable, bucket, filter};
 use crate::exact::probe::{self, PreparedFastFunnelProbe};
-use crate::raw::arena::{ArenaSlots, SlotEntry};
+use crate::raw::arena::{self, ArenaSlots, SlotEntry};
 use crate::raw::bitmask::{BitMask, LEAD_ORIGIN};
 use crate::raw::control::CTRL_EMPTY;
+use crate::raw::hint;
 use crate::raw::simd;
-
-/// Marks the path that calls it as rarely taken, so the paths around it are
-/// laid out to fall through.
-#[cold]
-#[inline]
-const fn rarely_taken() {}
 
 /// A live entry and its control byte. Lookups return both, so no caller
 /// re-derives one address from the other.
@@ -98,35 +93,6 @@ where
     S: BuildHasher,
     A: Allocator + Clone,
 {
-    /// Bucket of the key in the ordinary level of shape `level`.
-    #[inline]
-    pub(super) fn sample_ordinary(probe: PreparedFastFunnelProbe, level: &LevelShape) -> usize {
-        probe::ordinary_funnel_bucket(probe, level.multiplier, level.buckets)
-    }
-
-    /// # Safety
-    ///
-    /// `slot < self.shape.slots`.
-    #[inline]
-    unsafe fn inspect_slot<Q>(&self, slot: usize, key_fingerprint: u8, key: &Q) -> Option<bool>
-    where
-        Q: Equivalent<K> + ?Sized,
-    {
-        // SAFETY: caller keeps `slot` in bounds.
-        let ctrl = unsafe { self.storage.control_at(slot) };
-        if ctrl == CTRL_EMPTY {
-            return Some(false);
-        }
-        if ctrl == key_fingerprint {
-            // SAFETY: a fingerprint control is occupied, so the slot is initialized.
-            let entry = unsafe { self.storage.get_ref(slot) };
-            if key.equivalent(&entry.key) {
-                return Some(true);
-            }
-        }
-        None
-    }
-
     /// The ordered walk, read-only: the buckets of [`Self::search_vacancy`]
     /// in the same order, restricted to the levels set in the key's bin
     /// `levels`, shallowest first. It stops only at a real EMPTY and skips
@@ -281,7 +247,7 @@ where
                         break Some(found);
                     }
                     // Another key shares the fingerprint.
-                    rarely_taken();
+                    hint::cold_path();
                     // SAFETY: the test above: the set is not empty, and it
                     // is the scan's mask less whole lanes.
                     matches = unsafe { BitMask(matches).without_lead() }.0;
@@ -343,7 +309,7 @@ where
     {
         let shape = &self.shape;
         let level = &shape.levels[index];
-        let bucket = Self::sample_ordinary(probe, level);
+        let bucket = level.bucket_of(probe);
         let ctrl_ptr = self.storage.ctrl_ptr();
         let mut inspect = |slot: usize| {
             // SAFETY: a matched lane lies inside the bucket and carries the
@@ -409,7 +375,7 @@ where
                 let index = ordinary.leading_zeros();
                 ordinary ^= SHALLOWEST_LEVEL >> index;
                 let level = &shape.levels[index as usize];
-                let bucket = Self::sample_ordinary(probe, level);
+                let bucket = level.bucket_of(probe);
                 // SAFETY: a tail ends at or before `slots`, and the control
                 // array pads a group past them; a matched lane lies inside
                 // the tail and carries the fingerprint, so it is occupied.
@@ -462,7 +428,17 @@ where
 
         self.shape.find_special_slot(probe, |slot| {
             // SAFETY: the shape visits only slots inside its special arrays.
-            unsafe { self.inspect_slot(slot, key_fingerprint, key) }
+            let ctrl = unsafe { self.storage.control_at(slot) };
+            if ctrl == CTRL_EMPTY {
+                return Some(false);
+            }
+            if ctrl != key_fingerprint {
+                return None;
+            }
+            // SAFETY: a fingerprint control is occupied, so the slot is
+            // initialized.
+            let entry = unsafe { self.storage.get_ref(slot) };
+            key.equivalent(&entry.key).then_some(true)
         })
     }
 
@@ -473,12 +449,8 @@ where
     where
         Q: Equivalent<K> + ?Sized,
     {
-        // SAFETY: `slot < slots`, the storage capacity, and a fingerprint match
-        // means the slot is occupied.
-        (0..self.shape.slots).find(|&slot| unsafe {
-            self.storage.control_at(slot) == key_fingerprint
-                && key.equivalent(&self.storage.get_ref(slot).key)
-        })
+        arena::find_by_fingerprint(core::slice::from_ref(&self.storage), key_fingerprint, key)
+            .map(|(_, slot, _)| slot)
     }
 
     /// The filter gate and exceptional full scan around the tombstone-blind

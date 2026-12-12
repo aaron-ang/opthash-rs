@@ -16,7 +16,7 @@ use allocator_api2::alloc::{Allocator, Layout};
 use allocator_api2::vec::Vec;
 
 use crate::error::TryReserveError;
-use crate::raw::arena::{ArenaSlots, SlotEntry};
+use crate::raw::arena::{Arena, ArenaSlots, SlotEntry};
 use crate::raw::iter::OccupiedIndices;
 
 /// Deletes a filter tolerates before it is re-recorded from the live entries.
@@ -143,21 +143,24 @@ impl MembershipRegion {
         }
     }
 
-    /// Copies `source`'s words from `source_base` into this region at `base`.
+    /// Copies `source`'s words into this region, as a table cloned slot for
+    /// slot takes its source's filter.
     ///
     /// # Safety
     ///
-    /// As for [`Self::ptr`], for both arenas; the regions must not overlap.
+    /// This region must have been laid out for `arena`, and `source` for
+    /// `source_arena`.
     #[inline]
-    pub(crate) unsafe fn copy_from<W>(self, base: *mut u8, source: Self, source_base: *mut u8) {
+    pub(crate) unsafe fn copy_from<W>(self, arena: &mut Arena, source: Self, source_arena: &Arena) {
         assert_eq!(self.words, source.words, "membership regions must match");
         if self.words != 0 {
             // SAFETY: both arenas hold `words` words at their region pointers
-            // (asserted equal above), and the caller rules out overlap.
+            // (asserted equal above), and two arenas own disjoint
+            // allocations, so the ranges do not overlap.
             unsafe {
                 ptr::copy_nonoverlapping(
-                    source.ptr::<W>(source_base),
-                    self.ptr::<W>(base),
+                    source.ptr::<W>(source_arena.as_ptr()),
+                    self.ptr::<W>(arena.as_ptr()),
                     self.words,
                 );
             };

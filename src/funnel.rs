@@ -12,10 +12,9 @@ use crate::error::{TryBuildError, TryReserveError};
 use crate::exact::probe::FunnelPrf;
 use crate::hasher::DefaultHashBuilder;
 use crate::raw::arena::{self, Arena, ArenaSlots, SlotEntry};
-use crate::raw::config::GROUP_SIZE;
 use crate::raw::control::CTRL_TOMBSTONE;
+use crate::raw::hint;
 use crate::raw::iter::OccupiedIndices;
-use crate::raw::prefetch;
 use crate::raw::rebuild::Rebuildable;
 use crate::{macros, map};
 
@@ -35,7 +34,7 @@ use filter::{FilterTail, FilterUnit};
 use head::{HEAD_ENTRIES, HeadLevel};
 use lookup::{ENTRY_UNSETTLED, Found, FoundEntry, FoundLane, FunnelVacant};
 use shape::FunnelShape;
-use storage::{DenseScan, FlatStorage, FunnelGeneration, FunnelScan, FunnelScanMode};
+use storage::{FlatStorage, FunnelGeneration, FunnelScan};
 
 /// Paper-exact Funnel hashing within each table epoch. Deletion, growth, and
 /// exceptional collision recovery are built-in dynamic-map behavior beyond
@@ -118,10 +117,8 @@ impl<K, V, S, A: Allocator + Clone> fmt::Debug for FunnelTable<K, V, S, A> {
 
 impl<K, V, S, A: Allocator + Clone> Drop for FunnelTable<K, V, S, A> {
     fn drop(&mut self) {
-        let storage = &mut self.storage;
-        self.arena.drop_table(&self.alloc, || {
-            arena::drop_values(core::slice::from_mut(storage));
-        });
+        self.arena
+            .drop_table(&self.alloc, core::slice::from_mut(&mut self.storage));
     }
 }
 
@@ -194,16 +191,13 @@ macros::declare_backend_aliases! {
     },
 }
 
-impl<K, V, S, A> Rebuildable for FunnelTable<K, V, S, A>
+impl<K, V, S, A> Rebuildable<K, V> for FunnelTable<K, V, S, A>
 where
     K: Eq + Hash,
     S: BuildHasher,
     A: Allocator + Clone,
 {
-    type Key = K;
-    type Value = V;
     type Region = FlatStorage<SlotEntry<K, V>>;
-    type Generation = FunnelGeneration<K, V>;
 
     fn swap_generation(&mut self, other: &mut FunnelGeneration<K, V>) {
         mem::swap(&mut self.shape, &mut other.shape);
@@ -233,21 +227,17 @@ where
         generation.arena.deallocate(&self.alloc);
     }
 
-    fn hash_key(&self, key: &K) -> u64 {
-        self.hash_builder.hash_one(key)
-    }
-
     #[inline]
     fn prefetch_placement(&self, key_hash: u64) {
         let membership = self.membership_slot(key_hash);
         if self.membership.region.words != 0 {
-            prefetch::prefetch_write(self.membership_ptr().wrapping_add(membership.index));
+            hint::prefetch_write(self.membership_ptr().wrapping_add(membership.index));
         }
         let Some(level) = self.shape.levels.first() else {
             return;
         };
         let probe = self.prf.prepare(key_hash);
-        let bucket = Self::sample_ordinary(probe, level);
+        let bucket = level.bucket_of(probe);
         self.storage
             .prefetch_slot(FunnelShape::head_start(level, bucket));
     }
@@ -261,11 +251,10 @@ where
         let membership = self.membership_slot(key_hash);
         // Until the head placements run out an entry goes where the common
         // insert puts an absent key.
-        // SAFETY: the unit is read at the key's slot, with no write since.
-        let placed = unsafe {
-            let unit = *self.membership_ptr().add(membership.index);
-            self.place_through_head(&entry.key, &entry.value, membership, unit, probe)
-        };
+        let unit = self.membership_gate_at(membership).unit;
+        // SAFETY: the unit was read at the key's slot, with no write since.
+        let placed =
+            unsafe { self.place_through_head(&entry.key, &entry.value, membership, unit, probe) };
         if placed.is_some() {
             // The table took both.
             mem::forget(entry);
@@ -400,8 +389,7 @@ where
         // of the head walk, which is the placement walk's slot, while the
         // head has placements left.
         let membership = self.membership_slot(vacant.hash);
-        // SAFETY: as in `membership_gate_at`.
-        let unit = unsafe { *self.membership_ptr().add(membership.index) };
+        let unit = self.membership_gate_at(membership).unit;
         if self.head_left == 0 {
             self.reopen_head();
         }
@@ -429,8 +417,7 @@ where
         // search. That common insert calls nothing; every other case is the
         // general insert's.
         let membership = self.membership_slot(hash);
-        // SAFETY: as in `membership_gate_at`.
-        let unit = unsafe { *self.membership_ptr().add(membership.index) };
+        let unit = self.membership_gate_at(membership).unit;
         if !filter::unit_records(unit, membership.bits) {
             let probe = self.prf.prepare(hash);
             // SAFETY: slot and unit were read just above, with no write
@@ -513,32 +500,7 @@ where
 
     #[inline]
     fn scan(&self) -> FunnelScan {
-        FunnelScan {
-            // Dense scans avoid lane extraction for nearly every slot. Only
-            // sparse tables amortize masks over enough empty controls; choose
-            // once so draining cannot switch modes midway through a group.
-            mode: if self.entries() <= self.shape.slots / 4 {
-                FunnelScanMode::Sparse(OccupiedIndices::new())
-            } else {
-                FunnelScanMode::Dense(
-                    if self.shape.beta < GROUP_SIZE && self.shape.primary_offset != 0 {
-                        DenseScan {
-                            next: 0,
-                            lane_end: self.shape.beta,
-                            lanes: self.shape.beta,
-                            padded_end: self.shape.primary_offset,
-                        }
-                    } else {
-                        DenseScan {
-                            next: 0,
-                            lane_end: self.shape.slots,
-                            lanes: 0,
-                            padded_end: 0,
-                        }
-                    },
-                )
-            },
-        }
+        FunnelScan::new(&self.shape, self.entries())
     }
 
     #[inline]
@@ -549,22 +511,12 @@ where
     type Storage = FunnelGeneration<K, V>;
 
     fn take_storage(&mut self) -> FunnelGeneration<K, V> {
-        let shape = FunnelShape::empty();
         // A shape without slots lays out a zero-size arena, which allocates
         // nothing and so cannot fail.
-        let Ok((arena, storage, membership)) = storage::try_allocate_storage(&shape, &self.alloc)
+        let Ok(mut detached) =
+            FunnelGeneration::try_allocate(FunnelShape::empty(), self.prf, &self.alloc)
         else {
             unreachable!("an empty Funnel shape allocates nothing");
-        };
-        let mut detached = FunnelGeneration {
-            shape,
-            storage,
-            len: 0,
-            arena,
-            exceptional_placement: false,
-            prf: self.prf,
-            membership,
-            stale_membership: 0,
         };
         self.swap_generation(&mut detached);
         self.refreshed_deletes = 0;
@@ -594,39 +546,12 @@ where
         storage: &mut FunnelGeneration<K, V>,
         scan: &mut FunnelScan,
         init: B,
-        mut f: impl FnMut(B, (K, V)) -> B,
+        f: impl FnMut(B, (K, V)) -> B,
     ) -> B {
-        if let FunnelScanMode::Dense(_) = scan.mode {
-            let mut acc = init;
-            // SAFETY: the caller's scan belongs to this storage.
-            while let Some(entry) = unsafe { Self::storage_take_next(storage, scan) } {
-                acc = f(acc, (entry.key, entry.value));
-            }
-            return acc;
+        // SAFETY: the caller's scan belongs to this storage.
+        unsafe {
+            storage::take_fold_in_storage(&mut storage.storage, storage.shape.slots, scan, init, f)
         }
-        // The scan is exhausted up front, so it yields nothing more even if
-        // `f` unwinds partway.
-        let slots = storage.shape.slots;
-        let exhausted = FunnelScanMode::Dense(DenseScan {
-            next: slots,
-            lane_end: slots,
-            lanes: 0,
-            padded_end: 0,
-        });
-        let FunnelScanMode::Sparse(cursor) = mem::replace(&mut scan.mode, exhausted) else {
-            unreachable!("a dense scan returned above");
-        };
-        cursor.fold(&mut storage.storage, init, |acc, region, slot| {
-            // SAFETY: the caller's scan belongs to this storage, so `slot`
-            // is occupied and in bounds; the entry is read out once and the
-            // tombstone keeps the slot from being read or dropped again.
-            let entry = unsafe {
-                let entry = region.take(slot);
-                region.mark_tombstone(slot);
-                entry
-            };
-            f(acc, (entry.key, entry.value))
-        })
     }
 
     fn drop_storage_values(storage: &mut FunnelGeneration<K, V>) {
@@ -738,13 +663,12 @@ where
         cloned.set_exceptional_placement(self.exceptional_placement);
         cloned.prf = self.prf;
         // Slots are copied rather than reinserted, so the filter comes with them.
-        // SAFETY: each region belongs to its own table's arena; the source has
-        // the same shape, so equal word counts; distinct arenas never overlap.
+        // SAFETY: each region was laid out for its own table's arena.
         unsafe {
             cloned.membership.region.copy_from::<FilterUnit>(
-                cloned.arena.as_ptr(),
+                &mut cloned.arena,
                 self.membership.region,
-                self.arena.as_ptr(),
+                &self.arena,
             );
         };
         cloned

@@ -24,6 +24,14 @@ pub(super) struct LevelShape {
     pub(super) offset: usize,
 }
 
+impl LevelShape {
+    /// The key's bucket in this level.
+    #[inline]
+    pub(super) fn bucket_of(&self, probe: PreparedFastFunnelProbe) -> usize {
+        probe::ordinary_funnel_bucket(probe, self.multiplier, self.buckets)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct FunnelShape {
     pub(super) max_insertions: usize,
