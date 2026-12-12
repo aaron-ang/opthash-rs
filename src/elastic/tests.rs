@@ -9,7 +9,7 @@ use super::route::{ELASTIC_PROBE_SEED, H11_COUNTER_BASE, LEVEL_PROBE_LIMIT, QUER
 use super::schedule::{PhiRoute, ProbeScheduleRoom, SENTINEL_BIT, SENTINEL_LEVEL};
 use super::*;
 use crate::capacity;
-use crate::exact::probe::{CounterPrf, PreparedElasticProbe};
+use crate::exact::probe::{self, CounterPrf, PreparedElasticProbe};
 use crate::membership;
 
 use core::hash::{BuildHasher, Hasher};

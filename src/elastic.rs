@@ -1,7 +1,6 @@
 use core::fmt;
 use core::hash::{BuildHasher, Hash};
 use core::mem;
-use core::ptr;
 
 use allocator_api2::alloc::{Allocator, Global};
 use equivalent::Equivalent;
@@ -9,7 +8,6 @@ use equivalent::Equivalent;
 use crate::ReserveFraction;
 use crate::epoch::{EpochSnapshot, EpochState, EpochTransition};
 use crate::error::{TryBuildError, TryReserveError};
-use crate::exact::probe;
 use crate::hasher::DefaultHashBuilder;
 use crate::macros;
 use crate::map;
@@ -639,28 +637,28 @@ where
 
         let (arena, levels) = guard.disarm();
 
-        let mut cloned = Self {
+        let generation = ElasticGeneration {
             levels,
             placed: self.placed,
+            uncounted: self.uncounted,
             total_slots: self.total_slots,
             max_insertions: self.max_insertions,
-            reserve_fraction: self.reserve_fraction,
             scheduler,
-            hash_builder,
-            alloc,
             metadata_scale: MetadataPlace::scale(membership.words),
             metadata_words: geometry::metadata_words(&arena, membership),
             arena,
-            epoch: self.epoch,
             probe_high_water: self.probe_high_water,
             scheduled_levels: self.scheduled_levels,
-            uncounted: self.uncounted,
             probe_schedule,
-            settled_level: ptr::null_mut(),
-            settled_fallback: ptr::null_mut(),
-            fold_multiplier: probe::ELASTIC_FOLD_MULTIPLIER,
             membership,
         };
+        let mut cloned = Self::from_generation(
+            generation,
+            self.reserve_fraction,
+            self.epoch,
+            hash_builder,
+            alloc,
+        );
         // The copied gate is open on the source's settled level, whose
         // uncounted inserts the copy counts.
         cloned.scheduler.close();

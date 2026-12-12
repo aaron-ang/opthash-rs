@@ -3,12 +3,15 @@
 use core::fmt;
 
 use alloc::boxed::Box;
+use allocator_api2::alloc::Allocator;
 
+use crate::ReserveFraction;
+use crate::error::TryReserveError;
 use crate::membership::{self, MembershipRegion};
 use crate::raw::arena::{Arena, ArenaSlots, SlotEntry};
 use crate::raw::iter::OccupiedIndices;
 
-use super::geometry;
+use super::geometry::{self, ElasticGeometry};
 use super::level::{Level, LevelSlice};
 use super::live_count::Uncounted;
 use super::metadata::{MetadataPlace, TailWord};
@@ -102,18 +105,59 @@ impl<K, V> ElasticGeneration<K, V> {
     /// The generation of a zero-capacity table: no levels and an arena that
     /// owns no allocation.
     pub(super) fn empty() -> Self {
-        let levels = LevelSlice::from(Box::<[Level<SlotEntry<K, V>>]>::default());
-        let probe_schedule = ProbeScheduleRoom::for_levels(0).schedule(&levels);
-        let membership = MembershipRegion::EMPTY;
-        let arena = Arena::empty();
-        let settled_limit = settled::settled_limit(&levels, 0, membership, 0);
+        Self::assemble(
+            Arena::empty(),
+            LevelSlice::from(Box::<[Level<SlotEntry<K, V>>]>::default()),
+            MembershipRegion::EMPTY,
+            ProbeScheduleRoom::for_levels(0),
+            &ElasticGeometry::EMPTY,
+        )
+    }
+
+    /// An empty generation laid out for `geometry`.
+    pub(super) fn try_for<A: Allocator + Clone>(
+        geometry: &ElasticGeometry,
+        reserve_fraction: ReserveFraction,
+        alloc: &A,
+    ) -> Result<Self, TryReserveError> {
+        let schedule_room = ProbeScheduleRoom::try_for_levels(geometry.level_capacities.len())?;
+        let (arena, levels, membership) =
+            geometry::try_alloc_elastic_arena(&geometry.level_capacities, reserve_fraction, alloc)?;
+        Ok(Self::assemble(
+            arena,
+            levels,
+            membership,
+            schedule_room,
+            geometry,
+        ))
+    }
+
+    /// The generation of `geometry` over fresh, empty `levels`.
+    fn assemble(
+        arena: Arena,
+        levels: LevelSlice<K, V>,
+        membership: MembershipRegion,
+        schedule_room: ProbeScheduleRoom,
+        geometry: &ElasticGeometry,
+    ) -> Self {
+        let settled_limit = settled::settled_limit(
+            &levels,
+            geometry.batch_plan.len(),
+            membership,
+            geometry.max_insertions,
+        );
+        let probe_schedule = schedule_room.schedule(&levels);
         Self {
             levels,
             placed: 0,
             uncounted: Uncounted::default(),
-            total_slots: 0,
-            max_insertions: 0,
-            scheduler: BatchScheduler::new(&[], settled_limit, membership::refresh_deletes(0)),
+            total_slots: geometry.total_slots,
+            max_insertions: geometry.max_insertions,
+            scheduler: BatchScheduler::new(
+                &geometry.batch_plan,
+                settled_limit,
+                membership::refresh_deletes(geometry.max_insertions),
+            ),
             metadata_scale: MetadataPlace::scale(membership.words),
             metadata_words: geometry::metadata_words(&arena, membership),
             arena,
