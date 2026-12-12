@@ -14,10 +14,9 @@ use super::route::PreparedElasticRoute;
 /// A route summary: the levels the keys of one bin of a metadata word
 /// occupy, as [`ElasticRouteFilter::summary`] reads it.
 pub(super) type SummaryBin = u8;
-/// Bins a metadata word splits its keys over, by their
-/// [`MetadataPlace::summary_bin`]. A bin's summary opens a level for every
-/// key of the bin, so the fewer keys share one, the fewer levels a walk
-/// visits for nothing.
+/// Bins a metadata word splits its keys over by
+/// [`MetadataPlace::summary_bin`]. Fewer keys per bin leave each summary
+/// fewer levels for a walk to visit for nothing.
 pub(super) const SUMMARY_BINS: usize = 8;
 const _: () = assert!(SUMMARY_BINS.is_power_of_two());
 /// Levels a key's route summary tracks, one bit each above the sentinel's;
@@ -35,16 +34,12 @@ pub(super) struct TailWord {
 /// A stored route summary no level has recorded a key in: every level's bit
 /// set, the sentinel's clear.
 pub(super) const NO_LEVELS_OCCUPIED: SummaryBin = !1;
-/// Bits each key sets in its membership-filter word. A lookup whose bits are
-/// not all set skips the probe walk, since the key cannot be present. Every
-/// operation builds and tests the bits, the ones the filter passes too, so a
-/// further bit costs each of them and saves only the walks of the absent
-/// keys it newly rejects.
+/// Bits each key sets in its membership-filter word; a key with one clear
+/// is absent. Each further bit costs every operation and saves only the
+/// walks of the absent keys it newly rejects.
 pub(super) const MEMBERSHIP_BITS: usize = 1;
-/// Logical slots one metadata word covers. Fewer slots a word leave the
-/// filter sparser, so it passes fewer absent keys, and leave each summary
-/// fewer keys, so a walk skips more levels; the metadata tail grows in
-/// proportion.
+/// Logical slots one metadata word covers. Fewer make the filter sparser
+/// and each summary narrower, and grow the metadata tail in proportion.
 pub(super) const FILTER_SLOTS_PER_WORD: usize = 4;
 
 /// Bits of a [`MetadataPlace`] that pick one bit of a membership lane.
@@ -61,13 +56,12 @@ const _: () = assert!(SUMMARY_BINS <= u64::BITS as usize);
 
 /// A key's place in the metadata tail: its word, its membership bits there
 /// and its summary bin, all from one multiply-high reduction of the
-/// signature. The reduction reads the signature from its top down, so the
-/// place shares no signature bit with the control fingerprint, which is the
-/// low end, until the tail is wide enough to need them all.
+/// signature. The reduction reads the signature from the top, so the place
+/// shares no bit with the low-end control fingerprint until the tail is wide
+/// enough to need them all.
 ///
-/// The word index is the reduction's top; the bits below it, the fraction
-/// the word index rounds away, hold one lane bit index for each membership
-/// bit; and the summary bin is the top of that fraction.
+/// The word index is the reduction's top; the fraction below it holds one
+/// lane bit index per membership bit, and its top is the summary bin.
 #[derive(Clone, Copy)]
 pub(super) struct MetadataPlace {
     reduction: u64,
@@ -75,8 +69,7 @@ pub(super) struct MetadataPlace {
 
 impl MetadataPlace {
     /// The multiplier [`Self::new`] takes for a tail of `words` words. A
-    /// reduction is below its scale, so every place of the scale has its
-    /// word in the tail. No table's word count shifts out, so only an
+    /// reduction is below its scale, so its word is in the tail; only an
     /// empty tail has a zero scale.
     #[inline]
     pub(super) const fn scale(words: usize) -> u64 {
@@ -91,8 +84,8 @@ impl MetadataPlace {
         }
     }
 
-    /// Index of the key's word, which is below the word count the scale
-    /// was made from ([`Self::scale`]), so the cast loses nothing.
+    /// Index of the key's word, below the word count of [`Self::scale`], so
+    /// the cast loses nothing.
     #[allow(clippy::cast_possible_truncation)]
     #[inline]
     pub(super) const fn word(self) -> usize {
@@ -131,10 +124,9 @@ impl MetadataPlace {
     }
 }
 
-/// A key's place in a table's metadata tail and its word's membership lane
-/// as [`ElasticTable::route_filter`] read it, for an insert to record over
-/// or a removal to forget from without reducing the key or reading the word
-/// again.
+/// A key's place and its word's membership lane as
+/// [`ElasticTable::route_filter`] read them, so an insert or removal reuses
+/// them without reducing the key or reading the word again.
 #[derive(Clone, Copy)]
 pub(super) struct LaneRead {
     pub(super) place: MetadataPlace,
@@ -180,11 +172,9 @@ impl ElasticRouteFilter<'_> {
         }
     }
 
-    /// Summary bits of the levels the key's bin has occupied. Bit `i` covers
-    /// level `i` for `i < ROUTE_SUMMARY_LEVELS - 1`; the last bit is
-    /// saturating and covers every deeper level. Read apart from the
-    /// membership answer, so a lookup that ends before it narrows its levels
-    /// does not load them.
+    /// Summary bits of the levels the key's bin has occupied, one per
+    /// [`summary_level`]. Read apart from the membership answer, so a lookup
+    /// that ends at the filter does not load them.
     #[inline]
     pub(super) fn level_mask(self) -> SummaryBin {
         !self.word.level_bins[self.read.place.summary_bin()] >> 1
@@ -238,9 +228,7 @@ where
         self.metadata_words
     }
 
-    /// Tests the membership scalar of the key's metadata word:
-    /// `maybe_present == false` proves the key is absent. The word's
-    /// summary bins narrow the candidate levels.
+    /// Reads the key's metadata word and tests its membership bits.
     #[inline]
     pub(super) fn route_filter(&self, prepared: PreparedElasticRoute) -> ElasticRouteFilter<'_> {
         // A zero scale reduces every signature to place zero, whose word is
@@ -332,10 +320,10 @@ where
         };
     }
 
-    /// Re-record the filter from the live entries, dropping the bits departed
-    /// keys left behind. Entries stay put; only the metadata tail is rewritten.
-    /// A refresh that [`membership::hash_live_keys`] cannot finish leaves
-    /// the filter as it was and stays owed to the next settling delete.
+    /// Re-records the metadata tail from the live entries, dropping the bits
+    /// departed keys left. A refresh [`membership::hash_live_keys`] cannot
+    /// finish leaves the filter as it was, still owed to the next settling
+    /// delete.
     #[cold]
     #[inline(never)]
     pub(super) fn refresh_membership(&mut self) {

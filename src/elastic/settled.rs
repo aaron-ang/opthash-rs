@@ -30,10 +30,9 @@ pub(super) struct SettledSlot<K, V> {
     pub(super) control: u8,
 }
 
-/// [`BatchScheduler`](super::scheduler::BatchScheduler)'s settled limit for a table of `levels` that takes
-/// `max_insertions` entries over `batches` batches and records its keys in
-/// `membership`: zero unless level zero reduces by shift, every batch's
-/// level pair lies inside `levels`, and the filter has a word to record in.
+/// [`BatchScheduler`](super::scheduler::BatchScheduler)'s settled limit:
+/// `max_insertions`, or zero unless level zero reduces by shift, every
+/// batch's level pair lies inside `levels`, and `membership` has a word.
 pub(super) fn settled_limit<T>(
     levels: &[Level<T>],
     batches: usize,
@@ -59,10 +58,10 @@ pub(super) struct SettledPlan {
     pub(super) level: usize,
     /// Probes of `level` to search, none past its scheduled ones. Not zero.
     pub(super) budget: u16,
-    /// Probes of the level after `level` to search when those find no free
-    /// slot, none past its scheduled ones and not zero: `Some` where the
-    /// insertion case falls back to that level and `budget` is the whole of
-    /// the case's own, so the search of `level` it ends is the case's.
+    /// Probes of the next level to search when `budget` finds no free slot,
+    /// none past its scheduled ones. Not zero. `Some` only where the
+    /// insertion case falls back to that level and `budget` is the case's
+    /// whole budget.
     pub(super) fallback: Option<u16>,
     /// Exclusive bound on the placed count of the inserts the plan holds
     /// for, while each of them is a settled one.
@@ -207,10 +206,9 @@ where
         })
     }
 
-    /// The paper's insertion case for `target` with the budget a settled
-    /// search gives it, the case's own within the level's scheduled probes,
-    /// and [`SettledPlan::fallback`]: `None` for a table whose levels do
-    /// not reduce by shift, and where no probe is left to search.
+    /// The paper's insertion case for `target`, its budget capped at the
+    /// level's scheduled probes, and [`SettledPlan::fallback`]. `None` when
+    /// the levels do not reduce by shift or no probe is left to search.
     #[inline]
     pub(super) fn settled_case(
         &self,
@@ -335,10 +333,9 @@ where
         true
     }
 
-    /// The level and free slot [`Self::choose_slot`] gives a
-    /// new key, with the level's words a write needs, when the plan the
-    /// settled gate opened on finds a free slot among its probes. `None`
-    /// leaves the insert to [`Self::insert_for_vacant_entry_prepared`].
+    /// The free slot [`Self::choose_slot`] gives a new key, when the open
+    /// gate's plan finds one among its probes. `None` leaves the insert to
+    /// [`Self::insert_for_vacant_entry_prepared`].
     ///
     /// # Safety
     ///
@@ -376,9 +373,8 @@ where
         unsafe { first_settled_vacancy(sequence, level, (*level).search.settled) }
     }
 
-    /// The first free slot `probe` reaches in the settled plan's fallback
-    /// level, for a key [`Self::settled_level_slot`] found no slot for;
-    /// `None` without such a level too.
+    /// [`Self::settled_level_slot`] in the plan's fallback level; `None`
+    /// without one.
     ///
     /// # Safety
     ///

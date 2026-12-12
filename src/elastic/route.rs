@@ -76,9 +76,8 @@ impl PreparedElasticRoute {
 
 const _: () = assert!(mem::size_of::<PreparedElasticRoute>() == 8);
 
-/// Full probe-schedule length per level count, computed at compile time so
-/// construction, resize, and clone size the schedule without walking every
-/// level's probes.
+/// Full probe-schedule length per level count, so sizing a schedule walks
+/// no probes.
 pub(super) const PROBE_SCHEDULE_CAPACITY: [usize; MAX_LEVELS + 1] = {
     let mut capacities = [0; MAX_LEVELS + 1];
     let mut level = 0;
@@ -90,14 +89,11 @@ pub(super) const PROBE_SCHEDULE_CAPACITY: [usize; MAX_LEVELS + 1] = {
 };
 
 /// Paper probes a lookup can reach in each level: those with
-/// `phi <= QUERY_POSITION_CAP`. Placement stops there, so a vacancy past the
-/// cap counts as a failed probe.
+/// `phi <= QUERY_POSITION_CAP`.
 pub(super) const LEVEL_PROBE_LIMIT: [u64; MAX_LEVELS] = {
     let mut limits = [0; MAX_LEVELS];
     let mut level = 0;
     while level < MAX_LEVELS {
-        // `level_route_count` skips level 0's first probe, which the
-        // direct-slot fast path covers.
         let first_probe_skipped = if level == 0 { 1 } else { 0 };
         limits[level] = (level_route_count(level) + first_probe_skipped) as u64;
         level += 1;

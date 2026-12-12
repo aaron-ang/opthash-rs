@@ -77,21 +77,15 @@ const fn empty_high_water(settled_limit: usize) -> u32 {
 ///
 /// Placement uses the paper's exact level schedule and uniform per-level
 /// probes. Query positions are compressed without changing their order.
-///
-/// `repr(C)` fixes the field order, which puts words an operation reads or
-/// writes together next to each other so one paired access covers both: the
-/// settled level and the fold multiplier, the fold multiplier and the
-/// schedule's direct route, the filter's word count and its first word, the
-/// placed count and the settled bound.
 #[repr(C)]
 pub struct ElasticTable<K, V, S = DefaultHashBuilder, A: Allocator + Clone = Global> {
     /// `ctrl_L0|ctrl_L1|...`, padding, then `slots_L0|slots_L1|...`.
     arena: Arena,
     /// The level a settled insert searches, with that level's settled
     /// budget, while the scheduler's gate is open; [`Self::reopen_settled`]
-    /// sets both as it opens the gate. Not read while the gate is closed.
-    /// It is [`Levels::level_ptr`](level::Levels::level_ptr) of the level, so borrows of the levels
-    /// leave it good to read through.
+    /// sets both as it opens the gate. It is
+    /// [`Levels::level_ptr`](level::Levels::level_ptr) of the level, so
+    /// borrows of the levels leave it good to read through.
     settled_level: *mut Level<SlotEntry<K, V>>,
     /// [`probe::ELASTIC_FOLD_MULTIPLIER`], kept in the table so the hot
     /// paths load it rather than build it.
@@ -101,7 +95,6 @@ pub struct ElasticTable<K, V, S = DefaultHashBuilder, A: Allocator + Clone = Glo
     /// own settled budget, or null where the plan has no such level. Set
     /// and read as `settled_level` is.
     settled_fallback: *mut Level<SlotEntry<K, V>>,
-    /// Cached location of the metadata tail. See [`MembershipRegion`].
     membership: MembershipRegion,
     /// [`MetadataPlace::scale`] of the tail's word count, so the gate reads
     /// its multiplier ready made.
@@ -113,7 +106,6 @@ pub struct ElasticTable<K, V, S = DefaultHashBuilder, A: Allocator + Clone = Glo
     /// so a removal moves the countdown alone. [`Self::live`] is the live
     /// count.
     placed: usize,
-    /// Schedule batch progression and epoch boundaries.
     scheduler: BatchScheduler,
     levels: LevelSlice<K, V>,
     total_slots: usize,
@@ -133,6 +125,8 @@ pub struct ElasticTable<K, V, S = DefaultHashBuilder, A: Allocator + Clone = Glo
     alloc: A,
 }
 
+// `repr(C)` keeps fields an operation accesses together adjacent, so one
+// paired access covers both; this pins the pairs.
 const _: () = {
     type Table = ElasticTable<(), ()>;
     let word = size_of::<usize>();
@@ -387,8 +381,6 @@ where
             return None;
         }
         let key_fingerprint = control::control_fingerprint_low(hash);
-        // Every way to an answer ends on the value itself, so the lookup
-        // off the schedule returns in this one's place.
         let walked =
             self.walk_schedule(key, prepared, key_fingerprint, filter, |_, _, entry, _| {
                 // SAFETY: the walk hands on an occupied slot of this table,
@@ -427,8 +419,6 @@ where
     {
         let prepared = PreparedElasticRoute::new(hash);
         let key_fingerprint = control::control_fingerprint_low(hash);
-        // Every way off the common path meets in one call, which tells them
-        // apart itself.
         'common: {
             let filter = self.route_filter(prepared);
             let mut read = filter.read;
@@ -675,7 +665,6 @@ where
         let regions = guard.regions_mut();
         let probe_schedule = self.probe_schedule.clone_onto(regions);
 
-        // Success: reclaim arena + levels so the guard's Drop no-ops.
         let (arena, levels) = guard.disarm();
 
         let mut cloned = Self {
