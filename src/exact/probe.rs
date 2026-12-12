@@ -335,7 +335,9 @@ impl ProbeOracle for FunnelPrf {
         }
         let counter = try_pack_funnel_counter(domain, logical_probe_index, rejection_index)
             .expect("Funnel counter tuple exceeds its checked library encoding");
-        self.prepare(key_hash).word_from_counter(counter)
+        self.prepare(key_hash)
+            .prepare_counter_base(counter)
+            .word_from_indices(0, 0)
     }
 }
 
@@ -1193,14 +1195,6 @@ const fn mix64(mut value: u64) -> u64 {
 const fn folded_multiply(value: u64, multiplier: u64) -> u64 {
     let product = value as u128 * multiplier as u128;
     (product as u64) ^ ((product >> u64::BITS) as u64)
-}
-
-#[cfg(test)]
-impl PreparedFastFunnelProbe {
-    #[inline]
-    fn word_from_counter(self, counter: u64) -> u64 {
-        mix64(counter ^ self.key_in()) ^ self.key_out
-    }
 }
 
 #[cfg(test)]
