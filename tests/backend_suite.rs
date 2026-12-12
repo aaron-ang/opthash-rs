@@ -261,7 +261,7 @@ macro_rules! backend_suite {
             fn into_values_drops_keys() {
                 struct DropKey {
                     id: usize,
-                    counter: Arc<AtomicUsize>,
+                    _drop: DropCounter,
                 }
                 impl std::hash::Hash for DropKey {
                     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
@@ -274,11 +274,6 @@ macro_rules! backend_suite {
                     }
                 }
                 impl Eq for DropKey {}
-                impl Drop for DropKey {
-                    fn drop(&mut self) {
-                        self.counter.fetch_add(1, Ordering::SeqCst);
-                    }
-                }
 
                 let counter = Arc::new(AtomicUsize::new(0));
                 let n: usize = 32;
@@ -287,7 +282,7 @@ macro_rules! backend_suite {
                     map.insert(
                         DropKey {
                             id: i,
-                            counter: Arc::clone(&counter),
+                            _drop: DropCounter::new(&counter),
                         },
                         i,
                     );
