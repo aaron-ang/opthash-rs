@@ -199,8 +199,7 @@ pub trait TableBackend<K, V>: Sized {
     /// Create a cursor positioned before the first occupied slot.
     fn scan(&self) -> Self::Scan;
 
-    /// Advance `scan` and return the next occupied slot. The cursor stays
-    /// pointerless between calls so a consumed table can move safely.
+    /// Advance `scan` and return the next occupied slot.
     ///
     /// Yield each occupied slot exactly once per traversal, with distinct
     /// pointers: `IterMut`/`Drain` lift each to a `&mut`, so a repeat aliases (UB).
@@ -362,7 +361,9 @@ pub trait TableBackend<K, V>: Sized {
         Self::Hasher: Clone;
 }
 
-/// Use a table backend to store key-value pairs.
+/// A hash map generic over its table backend `P`; name it through
+/// [`ElasticHashMap`](crate::ElasticHashMap) or
+/// [`FunnelHashMap`](crate::FunnelHashMap).
 pub struct HashMap<K, V, P: TableBackend<K, V>> {
     table: P,
     _marker: PhantomData<(K, V)>,
@@ -1343,7 +1344,9 @@ impl<K, V, P: TableBackend<K, V>> HashMap<K, V, P> {
         }
     }
 
-    /// Removes and yields the entries for which `f` returns `true`.
+    /// Removes and yields the entries for which `f` returns `true`. Entries
+    /// not yielded stay, including any unvisited when the iterator is dropped
+    /// early.
     pub fn extract_if<F>(&mut self, f: F) -> ExtractIf<'_, K, V, P, F>
     where
         F: FnMut(&K, &mut V) -> bool,
@@ -1675,9 +1678,7 @@ where
     }
 }
 
-/// Iterator yielding entries removed by [`HashMap::extract_if`]. Unyielded
-/// non-matching entries are retained. Exhausting or dropping the iterator may
-/// clean accumulated tombstones.
+/// Iterator returned by [`HashMap::extract_if`].
 #[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct ExtractIf<'a, K, V, P: TableBackend<K, V>, F> {
     scan: ExtractScan<'a, K, V, P>,

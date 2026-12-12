@@ -14,7 +14,8 @@ use crate::{EpochSnapshot, ReserveFraction};
 
 /// Forward a family of [`HashSet`] constructors to the same-named
 /// [`map::HashMap`] constructor. `-> Self` items wrap the map directly;
-/// `-> Result<Self, TryBuildError>` items wrap the `Ok` value.
+/// `-> Result<Self, TryBuildError>` items wrap the `Ok` value and link the
+/// map constructor's `# Errors`.
 macro_rules! forward_constructors {
     () => {};
     (
@@ -36,6 +37,13 @@ macro_rules! forward_constructors {
         $($rest:tt)*
     ) => {
         $(#[$attr])*
+        ///
+        /// # Errors
+        ///
+        #[doc = concat!(
+            "As for [`HashMap::", stringify!($name),
+            "`](crate::hash_map::HashMap::", stringify!($name), ")."
+        )]
         pub fn $name($($arg: $ty),*) -> Result<Self, TryBuildError> {
             map::HashMap::$name($($arg),*).map(|map| Self { map })
         }
@@ -155,7 +163,9 @@ macro_rules! set_iter {
     };
 }
 
-/// Use a table backend to store unique values.
+/// A hash set generic over its table backend `P`, stored as a map to `()`;
+/// name it through [`ElasticHashSet`](crate::ElasticHashSet) or
+/// [`FunnelHashSet`](crate::FunnelHashSet).
 pub struct HashSet<T, P: TableBackend<T, ()>> {
     map: map::HashMap<T, (), P>,
 }
@@ -189,9 +199,6 @@ where
         pub fn with_capacity_and_reserve(capacity: usize, reserve: ReserveFraction) -> Self;
 
         /// Fallible exact-reserve constructor.
-        ///
-        /// # Errors
-        /// Returns [`TryBuildError`] for policy, capacity, or allocation failures.
         pub fn try_with_capacity_and_reserve(
             capacity: usize,
             reserve: ReserveFraction,
@@ -222,9 +229,6 @@ where
         pub fn with_capacity_and_reserve_fraction(capacity: usize, reserve_fraction: f64) -> Self;
 
         /// Fallible compatibility constructor for an exact dyadic `f64` reserve.
-        ///
-        /// # Errors
-        /// Returns [`TryBuildError`] for invalid input or construction failure.
         #[deprecated(
             since = "0.12.0",
             note = "convert with `ReserveFraction::try_from` and call `try_with_capacity_and_reserve`"
@@ -345,9 +349,6 @@ where
         ) -> Self;
 
         /// Fallible full exact constructor.
-        ///
-        /// # Errors
-        /// Returns [`TryBuildError`] for policy, capacity, or allocation failures.
         pub fn try_with_capacity_and_reserve_and_hasher_in(
             capacity: usize,
             reserve: ReserveFraction,
@@ -439,19 +440,16 @@ where
     }
 
     /// Clears the set, returning every value as an iterator. Keeps the
-    /// allocated memory for reuse.
-    ///
-    /// The set is empty as soon as this returns. Dropping the iterator drops
-    /// the values it has not yielded; leaking it leaks them and the
-    /// allocation, and leaves the set empty and usable.
+    /// allocated memory for reuse. Drop and leak behave as for
+    /// [`HashMap::drain`](crate::hash_map::HashMap::drain).
     pub fn drain(&mut self) -> Drain<'_, T, P> {
         Drain {
             inner: self.map.drain(),
         }
     }
 
-    /// Removes and yields values for which `f` returns `true`. Retains the
-    /// rest, and retains any unvisited values if the iterator is dropped early.
+    /// Removes and yields values for which `f` returns `true`, as
+    /// [`HashMap::extract_if`](crate::hash_map::HashMap::extract_if).
     pub fn extract_if<F>(&mut self, f: F) -> ExtractIf<'_, T, P, F>
     where
         F: FnMut(&T) -> bool,
