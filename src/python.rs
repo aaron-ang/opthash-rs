@@ -452,27 +452,40 @@ fn locked<T, R>(ob: &Bound<'_, T>, f: impl FnOnce() -> R) -> R {
     pyo3::sync::critical_section::with_critical_section(ob.as_any(), f)
 }
 
-/// [`locked`] over `slf` and, if it is a collection of the same type,
-/// `other`, for an operation reading both. Any other operand is left to
-/// lock itself as each call reads it, as `dict` and `set` operations leave
-/// it: inside a section that holds it, its own locking would block.
+/// Whether an operation on a `T` holds `other`'s lock while it reads it:
+/// another `T`, which it borrows, or a `dict`, `set` or `frozenset`, whose
+/// table it walks as `dict.update` and `set.update` walk one. Any other
+/// operand locks itself as each call reads it.
+///
+/// The operand's lock is taken in one section with the receiver's, never
+/// nested in it: a nested section that blocks resumes without the outer
+/// one, which would leave the receiver unlocked while it is borrowed.
+fn shares_lock<T: PyTypeCheck>(other: &Bound<'_, PyAny>) -> bool {
+    other.is_instance_of::<T>()
+        || other.is_instance_of::<PyDict>()
+        || other.is_instance_of::<PySet>()
+        || other.is_instance_of::<PyFrozenSet>()
+}
+
+/// [`locked`] over `slf` and, if it [shares the lock](shares_lock),
+/// `other`, for an operation reading both.
 fn locked_with<T: PyTypeCheck, R>(
     slf: &Bound<'_, T>,
     other: &Bound<'_, PyAny>,
     f: impl FnOnce() -> R,
 ) -> R {
-    if other.is_instance_of::<T>() {
+    if shares_lock::<T>(other) {
         pyo3::sync::critical_section::with_critical_section2(slf.as_any(), other, f)
     } else {
         locked(slf, f)
     }
 }
 
-/// [`locked`] on `other` if it is a collection of type `T`, else `f()`:
-/// the operation reads it by borrowing, which needs the lock, while any
-/// other operand locks itself as each call reads it.
+/// [`locked`] on `other` if it [shares the lock](shares_lock) of a `T`,
+/// else `f()`, for an operation reading it into a collection no other
+/// thread can reach.
 fn locked_peer<T: PyTypeCheck, R>(other: &Bound<'_, PyAny>, f: impl FnOnce() -> R) -> R {
-    if other.is_instance_of::<T>() {
+    if shares_lock::<T>(other) {
         locked(other, f)
     } else {
         f()
@@ -1056,19 +1069,7 @@ where
 
 /// Insert every entry of `dict` into the map behind `acc`. Like
 /// `dict.update`, raises if a comparison changes `dict`'s size.
-fn map_put_dict<P, A>(acc: &mut A, dict: &Bound<PyDict>) -> PyResult<()>
-where
-    P: TableBackend<HashedAny, Py<PyAny>>,
-    A: Write<Coll: Keyed<Table = MapTable<P>>>,
-{
-    // `dict` stays locked for the walk, as `dict.update` locks its operand.
-    // The lock is taken before the borrow: taking it could block.
-    acc.release();
-    LockedDict::with(dict, |dict| map_put_dict_locked(acc, dict))
-}
-
-/// [`map_put_dict`] once `dict` is locked.
-fn map_put_dict_locked<P, A>(acc: &mut A, dict: &LockedDict) -> PyResult<()>
+fn map_put_dict<P, A>(acc: &mut A, dict: &LockedDict) -> PyResult<()>
 where
     P: TableBackend<HashedAny, Py<PyAny>>,
     A: Write<Coll: Keyed<Table = MapTable<P>>>,
@@ -1113,7 +1114,7 @@ where
         if let Ok(peer) = other.cast::<A::Coll>() {
             map_merge(acc, peer, py)?;
         } else if let Ok(dict) = other.cast::<PyDict>() {
-            map_put_dict(acc, dict)?;
+            map_put_dict(acc, &LockedDict(dict))?;
         } else if other.hasattr("keys")? {
             if let Ok(hint) = other.len() {
                 acc.write(|m| m.table_mut().reserve(hint))?;
@@ -1126,10 +1127,19 @@ where
                 acc.release();
             }
         } else {
+            // A `set` iterator's lock could suspend the receiver's, so the
+            // borrow is given up before each item. Its first call imports.
+            acc.release();
+            let per_item = locks_per_item(other);
             if let Ok(hint) = other.len() {
                 acc.write(|m| m.table_mut().reserve(hint))?;
             }
-            for item in other.try_iter()? {
+            let mut items = other.try_iter()?;
+            loop {
+                if per_item {
+                    acc.release();
+                }
+                let Some(item) = items.next() else { break };
                 let item = item?;
                 if !item.is_exact_instance_of::<PyTuple>() {
                     acc.release();
@@ -1147,7 +1157,7 @@ where
         }
     }
     if let Some(kwargs) = kwargs {
-        map_put_dict(acc, kwargs)?;
+        map_put_dict(acc, &LockedDict(kwargs))?;
     }
     Ok(())
 }
@@ -1195,7 +1205,7 @@ where
     if map.try_borrow()?.table().len() != other_len {
         return Ok(false);
     }
-    let snapshot_dict = dict.filter(|dict| !dict_keys_plain(dict));
+    let snapshot_dict = dict.filter(|dict| !dict_keys_plain(&LockedDict(dict)));
     let (snapshot, version, deferred) = {
         let m = map.try_borrow()?;
         let entries = m.table();
@@ -1381,16 +1391,12 @@ where
     }
 }
 
-/// A `dict` inside its critical section, lent only to the closure of
-/// [`LockedDict::with`]. Python code run meanwhile can still change it.
+/// A `dict` this thread holds the lock of, through [`locked_with`] or
+/// [`locked_peer`], or that no other thread can reach. Python code run
+/// meanwhile can still change it.
 struct LockedDict<'a, 'py>(&'a Bound<'py, PyDict>);
 
 impl<'py> LockedDict<'_, 'py> {
-    /// `f` on `dict` inside its critical section.
-    fn with<R>(dict: &Bound<'py, PyDict>, f: impl FnOnce(&LockedDict<'_, 'py>) -> R) -> R {
-        locked(dict, || f(&LockedDict(dict)))
-    }
-
     /// The entry at or after `pos`, advancing `pos` past it. Like
     /// `dict.update`'s walk, an entry index stays valid when Python code
     /// changes the dict between calls.
@@ -1411,19 +1417,17 @@ impl<'py> LockedDict<'_, 'py> {
 }
 
 /// Whether every key of `dict` is a [plain scalar](is_plain_scalar).
-fn dict_keys_plain(dict: &Bound<PyDict>) -> bool {
-    locked(dict, || {
-        let (mut pos, mut key, mut value) = (0, ptr::null_mut(), ptr::null_mut());
-        // SAFETY: `dict` is live and, inside its critical section, unchanged;
-        // `PyDict_Next` lends references that live as long as the entry.
-        while unsafe { ffi::PyDict_Next(dict.as_ptr(), &mut pos, &mut key, &mut value) } != 0 {
-            // SAFETY: as above, `key` is a live borrowed reference.
-            if !is_plain_scalar(&*unsafe { Borrowed::from_ptr(dict.py(), key) }) {
-                return false;
-            }
+fn dict_keys_plain(dict: &LockedDict) -> bool {
+    let (dict, mut pos, mut key, mut value) = (dict.0, 0, ptr::null_mut(), ptr::null_mut());
+    // SAFETY: `dict` is live and, inside its critical section, unchanged;
+    // `PyDict_Next` lends references that live as long as the entry.
+    while unsafe { ffi::PyDict_Next(dict.as_ptr(), &mut pos, &mut key, &mut value) } != 0 {
+        // SAFETY: as above, `key` is a live borrowed reference.
+        if !is_plain_scalar(&*unsafe { Borrowed::from_ptr(dict.py(), key) }) {
+            return false;
         }
-        true
-    })
+    }
+    true
 }
 
 /// `dict`'s own value for `key`, without `__missing__`, as `dict.__eq__`
@@ -2438,34 +2442,66 @@ fn elements<'py>(other: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyIterator>> 
     }
 }
 
+/// Whether `other` is a `set` or `frozenset` whose iterator could suspend a
+/// two-object section holding it: free-threaded Python before 3.14.4 skips
+/// the iterator's nested lock only for the section's first object, and
+/// otherwise suspends the receiver's lock too. The first call imports
+/// `sysconfig`, so no borrow may be held across it.
+fn locks_per_item(other: &Bound<PyAny>) -> bool {
+    static NESTS: PyOnceLock<bool> = PyOnceLock::new();
+    let py = other.py();
+    (other.is_instance_of::<PySet>() || other.is_instance_of::<PyFrozenSet>())
+        && !*NESTS.get_or_init(py, || {
+            let free_threaded = py
+                .import("sysconfig")
+                .and_then(|m| m.call_method1("get_config_var", ("Py_GIL_DISABLED",)))
+                .and_then(|v| v.extract::<Option<i64>>())
+                .is_ok_and(|v| v == Some(1));
+            !free_threaded || py.version_info() >= (3, 14, 4)
+        })
+}
+
 /// Run `op` on each hashed element of `other` until it returns `true`;
 /// return whether one did. The borrow behind `acc` is given up before any
-/// Python code runs.
+/// Python code runs. A `dict` or `set` operand must be held through
+/// [`locked_with`] or [`locked_peer`].
 fn for_each_key<A: Read>(
     acc: &mut A,
     other: &Bound<PyAny>,
-    op: impl FnMut(&mut A, &HashedAny) -> PyResult<bool>,
-) -> PyResult<bool> {
-    acc.release();
-    if is_builtin_container(other)
-        || other.is_instance_of::<PySet>()
-        || other.is_instance_of::<PyFrozenSet>()
-    {
-        // Iterating it runs no Python code, so the borrow can stay held. Its
-        // iterator locks it per item, which could block with the borrow held,
-        // unless this thread already holds that lock.
-        return locked(other, || walk_keys(acc, other, true, op));
-    }
-    walk_keys(acc, other, false, op)
-}
-
-/// [`for_each_key`]'s walk; `builtin` keeps the borrow across items.
-fn walk_keys<A: Read>(
-    acc: &mut A,
-    other: &Bound<PyAny>,
-    builtin: bool,
     mut op: impl FnMut(&mut A, &HashedAny) -> PyResult<bool>,
 ) -> PyResult<bool> {
+    acc.release();
+    if let Ok(dict) = other.cast_exact::<PyDict>() {
+        let (dict, len, mut pos) = (LockedDict(dict), dict.len(), 0);
+        while let Some((k, _)) = dict.next(&mut pos) {
+            let key = probe_key(acc, &k)?;
+            if op(acc, key.as_key())? {
+                return Ok(true);
+            }
+            if dict.0.len() != len {
+                return Err(PyRuntimeError::new_err(
+                    "dictionary changed size during iteration",
+                ));
+            }
+        }
+        return Ok(false);
+    }
+    // A copy takes the lock once, before any borrow, and sees one state.
+    let copy;
+    let other = if locks_per_item(other) {
+        // SAFETY: `other` is a live set; the new reference is owned at once.
+        copy = unsafe {
+            Bound::from_owned_ptr_or_err(other.py(), ffi::PyFrozenSet_New(other.as_ptr()))?
+        };
+        &copy
+    } else {
+        other
+    };
+    // Iterating a builtin container runs no Python code, so the borrow can
+    // stay held.
+    let builtin = is_builtin_container(other)
+        || other.is_instance_of::<PySet>()
+        || other.is_instance_of::<PyFrozenSet>();
     let mut items = elements(other)?;
     loop {
         if !builtin {
@@ -2632,16 +2668,8 @@ fn lookup_set<'py>(other: &Bound<'py, PyAny>, py: Python<'py>) -> PyResult<Bound
         return Ok(other.clone());
     }
     let set = PySet::empty(py)?;
-    let copy = || -> PyResult<()> {
-        for item in elements(other)? {
-            set.add(item?)?;
-        }
-        Ok(())
-    };
-    if other.is_instance_of::<PySet>() || other.is_instance_of::<PyFrozenSet>() {
-        locked(other, copy)?;
-    } else {
-        copy()?;
+    for item in elements(other)? {
+        set.add(item?)?;
     }
     Ok(set.into_any())
 }

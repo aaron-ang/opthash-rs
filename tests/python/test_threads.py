@@ -151,3 +151,26 @@ def test_shared_sets_read_each_other(set_cls):
     _run(work)
     a |= b
     assert len(a) == 2 * _THREADS * _ROUNDS
+
+
+def test_shared_builtin_operands(map_cls, set_cls):
+    m, s, d, b = map_cls(), set_cls(), {}, set()
+
+    def work(t):
+        nonlocal s
+        for i in range(_ROUNDS):
+            if t % 2:
+                d[(t, i)] = i
+                b.add((t, i))
+            elif i % 20 == 0:
+                m.update(d)
+                s.update(b)
+                s |= d
+            len(m)
+            len(s)
+
+    _run(work)
+    m.update(d)
+    s.update(b)
+    assert m == d
+    assert s == b
