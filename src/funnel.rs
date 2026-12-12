@@ -260,11 +260,10 @@ where
         let membership = self.membership_slot(key_hash);
         // Until the head placements run out an entry goes where the common
         // insert puts an absent key.
-        // SAFETY: the unit is read at the key's slot, with no write since.
-        let placed = unsafe {
-            let unit = *self.membership_ptr().add(membership.index);
-            self.place_through_head(&entry.key, &entry.value, membership, unit, probe)
-        };
+        let unit = self.membership_gate_at(membership).unit;
+        // SAFETY: the unit was read at the key's slot, with no write since.
+        let placed =
+            unsafe { self.place_through_head(&entry.key, &entry.value, membership, unit, probe) };
         if placed.is_some() {
             // The table took both.
             mem::forget(entry);
@@ -399,8 +398,7 @@ where
         // of the head walk, which is the placement walk's slot, while the
         // head has placements left.
         let membership = self.membership_slot(vacant.hash);
-        // SAFETY: as in `membership_gate_at`.
-        let unit = unsafe { *self.membership_ptr().add(membership.index) };
+        let unit = self.membership_gate_at(membership).unit;
         if self.head_left == 0 {
             self.reopen_head();
         }
@@ -428,8 +426,7 @@ where
         // search. That common insert calls nothing; every other case is the
         // general insert's.
         let membership = self.membership_slot(hash);
-        // SAFETY: as in `membership_gate_at`.
-        let unit = unsafe { *self.membership_ptr().add(membership.index) };
+        let unit = self.membership_gate_at(membership).unit;
         if !filter::unit_records(unit, membership.bits) {
             let probe = self.prf.prepare(hash);
             // SAFETY: slot and unit were read just above, with no write
