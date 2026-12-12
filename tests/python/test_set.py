@@ -2,18 +2,9 @@ import operator
 from collections import OrderedDict, abc
 
 import pytest
+from helpers import Colliding, Reentrant
 
 import opthash
-
-
-class _Reentrant:
-    """Reads the set it is dropped from."""
-
-    def __init__(self, s, seen):
-        self.s, self.seen = s, seen
-
-    def __del__(self):
-        self.seen.append(len(self.s))
 
 
 @pytest.mark.parametrize(
@@ -26,7 +17,7 @@ class _Reentrant:
 )
 def test_clear_drops_elements_after_releasing_the_set(set_cls, clear):
     s, seen = set_cls(), []
-    s.add(_Reentrant(s, seen))
+    s.add(Reentrant(s, seen))
     clear(s)
     assert seen == [0]
 
@@ -409,28 +400,8 @@ def test_element_hash_mutating_the_set_matches_set(set_cls):
     assert _hash_mutation_outcomes(set_cls()) == _hash_mutation_outcomes(set())
 
 
-class _Colliding:
-    """An element of fixed hash whose `__eq__` runs `effect` on each call,
-    then reports equal to any `_Colliding` with the same `name`."""
-
-    def __init__(self, name, effect=None):
-        self.name = name
-        self.effect = effect
-
-    def __hash__(self):
-        return 7
-
-    def __eq__(self, other):
-        if self.effect is not None:
-            self.effect()
-        return isinstance(other, _Colliding) and other.name == self.name
-
-    def __repr__(self):
-        return f"C({self.name})"
-
-
 def _eq_mutation_outcomes(make, mutation, equal, on_stored):
-    """Each operation on a fresh `make()` holding one stored `_Colliding`,
+    """Each operation on a fresh `make()` holding one stored `Colliding`,
     with a colliding element that is `equal` to the stored one or not. The
     `__eq__` of the stored element (`on_stored`) or of the probe applies
     `mutation` once. Returns (result or exception type, sorted repr of the
@@ -445,10 +416,10 @@ def _eq_mutation_outcomes(make, mutation, equal, on_stored):
                 fired.append(True)
                 mutation(target, stored)
 
-        stored = _Colliding("s", effect if on_stored else None)
+        stored = Colliding("s", effect if on_stored else None)
         target.add(stored)
         fired.clear()
-        probe = _Colliding("s" if equal else "p", None if on_stored else effect)
+        probe = Colliding("s" if equal else "p", None if on_stored else effect)
         try:
             result = op(target, probe, make)
         except (KeyError, RuntimeError, ValueError) as e:
@@ -484,8 +455,8 @@ def _eq_mutation_outcomes(make, mutation, equal, on_stored):
 _ELEMENT_MUTATIONS = {
     "grow": lambda t, _stored: t.add("g"),
     "drop": lambda t, stored: t.discard(stored),
-    "replace": lambda t, stored: (t.discard(stored), t.add(_Colliding("r"))),
-    "insert_probe": lambda t, _stored: t.add(_Colliding("p")),
+    "replace": lambda t, stored: (t.discard(stored), t.add(Colliding("r"))),
+    "insert_probe": lambda t, _stored: t.add(Colliding("p")),
     "raise": lambda _t, _stored: (_ for _ in ()).throw(ValueError("eq")),
 }
 
