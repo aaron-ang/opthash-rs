@@ -112,7 +112,10 @@ impl BatchScheduler {
         self.close();
     }
 
-    /// Removals reached the budget the countdown started from.
+    /// Removals reached the budget the countdown started from
+    /// ([`membership::refresh_deletes`](crate::membership::refresh_deletes)),
+    /// so the deletes since the last maintenance pay for a pass over the live
+    /// entries.
     #[inline]
     pub(super) fn maintenance_is_due(&self) -> bool {
         self.deletes_left.cast_signed() < 0

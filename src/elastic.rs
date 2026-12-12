@@ -378,7 +378,8 @@ where
 
     #[inline]
     fn insert_for_vacant(&mut self, key: K, value: V, hash: u64) -> (usize, usize) {
-        self.insert_for_vacant_entry(key, value, hash)
+        let prepared = PreparedElasticRoute::new(hash);
+        self.insert_absent(key, value, prepared, control::control_fingerprint_low(hash))
     }
 
     #[allow(clippy::inline_always)]
@@ -439,7 +440,7 @@ where
         // this table names an occupied in-bounds slot of one of its levels.
         let removed = unsafe { self.levels.get_unchecked_mut(level_idx).take(slot_idx) };
         self.extract_finish((level_idx, slot_idx));
-        if self.maintenance_is_due() {
+        if self.scheduler.maintenance_is_due() {
             self.maintain_after_deletes();
         }
         (removed.key, removed.value)
@@ -487,7 +488,7 @@ where
     }
 
     fn finish_deferred_removals(&mut self) {
-        if self.maintenance_is_due() || self.levels.iter().any(Level::needs_cleanup) {
+        if self.scheduler.maintenance_is_due() || self.levels.iter().any(Level::needs_cleanup) {
             self.maintain_after_deletes();
         }
     }
@@ -737,7 +738,7 @@ where
         let prepared = PreparedElasticRoute::new(key_hash);
         if self.metadata_scale != 0 {
             let place = MetadataPlace::new(prepared.signature(), self.metadata_scale);
-            prefetch::prefetch_write(self.membership_ptr().wrapping_add(place.word()));
+            prefetch::prefetch_write(self.metadata_words.wrapping_add(place.word()));
         }
         // The level whose first probe `choose_slot` reads, judged
         // from the cached batch; a stale batch only misdirects the hint.

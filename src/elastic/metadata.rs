@@ -223,11 +223,6 @@ where
     S: BuildHasher,
     A: Allocator + Clone,
 {
-    #[inline]
-    pub(super) fn membership_ptr(&self) -> *mut TailWord {
-        self.metadata_words
-    }
-
     /// Reads the key's metadata word and tests its membership bits.
     #[inline]
     pub(super) fn route_filter(&self, prepared: PreparedElasticRoute) -> ElasticRouteFilter<'_> {
@@ -240,7 +235,7 @@ where
         // region covers exactly that many initialized, properly aligned
         // `TailWord`s; with no words it is zero and `metadata_words`
         // addresses the one word of `NO_METADATA`.
-        let word = unsafe { &*self.membership_ptr().add(place.word()) };
+        let word = unsafe { &*self.metadata_words.add(place.word()) };
         let lane = word.membership;
         ElasticRouteFilter {
             maybe_present: lane & bits == bits,
@@ -273,7 +268,7 @@ where
             // this tail, so its word indexes an initialized word of it,
             // which a scale that is not zero says the table has; `&mut
             // self` makes the borrow exclusive.
-            let metadata = unsafe { &mut *self.membership_ptr().add(place.word()) };
+            let metadata = unsafe { &mut *self.metadata_words.add(place.word()) };
             metadata.membership = lane | bits;
             metadata.level_bins[place.summary_bin()] &= !summary_bit;
         }
@@ -297,7 +292,7 @@ where
         // SAFETY: the filter passed the key, so its word holds a bit: it is
         // a word of this table's tail, not the empty tail's shared one, and
         // `&mut self` makes the write exclusive.
-        unsafe { (*self.membership_ptr().add(place.word())).membership = lane ^ unshared };
+        unsafe { (*self.metadata_words.add(place.word())).membership = lane ^ unshared };
     }
 
     pub(super) fn clear_membership(&mut self) {

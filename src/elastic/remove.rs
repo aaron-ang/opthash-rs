@@ -32,13 +32,6 @@ where
             .rearm(membership::refresh_deletes(self.max_insertions));
     }
 
-    /// Departed keys reached [`membership::refresh_deletes`], so the deletes
-    /// since the last maintenance pay for a pass over the live entries.
-    #[inline]
-    pub(super) fn maintenance_is_due(&self) -> bool {
-        self.scheduler.maintenance_is_due()
-    }
-
     /// Deletes since the filter was last recorded from the live entries.
     /// They are also the deletes the epoch has not counted yet.
     pub(super) fn stale_membership(&self) -> usize {
@@ -146,7 +139,7 @@ where
     /// otherwise a filter refresh. The cleanup rebuilds the filter too, so
     /// the two never stack.
     ///
-    /// A single removal runs this only once [`Self::maintenance_is_due`], so
+    /// A single removal runs this only once [`BatchScheduler::maintenance_is_due`](super::scheduler::BatchScheduler::maintenance_is_due), so
     /// removals alone rebuild at most once per capacity's worth of deletes.
     /// Tombstones cost a removal nothing and a present key's lookup nothing;
     /// the insert that reuses one in a level past its threshold asks for the

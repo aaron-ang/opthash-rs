@@ -26,24 +26,12 @@ where
     S: BuildHasher,
     A: Allocator + Clone,
 {
-    /// Post-lookup insert for a key known to be absent. Returns the chosen
-    /// slot so the caller can borrow into it without re-probing.
-    #[inline]
-    pub(super) fn insert_for_vacant_entry(
-        &mut self,
-        key: K,
-        value: V,
-        key_hash: u64,
-    ) -> (usize, usize) {
-        let prepared = PreparedElasticRoute::new(key_hash);
-        let key_fingerprint = control::control_fingerprint_low(key_hash);
-        self.insert_absent(key, value, prepared, key_fingerprint)
-    }
-
-    /// [`Self::insert_for_vacant_entry`] of a prepared key: a settled
+    /// [`map::TableBackend::insert_for_vacant`] of a prepared key: a settled
     /// insert, reopening the gate for it where it may open, or else the
-    /// general one.
-    fn insert_absent(
+    /// general one. Returns the chosen slot so the caller can borrow into it
+    /// without re-probing.
+    #[inline]
+    pub(super) fn insert_absent(
         &mut self,
         key: K,
         value: V,
