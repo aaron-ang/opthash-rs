@@ -592,70 +592,51 @@ where
         self.table.insert(key, value, hash)
     }
 
-    // Each keyed lookup and removal below is three functions. The body is
-    // in `*_in_place`, forced inline. `*_by_call` is that body behind
-    // a function boundary the compiler may still inline. The public one, forced inline as well, only picks
-    // between the two by the backend's `LOOKUP_IN_CALLER`, a choice settled
-    // once the backend is known: the body in the caller, or a call.
+    crate::macros::keyed_methods! {
+        key = K;
 
-    /// Returns a reference to the value for `key`.
-    #[must_use]
-    #[inline(always)]
-    pub fn get<Q>(&self, key: &Q) -> Option<&V>
-    where
-        Q: Hash + Equivalent<K> + ?Sized,
-    {
-        if P::LOOKUP_IN_CALLER {
-            self.get_in_place(key)
-        } else {
-            self.get_by_call(key)
+        /// Returns a reference to the value for `key`.
+        #[must_use]
+        pub fn get<Q>(&self, key: &Q) -> Option<&V> => get_in_place, get_by_call {
+            let hash = self.table.hash(key);
+            self.table.find_value(key, hash)
         }
-    }
 
-    #[inline(always)]
-    fn get_in_place<Q>(&self, key: &Q) -> Option<&V>
-    where
-        Q: Hash + Equivalent<K> + ?Sized,
-    {
-        let hash = self.table.hash(key);
-        self.table.find_value(key, hash)
-    }
-
-    fn get_by_call<Q>(&self, key: &Q) -> Option<&V>
-    where
-        Q: Hash + Equivalent<K> + ?Sized,
-    {
-        self.get_in_place(key)
-    }
-
-    /// Returns the stored `(key, value)` pair for `key`.
-    #[must_use]
-    #[inline(always)]
-    pub fn get_key_value<Q>(&self, key: &Q) -> Option<(&K, &V)>
-    where
-        Q: Hash + Equivalent<K> + ?Sized,
-    {
-        if P::LOOKUP_IN_CALLER {
-            self.get_key_value_in_place(key)
-        } else {
-            self.get_key_value_by_call(key)
+        /// Returns the stored `(key, value)` pair for `key`.
+        #[must_use]
+        pub fn get_key_value<Q>(&self, key: &Q) -> Option<(&K, &V)>
+            => get_key_value_in_place, get_key_value_by_call
+        {
+            let entry = self.lookup_entry(key)?;
+            Some((&entry.key, &entry.value))
         }
-    }
 
-    #[inline(always)]
-    fn get_key_value_in_place<Q>(&self, key: &Q) -> Option<(&K, &V)>
-    where
-        Q: Hash + Equivalent<K> + ?Sized,
-    {
-        let entry = self.lookup_entry(key)?;
-        Some((&entry.key, &entry.value))
-    }
+        /// Returns a mutable reference to the value for `key`.
+        pub fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V> => get_mut_in_place, get_mut_by_call {
+            let loc = self.find_location(key)?;
+            // SAFETY: `find_location` returned a live location; `&mut self` proves exclusivity.
+            Some(unsafe { &mut self.slot_entry_mut(loc).value })
+        }
 
-    fn get_key_value_by_call<Q>(&self, key: &Q) -> Option<(&K, &V)>
-    where
-        Q: Hash + Equivalent<K> + ?Sized,
-    {
-        self.get_key_value_in_place(key)
+        /// Returns `true` if `key` is present.
+        #[must_use]
+        pub fn contains_key<Q>(&self, key: &Q) -> bool => contains_key_in_place, contains_key_by_call {
+            self.find_location(key).is_some()
+        }
+
+        /// Removes `key`, returning its value.
+        pub fn remove<Q>(&mut self, key: &Q) -> Option<V> => remove_in_place, remove_by_call {
+            let hash = self.table.hash(key);
+            self.table.take_value(key, hash)
+        }
+
+        /// Removes `key`, returning the stored `(key, value)` pair.
+        pub fn remove_entry<Q>(&mut self, key: &Q) -> Option<(K, V)>
+            => remove_entry_in_place, remove_entry_by_call
+        {
+            let hash = self.table.hash(key);
+            self.table.take(key, hash)
+        }
     }
 
     /// Returns the stored key equal to `key`, inserting `f(key)` (with `value`)
@@ -691,123 +672,6 @@ where
         // SAFETY: `find_location` returned a live location; `&mut self` proves exclusivity.
         let stored = unsafe { &mut self.slot_entry_mut(loc).key };
         Some(core::mem::replace(stored, key))
-    }
-
-    /// Returns a mutable reference to the value for `key`.
-    #[inline(always)]
-    pub fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
-    where
-        Q: Hash + Equivalent<K> + ?Sized,
-    {
-        if P::LOOKUP_IN_CALLER {
-            self.get_mut_in_place(key)
-        } else {
-            self.get_mut_by_call(key)
-        }
-    }
-
-    #[inline(always)]
-    fn get_mut_in_place<Q>(&mut self, key: &Q) -> Option<&mut V>
-    where
-        Q: Hash + Equivalent<K> + ?Sized,
-    {
-        let loc = self.find_location(key)?;
-        // SAFETY: `find_location` returned a live location; `&mut self` proves exclusivity.
-        Some(unsafe { &mut self.slot_entry_mut(loc).value })
-    }
-
-    fn get_mut_by_call<Q>(&mut self, key: &Q) -> Option<&mut V>
-    where
-        Q: Hash + Equivalent<K> + ?Sized,
-    {
-        self.get_mut_in_place(key)
-    }
-
-    /// Returns `true` if `key` is present.
-    #[must_use]
-    #[inline(always)]
-    pub fn contains_key<Q>(&self, key: &Q) -> bool
-    where
-        Q: Hash + Equivalent<K> + ?Sized,
-    {
-        if P::LOOKUP_IN_CALLER {
-            self.contains_key_in_place(key)
-        } else {
-            self.contains_key_by_call(key)
-        }
-    }
-
-    #[inline(always)]
-    fn contains_key_in_place<Q>(&self, key: &Q) -> bool
-    where
-        Q: Hash + Equivalent<K> + ?Sized,
-    {
-        self.find_location(key).is_some()
-    }
-
-    fn contains_key_by_call<Q>(&self, key: &Q) -> bool
-    where
-        Q: Hash + Equivalent<K> + ?Sized,
-    {
-        self.contains_key_in_place(key)
-    }
-
-    /// Removes `key`, returning its value.
-    #[inline(always)]
-    pub fn remove<Q>(&mut self, key: &Q) -> Option<V>
-    where
-        Q: Hash + Equivalent<K> + ?Sized,
-    {
-        if P::LOOKUP_IN_CALLER {
-            self.remove_in_place(key)
-        } else {
-            self.remove_by_call(key)
-        }
-    }
-
-    #[inline(always)]
-    fn remove_in_place<Q>(&mut self, key: &Q) -> Option<V>
-    where
-        Q: Hash + Equivalent<K> + ?Sized,
-    {
-        let hash = self.table.hash(key);
-        self.table.take_value(key, hash)
-    }
-
-    fn remove_by_call<Q>(&mut self, key: &Q) -> Option<V>
-    where
-        Q: Hash + Equivalent<K> + ?Sized,
-    {
-        self.remove_in_place(key)
-    }
-
-    /// Removes `key`, returning the stored `(key, value)` pair.
-    #[inline(always)]
-    pub fn remove_entry<Q>(&mut self, key: &Q) -> Option<(K, V)>
-    where
-        Q: Hash + Equivalent<K> + ?Sized,
-    {
-        if P::LOOKUP_IN_CALLER {
-            self.remove_entry_in_place(key)
-        } else {
-            self.remove_entry_by_call(key)
-        }
-    }
-
-    #[inline(always)]
-    fn remove_entry_in_place<Q>(&mut self, key: &Q) -> Option<(K, V)>
-    where
-        Q: Hash + Equivalent<K> + ?Sized,
-    {
-        let hash = self.table.hash(key);
-        self.table.take(key, hash)
-    }
-
-    fn remove_entry_by_call<Q>(&mut self, key: &Q) -> Option<(K, V)>
-    where
-        Q: Hash + Equivalent<K> + ?Sized,
-    {
-        self.remove_entry_in_place(key)
     }
 
     /// Find `key`, then remove its entry only if `confirm` returns `true`;
