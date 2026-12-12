@@ -568,15 +568,6 @@ where
         unsafe { &mut *self.table.slot_ptr(loc) }
     }
 
-    #[inline(always)]
-    fn lookup_entry<Q>(&self, key: &Q) -> Option<&SlotEntry<K, V>>
-    where
-        Q: Hash + Equivalent<K> + ?Sized,
-    {
-        let hash = self.table.hash(key);
-        self.table.find_entry(key, hash)
-    }
-
     /// Inserts `key`/`value`. Returns the previous value for `key`, if any.
     // Forced inline: the caller hashes the key, so a loop of inserts builds
     // the hasher's constants once.
@@ -601,7 +592,8 @@ where
         pub fn get_key_value<Q>(&self, key: &Q) -> Option<(&K, &V)>
             => get_key_value_in_place, get_key_value_by_call
         {
-            let entry = self.lookup_entry(key)?;
+            let hash = self.table.hash(key);
+            let entry = self.table.find_entry(key, hash)?;
             Some((&entry.key, &entry.value))
         }
 
