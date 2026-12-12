@@ -666,7 +666,14 @@ where
                 &mut cloned.levels[settled].counters_mut().len,
             );
         }
-        cloned.copy_membership_from(self);
+        // SAFETY: each region was laid out for its own table's arena.
+        unsafe {
+            cloned.membership.copy_from::<TailWord>(
+                &mut cloned.arena,
+                self.membership,
+                &self.arena,
+            );
+        };
         cloned
     }
 }

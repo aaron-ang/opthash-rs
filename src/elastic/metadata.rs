@@ -303,18 +303,6 @@ where
         self.rearm_deletes();
     }
 
-    pub(super) fn copy_membership_from(&mut self, source: &Self) {
-        // SAFETY: each region was laid out for its own table's arena, so the two
-        // never overlap; clones share geometry, so word counts match.
-        unsafe {
-            self.membership.copy_from::<TailWord>(
-                self.arena.as_ptr(),
-                source.membership,
-                source.arena.as_ptr(),
-            );
-        };
-    }
-
     /// Re-records the metadata tail from the live entries, dropping the bits
     /// departed keys left. A refresh [`membership::hash_live_keys`] cannot
     /// finish leaves the filter as it was, still owed to the next settling

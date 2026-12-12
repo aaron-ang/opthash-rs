@@ -663,13 +663,12 @@ where
         cloned.set_exceptional_placement(self.exceptional_placement);
         cloned.prf = self.prf;
         // Slots are copied rather than reinserted, so the filter comes with them.
-        // SAFETY: each region belongs to its own table's arena; the source has
-        // the same shape, so equal word counts; distinct arenas never overlap.
+        // SAFETY: each region was laid out for its own table's arena.
         unsafe {
             cloned.membership.region.copy_from::<FilterUnit>(
-                cloned.arena.as_ptr(),
+                &mut cloned.arena,
                 self.membership.region,
-                self.arena.as_ptr(),
+                &self.arena,
             );
         };
         cloned
