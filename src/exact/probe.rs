@@ -389,10 +389,14 @@ impl PreparedElasticProbe {
 /// is the origin plus its own multiple of the stride, whose top bits take
 /// every bit of the origin.
 ///
-/// The stride is the origin's low half, which the top bits that pick a
-/// level-zero slot do not reach for any level of at most `2^32` slots. Two
-/// keys with the same origin share every probe; that takes a collision of
-/// the fold.
+/// The stride is the origin with its low bit set, so origins `2m` and
+/// `2m + 1` share it. Their words then differ by one at every index, which
+/// changes a slot only through a carry across the bits below it, so the two
+/// keys share every probe in every level. A pair of keys gives such origins
+/// when their folds differ by the inverse of the fold multiplier, as likely
+/// as any other one fold difference: about `2^-63` for two independent keys.
+/// Two keys with the same origin share every probe too; that takes a
+/// collision of the fold.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ElasticProbeSequence {
     /// Word at sequence index zero, the key's level-zero first probe.
