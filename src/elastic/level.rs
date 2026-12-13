@@ -42,7 +42,7 @@ pub(crate) struct Level<T> {
     pub(super) half_reserve: u32,
     /// [`probe::elastic_level_run`] of this level, beside the fields a
     /// vacancy search reads with it.
-    pub(super) sequence_run: (u32, u32),
+    pub(super) sequence_run: (u64, u64),
 }
 
 /// What a settled insert's search reads of a level besides its pointers and
@@ -176,7 +176,7 @@ impl<T> Level<T> {
             // At most the capacity, which fits.
             #[allow(clippy::cast_possible_truncation)]
             half_reserve: reserve_fraction.floor_half_reserved(cap_u32 as usize) as u32,
-            sequence_run: probe::elastic_level_run(level),
+            sequence_run: probe::elastic_level_run(level, index_shift),
         }
     }
 

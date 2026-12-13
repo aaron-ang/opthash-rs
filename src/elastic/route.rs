@@ -9,7 +9,6 @@ use crate::exact::probe::{self, CounterPrf, PreparedElasticProbe};
 
 use super::ElasticTable;
 use super::level::MAX_LEVELS;
-use super::placement::ELASTIC_PROBE_BUDGET_C;
 
 /// Fixed construction seed shared by placement, lookup, and membership.
 /// Zero keeps the routing signature the key's hash itself; the probe words
@@ -38,11 +37,6 @@ pub(super) const QUERY_PROBE_LIMIT: u64 = {
 };
 
 const _: () = assert!(u32::BITS as u64 <= probe::ELASTIC_LEVEL_LIMIT);
-const _: () = assert!(QUERY_PROBE_LIMIT <= probe::ELASTIC_LOGICAL_LIMIT);
-const _: () = {
-    let max_case1_logical_probes = ELASTIC_PROBE_BUDGET_C as u64 * (u32::BITS as u64 - 1).pow(2);
-    assert!(max_case1_logical_probes <= probe::ELASTIC_LOGICAL_LIMIT);
-};
 
 #[derive(Clone, Copy)]
 pub(super) struct PreparedElasticRoute {
@@ -134,8 +128,7 @@ where
         logical_index: u64,
     ) -> Option<usize> {
         let region = self.levels.get(level)?;
-        let sequence_index =
-            probe::elastic_sequence_index(u32::try_from(level).ok()?, logical_index);
+        let sequence_index = probe::elastic_run_index(region.sequence_run, logical_index);
         let word = probe.sequence(self.fold_multiplier).word(sequence_index);
         Some(probe::shifted_elastic_index(word, region.index_shift()))
     }

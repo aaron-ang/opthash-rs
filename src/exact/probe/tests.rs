@@ -41,33 +41,6 @@ fn edge_frees(level: usize) -> [usize; 8] {
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "exhaustive integer packing is covered by native debug and release tests"
-)]
-fn elastic_counter_pack_is_injective_and_checked() {
-    let mut expected = 0_u32;
-    for level in 0..ELASTIC_LEVEL_LIMIT {
-        for logical_probe in 0..ELASTIC_LOGICAL_LIMIT {
-            for rejection in 0..ELASTIC_REJECTION_LIMIT {
-                let counter = try_pack_elastic_counter(level, logical_probe, rejection).unwrap();
-                assert_eq!(counter, expected);
-                assert_eq!(
-                    elastic_counter_level(counter),
-                    u32::try_from(level).unwrap()
-                );
-                expected += 1;
-            }
-        }
-    }
-    assert_eq!(expected, 1 << 21);
-
-    assert!(try_pack_elastic_counter(ELASTIC_LEVEL_LIMIT, 0, 0).is_none());
-    assert!(try_pack_elastic_counter(0, ELASTIC_LOGICAL_LIMIT, 0).is_none());
-    assert!(try_pack_elastic_counter(0, 0, ELASTIC_REJECTION_LIMIT).is_none());
-}
-
-#[test]
-#[cfg_attr(
-    miri,
     ignore = "exhaustive integer parity is covered by native debug and release tests"
 )]
 fn bounded_elastic_phi_matches_checked_encoder_for_every_hot_coordinate() {
@@ -115,18 +88,23 @@ fn bounded_elastic_phi_rejects_zero_and_unrepresentable_coordinates() {
     assert_eq!(elastic_phi_bounded(1, u64::from(u16::MAX) + 1), None);
 }
 
+/// Level sizes the Elastic word tests sample: the smallest level, a few in
+/// between, and the largest.
+const ELASTIC_SLOT_COUNTS: [usize; 5] = [2, 16, 1 << 10, 1 << 20, 1 << 31];
+
 #[test]
 fn prepared_elastic_probe_is_bit_identical_to_the_full_counter_prf() {
     let oracle = CounterPrf::new(FIXED_SEED);
     for key in SAMPLE_KEYS {
         let prepared = oracle.prepare_elastic(key);
         for level in [0, 1, 17, ELASTIC_LEVEL_LIMIT - 1] {
-            let domain = ProbeDomain::ElasticOrdinary { level };
-            for logical_probe in [0, 1, 383, ELASTIC_LOGICAL_LIMIT - 1] {
-                for rejection in [0, 1, 7, ELASTIC_REJECTION_LIMIT - 1] {
+            for slots in ELASTIC_SLOT_COUNTS {
+                let domain = ProbeDomain::ElasticOrdinary { level, slots };
+                let last = slots as u64 - 1;
+                for logical_probe in [0, 1, 383, last, last + 1, u64::MAX] {
                     assert_eq!(
-                        prepared.word(0, domain, logical_probe, rejection),
-                        oracle.word(key, domain, logical_probe, rejection)
+                        prepared.word(0, domain, logical_probe, 0),
+                        oracle.word(key, domain, logical_probe, 0)
                     );
                 }
             }
@@ -140,14 +118,14 @@ fn prepared_power_of_two_reduction_is_bit_identical_to_generic_reduction() {
     for key in SAMPLE_KEYS {
         let prepared = oracle.prepare_elastic(key);
         for level in [0, 1, 17, ELASTIC_LEVEL_LIMIT - 1] {
-            let domain = ProbeDomain::ElasticOrdinary { level };
-            for logical_probe in [0, 1, 383, 4_095] {
-                let word = prepared.word(0, domain, logical_probe, 0);
-                for upper in [2, 4, 16, 1 << 20, 1 << 31] {
-                    let shift = elastic_index_shift(upper).unwrap();
+            for slots in ELASTIC_SLOT_COUNTS {
+                let domain = ProbeDomain::ElasticOrdinary { level, slots };
+                let shift = elastic_index_shift(slots).unwrap();
+                for logical_probe in [0, 1, 383, 4_095] {
+                    let word = prepared.word(0, domain, logical_probe, 0);
                     assert_eq!(
                         Ok(shifted_elastic_index(word, shift)),
-                        unbiased_probe_index(&oracle, key, domain, logical_probe, upper, 1)
+                        unbiased_probe_index(&oracle, key, domain, logical_probe, slots, 1)
                             .map(|probe| probe.index)
                     );
                 }
@@ -157,23 +135,60 @@ fn prepared_power_of_two_reduction_is_bit_identical_to_generic_reduction() {
 }
 
 #[test]
-fn elastic_level_runs_never_share_or_wrap_a_sequence_index() {
-    let last_probe = ELASTIC_LOGICAL_LIMIT - 1;
-    let levels = u32::try_from(ELASTIC_LEVEL_LIMIT).unwrap();
-    assert_eq!(elastic_level_run(0).0, 0);
-    let mut steps = alloc::collections::BTreeSet::new();
-    for level in 0..levels {
-        let (first, step) = elastic_level_run(level as usize);
-        // The level sits in the bits no step reaches, so two levels' runs
-        // are disjoint, and a positive step keeps one level's probes apart.
-        assert_eq!(first % levels, level);
-        assert_eq!(step % levels, 0);
-        assert_eq!((step / levels) % 2, 1);
-        assert!(steps.insert(step), "two levels share a step");
-        assert!(u32::try_from(u64::from(first) + last_probe * u64::from(step)).is_ok());
-        for logical in [0, 1, 2, 63, 64, 4_095, 4_096, last_probe] {
-            let index = elastic_sequence_index(level, logical);
-            assert_eq!(elastic_sequence_coordinates(index), (level, logical));
+fn elastic_level_runs_step_by_an_odd_number_of_slots() {
+    assert_eq!(elastic_level_run(0, 63).0, 0);
+    let mut units = alloc::collections::BTreeSet::new();
+    for level in 0..ELASTIC_LEVEL_COUNT {
+        let (first, unit) = elastic_level_run(level, 0);
+        assert_eq!(unit % 2, 1);
+        assert!(units.insert(unit), "two levels share a unit");
+        for slots in ELASTIC_SLOT_COUNTS {
+            let shift = elastic_index_shift(slots).unwrap();
+            assert_eq!(elastic_level_run(level, shift), (first, unit << shift));
+            assert_eq!(elastic_run_index(elastic_level_run(level, shift), 0), first);
+        }
+    }
+}
+
+/// The slots of a key's first `slots` probes of `level`, in probe order.
+fn level_probe_slots(oracle: CounterPrf, key: u64, level: u64, slots: usize) -> Vec<usize> {
+    let prepared = oracle.prepare_elastic(key);
+    let domain = ProbeDomain::ElasticOrdinary { level, slots };
+    let shift = elastic_index_shift(slots).unwrap();
+    (0..slots as u64)
+        .map(|logical| shifted_elastic_index(prepared.word(0, domain, logical, 0), shift))
+        .collect()
+}
+
+#[test]
+fn elastic_level_probes_are_a_permutation_of_the_level() {
+    let oracle = CounterPrf::new(FIXED_SEED);
+    let slot_counts: &[usize] = if cfg!(miri) {
+        &[2, 16]
+    } else {
+        &[2, 16, 1 << 10, 1 << 14]
+    };
+    for key in [
+        0,
+        1,
+        u64::MAX,
+        SAMPLE_KEY,
+        ELASTIC_FOLD_MULTIPLIER ^ FIXED_SEED,
+    ] {
+        for level in 0..ELASTIC_LEVEL_LIMIT {
+            for &slots in slot_counts {
+                let probed = level_probe_slots(oracle, key, level, slots);
+                let mut seen = alloc::vec![false; slots];
+                for &slot in &probed {
+                    assert!(!seen[slot], "key {key:#x} level {level} slots {slots}");
+                    seen[slot] = true;
+                }
+                // The sequence wraps after one pass.
+                let domain = ProbeDomain::ElasticOrdinary { level, slots };
+                let shift = elastic_index_shift(slots).unwrap();
+                let wrapped = oracle.word(key, domain, slots as u64, 0);
+                assert_eq!(shifted_elastic_index(wrapped, shift), probed[0]);
+            }
         }
     }
 }
@@ -185,45 +200,23 @@ fn elastic_level_words_step_through_the_levels_sequence_indices() {
         let sequence = oracle
             .prepare_elastic(key)
             .sequence(ELASTIC_FOLD_MULTIPLIER);
-        for level in 0..u32::try_from(ELASTIC_LEVEL_LIMIT).unwrap() {
-            let (mut word, step) = sequence.run_words(elastic_level_run(level as usize));
-            for logical in 0..512 {
-                assert_eq!(
-                    word,
-                    sequence.word(elastic_sequence_index(level, logical)),
-                    "key {key:#x} level {level} probe {logical}"
-                );
-                assert_eq!(
-                    word,
-                    oracle.specified_word(key, u64::from(level), logical, 0)
-                );
-                word = word.wrapping_add(step);
+        for level in 0..ELASTIC_LEVEL_COUNT {
+            for slots in ELASTIC_SLOT_COUNTS {
+                let run = elastic_level_run(level, elastic_index_shift(slots).unwrap());
+                let (mut word, step) = sequence.run_words(run);
+                for logical in 0..512 {
+                    assert_eq!(
+                        word,
+                        sequence.word(elastic_run_index(run, logical)),
+                        "key {key:#x} level {level} probe {logical}"
+                    );
+                    assert_eq!(
+                        word,
+                        oracle.specified_word(key, level as u64, slots, logical)
+                    );
+                    word = word.wrapping_add(step);
+                }
             }
-        }
-    }
-}
-
-/// Distinct slots among a key's first 64 probes of a level of 1024 slots.
-fn distinct_slots(oracle: CounterPrf, key: u64, level: u64) -> usize {
-    let prepared = oracle.prepare_elastic(key);
-    let domain = ProbeDomain::ElasticOrdinary { level };
-    (0..64)
-        .map(|logical| prepared.word(0, domain, logical, 0) >> (u64::BITS - 10))
-        .collect::<alloc::collections::BTreeSet<_>>()
-        .len()
-}
-
-#[test]
-fn all_zero_and_all_one_signatures_probe_many_slots() {
-    // The construction's seed leaves the signature equal to the hash, which
-    // an identity hasher makes the key.
-    let oracle = CounterPrf::new(0);
-    for key in [0, u64::MAX] {
-        for level in 0..ELASTIC_LEVEL_LIMIT {
-            assert!(
-                distinct_slots(oracle, key, level) >= 48,
-                "key {key:#x} level {level}"
-            );
         }
     }
 }
@@ -231,46 +224,21 @@ fn all_zero_and_all_one_signatures_probe_many_slots() {
 #[test]
 fn elastic_counter_permutation_has_fixed_golden_vectors() {
     let oracle = CounterPrf::new(FIXED_SEED);
-    let cases = [
-        (0, 0, 0, 0, 0x0000_0000, 0x03dc_8f3b_0012_13da),
-        (1, 31, 8_191, 7, 0x001f_ffff, 0x077e_7748_26d1_cae4),
-        (u64::MAX, 17, 383, 7, 0x0011_0bff, 0xd466_8029_2118_daf5),
-        (
-            0xd1b5_4a32_d192_ed03,
-            7,
-            7_687,
-            0,
-            0x0007_f038,
-            0xe8be_5676_db52_3aea,
-        ),
-        (
-            0xd1b5_4a32_d192_ed03,
-            0,
-            1,
-            0,
-            0x0000_0008,
-            0xf8b9_ef2e_58a2_6c67,
-        ),
-        (
-            0xd1b5_4a32_d192_ed03,
-            1,
-            0,
-            0,
-            0x0001_0000,
-            0xf987_7ac4_310b_9b4c,
-        ),
+    let cases: [(u64, u64, usize, u64, u64); 6] = [
+        (0, 0, 2, 0, 0x03dc_8f3b_0012_13da),
+        (1, 31, 1 << 31, (1 << 31) - 1, 0xc104_6758_70b5_850c),
+        (u64::MAX, 17, 1 << 10, 383, 0x9235_fd37_724d_22df),
+        (SAMPLE_KEY, 7, 1 << 20, 7_687, 0x4055_f431_134c_7b92),
+        (SAMPLE_KEY, 0, 1 << 15, 1, 0xd001_15e5_7bc1_6cc7),
+        (SAMPLE_KEY, 1, 16, 0, 0x1b24_e524_1a24_39a7),
     ];
-    for (key, level, logical_probe, rejection, counter, word) in cases {
-        assert_eq!(
-            try_pack_elastic_counter(level, logical_probe, rejection),
-            Some(counter)
-        );
-        let domain = ProbeDomain::ElasticOrdinary { level };
-        assert_eq!(oracle.word(key, domain, logical_probe, rejection), word);
+    for (key, level, slots, logical_probe, word) in cases {
+        let domain = ProbeDomain::ElasticOrdinary { level, slots };
+        assert_eq!(oracle.word(key, domain, logical_probe, 0), word);
         assert_eq!(
             oracle
                 .prepare_elastic(key)
-                .word(key, domain, logical_probe, rejection),
+                .word(key, domain, logical_probe, 0),
             word
         );
     }
@@ -331,37 +299,49 @@ fn assert_awkward_ranges_have_no_large_skew(sample: impl Fn(u64, usize) -> usize
 #[test]
 #[cfg_attr(miri, ignore)]
 fn elastic_fixed_seed_distribution_smoke() {
-    const STEP_BITS: u32 = ELASTIC_LEVEL_COUNT.trailing_zeros();
-    const FREE_LOW_BITS: u32 = u32::BITS - STEP_BITS - 1;
-    const LOW_HALF: u64 = u32::MAX as u64;
+    const SLOT_BITS: u32 = 20;
+    const SLOTS: usize = 1 << SLOT_BITS;
+    const BELOW_SLOT: u64 = (1 << (u64::BITS - SLOT_BITS)) - 1;
     let oracle = CounterPrf::new(FIXED_SEED);
-    let word = |key, level| oracle.word(key, ProbeDomain::ElasticOrdinary { level }, 3, 0);
-    // Consecutive probes of a level are an odd multiple of the level count
-    // apart in the sequence and the stride is odd, so their words share the
-    // bits under the level count's and differ in the next one. A slot index
-    // is drawn from the top of the word; the high half is what must differ.
-    // The low half enters the product of a level that reduces by multiply,
-    // so its bits above those the step fixes are held to the same.
-    let mut cross_probe_equal_bits = 0_u64;
-    let mut cross_probe_equal_low_bits = 0_u64;
+    let word = |key, level| {
+        oracle.word(
+            key,
+            ProbeDomain::ElasticOrdinary {
+                level,
+                slots: SLOTS,
+            },
+            3,
+            0,
+        )
+    };
+    // Consecutive probes of a level are a whole odd number of slots apart:
+    // the bits under the slot index agree, and the slot step is odd. Its
+    // other bits are the stride's, which must be balanced.
+    let mut step_one_counts = [0_u64; SLOT_BITS as usize];
     assert_fixed_seed_word_distribution(word, |key| {
-        let next_probe = oracle.word(key, ProbeDomain::ElasticOrdinary { level: 7 }, 4, 0);
-        let differing = word(key, 7) ^ next_probe;
-        cross_probe_equal_bits += u64::from((!differing >> u32::BITS).count_ones());
-        let low = differing & LOW_HALF;
-        assert_eq!(low & ((2 << STEP_BITS) - 1), 1 << STEP_BITS, "key={key}");
-        let equal_low = (!low & LOW_HALF) >> (STEP_BITS + 1);
-        cross_probe_equal_low_bits += u64::from(equal_low.count_ones());
+        let next_probe = oracle.word(
+            key,
+            ProbeDomain::ElasticOrdinary {
+                level: 7,
+                slots: SLOTS,
+            },
+            4,
+            0,
+        );
+        let distance = next_probe.wrapping_sub(word(key, 7));
+        assert_eq!(distance & BELOW_SLOT, 0, "key={key}");
+        let slot_step = distance >> (u64::BITS - SLOT_BITS);
+        assert_eq!(slot_step & 1, 1, "key={key}");
+        for (bit, count) in step_one_counts.iter_mut().enumerate() {
+            *count += (slot_step >> bit) & 1;
+        }
     });
-    assert!(
-        (DISTRIBUTION_SAMPLES * 15..=DISTRIBUTION_SAMPLES * 17).contains(&cross_probe_equal_bits)
-    );
-    let even = DISTRIBUTION_SAMPLES * u64::from(FREE_LOW_BITS) / 2;
-    assert!(
-        (even - DISTRIBUTION_SAMPLES..=even + DISTRIBUTION_SAMPLES)
-            .contains(&cross_probe_equal_low_bits),
-        "{cross_probe_equal_low_bits}"
-    );
+    for &count in &step_one_counts[1..] {
+        assert!(
+            (DISTRIBUTION_SAMPLES * 48 / 100..=DISTRIBUTION_SAMPLES * 52 / 100).contains(&count),
+            "{count}"
+        );
+    }
 }
 
 #[test]
@@ -386,7 +366,10 @@ fn fast_funnel_counter_pack_is_injective_and_checked() {
     );
     assert!(try_pack_funnel_counter(ProbeDomain::FunnelSpecialPrimary, 256, 0).is_none());
     assert!(try_pack_funnel_counter(ProbeDomain::FunnelSpecialPrimary, 0, 256).is_none());
-    assert!(try_pack_funnel_counter(ProbeDomain::ElasticOrdinary { level: 0 }, 0, 0).is_none());
+    assert!(
+        try_pack_funnel_counter(ProbeDomain::ElasticOrdinary { level: 0, slots: 2 }, 0, 0)
+            .is_none()
+    );
 }
 
 #[test]

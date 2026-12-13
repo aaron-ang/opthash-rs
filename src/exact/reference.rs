@@ -343,6 +343,7 @@ impl<O: ProbeOracle> ScalarElastic<O> {
             identity,
             ProbeDomain::ElasticOrdinary {
                 level: level as u64,
+                slots: self.levels[level],
             },
             logical_index,
             self.levels[level],

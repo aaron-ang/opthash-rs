@@ -6,9 +6,10 @@
 /// implementation from reusing one counter stream for separate choices.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum ProbeDomain {
-    /// An ordinary Elastic level, by zero-based index; dev-only scalar oracle.
+    /// An ordinary Elastic level of `slots` slots, by zero-based index;
+    /// dev-only scalar oracle.
     #[cfg(test)]
-    ElasticOrdinary { level: u64 },
+    ElasticOrdinary { level: u64, slots: usize },
     /// An ordinary Funnel level, by zero-based index.
     FunnelOrdinary { level: u64 },
     /// The primary choice in Funnel's special array.
@@ -110,65 +111,29 @@ pub(crate) const WYHASH_DEFAULT_SECRET: [u64; 4] = [
 const INITIAL_LANE: u64 = 0x9e37_79b9_7f4a_7c15;
 const KEY_LANE: u64 = WYHASH_DEFAULT_SECRET[0];
 const DOMAIN_KIND_LANE: u64 = WYHASH_DEFAULT_SECRET[1];
-#[cfg(test)]
-const ELASTIC_LEVEL_SHIFT: u32 = 16;
-const ELASTIC_LOGICAL_SHIFT: u32 = 3;
-#[cfg(test)]
-const ELASTIC_REJECTION_MASK: u32 = (1 << ELASTIC_LOGICAL_SHIFT) - 1;
 /// Odd multiplier that folds an Elastic signature into its probe origin.
 pub(crate) const ELASTIC_FOLD_MULTIPLIER: u64 = WYHASH_DEFAULT_SECRET[2] | 1;
 const ELASTIC_LEVEL_COUNT: usize = 1 << 5;
 pub(crate) const ELASTIC_LEVEL_LIMIT: u64 = ELASTIC_LEVEL_COUNT as u64;
-pub(crate) const ELASTIC_LOGICAL_LIMIT: u64 = 1 << 13;
-/// Low bits of a sequence index, which hold its level.
-const ELASTIC_RUN_LEVEL_BITS: u32 = ELASTIC_LEVEL_COUNT.trailing_zeros();
-const ELASTIC_RUN_LEVEL_MASK: u32 = (1 << ELASTIC_RUN_LEVEL_BITS) - 1;
-/// A first index stays in the lower half of `u32`.
-const ELASTIC_RUN_FIRST_MASK: u32 = u32::MAX >> 1;
-/// A step's odd factor is narrow enough that the last logical probe of a
-/// run adds less than the other half.
-const ELASTIC_RUN_UNIT_MASK: u32 =
-    (1 << (u32::BITS - 1 - ELASTIC_LOGICAL_LIMIT.trailing_zeros() - ELASTIC_RUN_LEVEL_BITS)) - 1;
-/// `(first index, step)` of each level's run of sequence indices; see
-/// [`elastic_level_run`].
-///
-/// A first index carries its level in the low bits and a step is a multiple
-/// of the level count, so the step never touches those bits: no two
-/// `(level, probe)` pairs share an index. The remaining bits come from the
-/// level's mixed word, which gives every level its own step and its own
-/// offset along the sequence. Level zero starts at index zero, so its first
-/// probe is the origin.
-///
-/// Both are narrow enough that a run never wraps `u32`, so a level's words
-/// are themselves an arithmetic progression: consecutive probes differ by
-/// the sequence's stride times the level's step.
-#[allow(clippy::cast_possible_truncation)]
-const ELASTIC_LEVEL_RUNS: [(u32, u32); ELASTIC_LEVEL_COUNT] = {
-    let mut runs = [(0, 0); ELASTIC_LEVEL_COUNT];
+/// `(first index, odd unit)` of each level's run of sequence indices; see
+/// [`elastic_level_run`]. Both come from the level's own mixed words, so
+/// every level starts at its own offset along the sequence and steps
+/// through it by its own multiple of the stride. Level zero starts at index
+/// zero, so its first probe is the origin.
+const ELASTIC_LEVEL_SEEDS: [(u64, u64); ELASTIC_LEVEL_COUNT] = {
+    let mut seeds = [(0, 0); ELASTIC_LEVEL_COUNT];
     let mut level = 0;
-    while level < runs.len() {
+    while level < seeds.len() {
         let mixed = mix64(level as u64 ^ INITIAL_LANE);
-        let first = if level == 0 {
-            0
-        } else {
-            (mixed as u32 & ELASTIC_RUN_FIRST_MASK & !ELASTIC_RUN_LEVEL_MASK) | level as u32
-        };
-        let odd_units = ((mixed >> u32::BITS) as u32 & ELASTIC_RUN_UNIT_MASK) | 1;
-        runs[level] = (first, odd_units << ELASTIC_RUN_LEVEL_BITS);
+        let first = if level == 0 { 0 } else { mixed };
+        seeds[level] = (first, mix64(mixed ^ KEY_LANE) | 1);
         level += 1;
     }
-    runs
+    seeds
 };
-const _: () = assert!(
-    ELASTIC_RUN_FIRST_MASK as u64
-        + (ELASTIC_LOGICAL_LIMIT - 1) * ((ELASTIC_RUN_UNIT_MASK as u64) << ELASTIC_RUN_LEVEL_BITS)
-        <= u32::MAX as u64
-);
-const ELASTIC_REJECTION_LIMIT: u32 = 1 << ELASTIC_LOGICAL_SHIFT;
-/// Random words both backends spend per rejection-sampled probe before the
+/// Random words a rejection-sampled probe spends before the
 /// deterministic fallback.
 pub(crate) const RANGE_WORD_CAP: u32 = 8;
-const _: () = assert!(RANGE_WORD_CAP <= ELASTIC_REJECTION_LIMIT);
 const FUNNEL_LEVEL_LIMIT: u64 = 1 << 46;
 const FUNNEL_LOGICAL_LIMIT: u64 = 1 << 8;
 const FUNNEL_REJECTION_LIMIT: u32 = 1 << 8;
@@ -264,14 +229,18 @@ impl ProbeOracle for CounterPrf {
         logical_probe_index: u64,
         rejection_index: u32,
     ) -> u64 {
-        let ProbeDomain::ElasticOrdinary { level } = domain else {
+        let ProbeDomain::ElasticOrdinary { level, slots } = domain else {
             panic!("Elastic counter permutation used with a different domain");
         };
         assert!(
-            try_pack_elastic_counter(level, logical_probe_index, rejection_index).is_some(),
-            "Elastic counter tuple exceeds its checked library encoding"
+            level < ELASTIC_LEVEL_LIMIT,
+            "Elastic level past the level count"
         );
-        self.specified_word(key_hash, level, logical_probe_index, rejection_index)
+        assert_eq!(
+            rejection_index, 0,
+            "an Elastic level is a power of two, whose reduction never rejects"
+        );
+        self.specified_word(key_hash, level, slots, logical_probe_index)
     }
 }
 
@@ -280,41 +249,36 @@ impl ProbeOracle for CounterPrf {
 /// words, which the tests hold against it.
 #[cfg(test)]
 impl CounterPrf {
-    fn specified_word(
+    pub(crate) fn specified_word(
         self,
         key_hash: u64,
         level: u64,
+        slots: usize,
         logical_probe_index: u64,
-        rejection_index: u32,
     ) -> u64 {
         const WORD: u128 = 1 << u64::BITS;
+        let mix = |mut mixed: u64| {
+            mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            mixed ^ (mixed >> 31)
+        };
+        assert!(
+            slots.is_power_of_two() && slots > 1,
+            "Elastic levels are powers of two of at least two"
+        );
         let multiplier = WYHASH_DEFAULT_SECRET[2] | 1;
         let signature = u128::from(key_hash ^ self.seed ^ multiplier);
         let product = signature * u128::from(multiplier);
         let origin = (((product % WORD) ^ (product / WORD)) * u128::from(multiplier)) % WORD;
-        let half = 1_u128 << u32::BITS;
-        let stride = (((origin % half) * half) + origin / half) | 1;
-        let mut mixed = level ^ 0x9e37_79b9_7f4a_7c15;
-        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        mixed ^= mixed >> 31;
-        let mixed = u128::from(mixed);
-        let first_index = if level == 0 {
-            0
-        } else {
-            (mixed % (half / 2)) / 32 * 32 + u128::from(level)
-        };
-        let step = ((mixed / half) % 8_192) / 2 * 64 + 32;
-        let sequence_index = first_index + u128::from(logical_probe_index) * step;
-        let first =
-            u64::try_from((origin + sequence_index * stride) % WORD).expect("reduced to one word");
-        if rejection_index == 0 {
-            return first;
-        }
-        let mut mixed = first ^ u64::from(rejection_index);
-        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        mixed ^ (mixed >> 31)
+        let stride = origin | 1;
+        let mixed = mix(level ^ 0x9e37_79b9_7f4a_7c15);
+        let first_index = if level == 0 { 0 } else { u128::from(mixed) };
+        let unit = u128::from(mix(mixed ^ WYHASH_DEFAULT_SECRET[0]) | 1);
+        // One probe moves the word by `unit * stride` whole slots of the
+        // level, a slot being `WORD / slots` words.
+        let step = unit * (WORD / slots as u128) % WORD;
+        let sequence_index = (first_index + u128::from(logical_probe_index) * step) % WORD;
+        u64::try_from((origin + sequence_index * stride) % WORD).expect("reduced to one word")
     }
 }
 
@@ -352,12 +316,15 @@ impl ProbeOracle for PreparedElasticProbe {
         logical_probe_index: u64,
         rejection_index: u32,
     ) -> u64 {
-        let ProbeDomain::ElasticOrdinary { level } = domain else {
+        let ProbeDomain::ElasticOrdinary { level, slots } = domain else {
             panic!("prepared Elastic probe used with a different domain");
         };
-        let counter = try_pack_elastic_counter(level, logical_probe_index, rejection_index)
-            .expect("Elastic counter tuple exceeds its checked library encoding");
-        self.word_from_packed(counter)
+        assert_eq!(rejection_index, 0, "an Elastic level never rejects a word");
+        let index_shift =
+            elastic_index_shift(slots).expect("Elastic levels are powers of two of at least two");
+        let run = elastic_level_run(usize::try_from(level).expect("level fits"), index_shift);
+        self.sequence(ELASTIC_FOLD_MULTIPLIER)
+            .word(elastic_run_index(run, logical_probe_index))
     }
 }
 
@@ -392,27 +359,7 @@ impl PreparedElasticProbe {
         let origin = folded.wrapping_mul(fold_multiplier);
         ElasticProbeSequence {
             origin,
-            stride: origin.rotate_left(u32::BITS) | 1,
-        }
-    }
-
-    /// Word `rejection_index` of the logical probe `counter` packs. Retries
-    /// past the first word remix it with their index.
-    #[cfg(test)]
-    #[allow(clippy::cast_lossless)]
-    #[inline]
-    const fn word_from_packed(self, counter: u32) -> u64 {
-        let first = self
-            .sequence(ELASTIC_FOLD_MULTIPLIER)
-            .word(elastic_sequence_index(
-                elastic_counter_level(counter),
-                elastic_counter_logical(counter),
-            ));
-        let rejection_index = counter & ELASTIC_REJECTION_MASK;
-        if rejection_index == 0 {
-            first
-        } else {
-            mix64(first ^ rejection_index as u64)
+            stride: origin | 1,
         }
     }
 }
@@ -421,57 +368,54 @@ impl PreparedElasticProbe {
 /// `origin + index * stride`, which every level reads at its own run of
 /// indices ([`elastic_level_run`]).
 ///
+/// A level of `2^k` slots reads the top `k` bits of a word, and its run
+/// steps by an odd multiple of `2^(64 - k)`. One probe therefore adds the
+/// same odd number of slots modulo `2^k`, with no carry from the bits below
+/// the slot, so a level's probes are a permutation of its slots: the first
+/// `2^k` visit every slot once.
+///
 /// The origin and stride are all a key contributes, so its probe words are
 /// related in two ways the paper's independent draws are not.
 ///
-/// Within a level, consecutive probes differ by one word distance, the
-/// stride times the level's step. A key for which a small multiple of that
-/// distance is close to a whole number of turns of the level revisits slots
-/// it has already probed, and so sees fewer distinct slots than independent
-/// draws would.
+/// Within a level, the probes after the first are fixed by the first and
+/// the level's slot step, the low `k` bits of the stride times the level's
+/// unit. Keys with the same slot step walk one cycle of the level's slots
+/// from different starts, so two of them whose starts lie close along that
+/// cycle share most of their probes.
 ///
-/// Across levels, every level's words come from the same two values. Each
-/// level multiplies the stride by its own step, so a key that revisits slots
-/// in one level is not bound to in the next. The exception is a stride so
-/// small that no step carries it out of one slot: an origin whose low half
-/// is zero and whose high half is small stays in slot zero of every level
-/// the stride cannot cross. The signature equal to the fold multiplier is
-/// the one such key an identity hasher reaches directly; its origin is zero
-/// and its stride one. Two keys with the same origin share every probe;
-/// that takes a collision of the fold.
+/// Across levels, every level's slot step comes from the low bits of the
+/// one stride, so keys with the same step in one level have the same step
+/// in every smaller level. Their first probes differ: a level's first word
+/// is the origin plus its own multiple of the stride, whose top bits take
+/// every bit of the origin.
+///
+/// The stride is the origin's low half, which the top bits that pick a
+/// level-zero slot do not reach for any level of at most `2^32` slots. Two
+/// keys with the same origin share every probe; that takes a collision of
+/// the fold.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ElasticProbeSequence {
     /// Word at sequence index zero, the key's level-zero first probe.
     origin: u64,
-    /// Odd distance between the words of consecutive indices. Its high half
-    /// is the origin's low half, which the top bits that pick a level-zero
-    /// slot do not reach.
+    /// Odd distance between the words of consecutive indices: the origin
+    /// with its low bit set.
     stride: u64,
 }
 
 impl ElasticProbeSequence {
-    /// First random word of the probe at `sequence_index`
-    /// ([`elastic_sequence_index`]).
-    #[allow(clippy::cast_lossless)]
+    /// The probe word at `sequence_index` ([`elastic_run_index`]).
     #[inline]
-    pub(crate) const fn word(self, sequence_index: u32) -> u64 {
-        self.word_at(sequence_index as u64)
-    }
-
-    /// [`Self::word`] for a sequence index already as wide as the word.
-    #[inline]
-    pub(crate) const fn word_at(self, sequence_index: u64) -> u64 {
+    pub(crate) const fn word(self, sequence_index: u64) -> u64 {
         self.origin
             .wrapping_add(sequence_index.wrapping_mul(self.stride))
     }
 
-    /// First random word of the first logical probe of the level whose
-    /// [`elastic_level_run`] is `run`, and the distance from each of that
-    /// level's probes to its next.
-    #[allow(clippy::cast_lossless)]
+    /// The word of the first probe of the level whose [`elastic_level_run`]
+    /// is `run`, and the distance from each of that level's probes to its
+    /// next.
     #[inline]
-    pub(crate) const fn run_words(self, (first, step): (u32, u32)) -> (u64, u64) {
-        (self.word(first), (step as u64).wrapping_mul(self.stride))
+    pub(crate) const fn run_words(self, (first, step): (u64, u64)) -> (u64, u64) {
+        (self.word(first), step.wrapping_mul(self.stride))
     }
 }
 
@@ -553,74 +497,24 @@ impl PreparedFastFunnelDomainProbe {
     }
 }
 
-/// Packs one production Elastic request into a collision-free narrow counter.
-///
-/// Bits 16..=20 hold the level, bits 3..=15 the logical probe, and bits
-/// 0..=2 the exact-reduction retry. Unsupported tuples fail instead of
-/// truncating.
-#[cfg(test)]
-#[allow(clippy::cast_possible_truncation)]
-pub(crate) const fn try_pack_elastic_counter(
-    level: u64,
-    logical_probe_index: u64,
-    rejection_index: u32,
-) -> Option<u32> {
-    if level >= ELASTIC_LEVEL_LIMIT
-        || logical_probe_index >= ELASTIC_LOGICAL_LIMIT
-        || rejection_index >= ELASTIC_REJECTION_LIMIT
-    {
-        return None;
-    }
-    Some(elastic_counter_base(level as u32, logical_probe_index) | rejection_index)
-}
-
-#[cfg(test)]
+/// `(first index, step)` of the run of sequence indices of `level`, whose
+/// [`elastic_index_shift`] is `index_shift`: logical probe `j` of the level
+/// reads the key's sequence at `first + j * step`, modulo `2^64`. The step
+/// is the level's odd unit times `2^index_shift`, one slot's worth of
+/// words, so the level's probes are a permutation of its slots
+/// ([`ElasticProbeSequence`]).
 #[inline]
-#[allow(clippy::cast_possible_truncation)]
-pub(crate) const fn elastic_counter_base(level: u32, logical_probe_index: u64) -> u32 {
-    debug_assert!((level as u64) < ELASTIC_LEVEL_LIMIT);
-    debug_assert!(logical_probe_index < ELASTIC_LOGICAL_LIMIT);
-    (level << ELASTIC_LEVEL_SHIFT) | ((logical_probe_index as u32) << ELASTIC_LOGICAL_SHIFT)
+pub(crate) const fn elastic_level_run(level: usize, index_shift: u32) -> (u64, u64) {
+    debug_assert!(index_shift < u64::BITS);
+    let (first, unit) = ELASTIC_LEVEL_SEEDS[level % ELASTIC_LEVEL_COUNT];
+    (first, unit << index_shift)
 }
 
-/// Logical probe index a packed counter holds.
-#[cfg(test)]
+/// Position of logical probe `logical_probe_index` in a key's probe
+/// sequence, for the level whose [`elastic_level_run`] is `run`.
 #[inline]
-const fn elastic_counter_logical(counter: u32) -> u64 {
-    ((counter & ((1 << ELASTIC_LEVEL_SHIFT) - 1)) >> ELASTIC_LOGICAL_SHIFT) as u64
-}
-
-/// `(first index, step)` of `level`'s run of sequence indices: logical probe
-/// `j` of the level reads the key's sequence at `first + j * step`, which
-/// stays inside `u32`.
-#[inline]
-pub(crate) const fn elastic_level_run(level: usize) -> (u32, u32) {
-    ELASTIC_LEVEL_RUNS[level % ELASTIC_LEVEL_COUNT]
-}
-
-/// Position of logical probe `logical_probe_index` of `level` in a key's
-/// probe sequence.
-#[allow(clippy::cast_possible_truncation)]
-#[inline]
-pub(crate) const fn elastic_sequence_index(level: u32, logical_probe_index: u64) -> u32 {
-    debug_assert!((level as u64) < ELASTIC_LEVEL_LIMIT);
-    debug_assert!(logical_probe_index < ELASTIC_LOGICAL_LIMIT);
-    let (first, step) = elastic_level_run(level as usize);
-    first + logical_probe_index as u32 * step
-}
-
-/// `(level, logical probe)` of the probe at `sequence_index`.
-pub(crate) const fn elastic_sequence_coordinates(sequence_index: u32) -> (u32, u64) {
-    let level = sequence_index & ELASTIC_RUN_LEVEL_MASK;
-    let (first, step) = elastic_level_run(level as usize);
-    (level, ((sequence_index - first) / step) as u64)
-}
-
-#[cfg(test)]
-#[allow(clippy::cast_possible_truncation)]
-#[inline]
-const fn elastic_counter_level(counter: u32) -> u32 {
-    (counter >> ELASTIC_LEVEL_SHIFT) & (ELASTIC_LEVEL_LIMIT as u32 - 1)
+pub(crate) const fn elastic_run_index((first, step): (u64, u64), logical_probe_index: u64) -> u64 {
+    first.wrapping_add(logical_probe_index.wrapping_mul(step))
 }
 
 /// Packs one Funnel request into a collision-free library counter.

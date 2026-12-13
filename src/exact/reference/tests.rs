@@ -30,7 +30,7 @@ impl ProbeOracle for ElasticCycleOracle {
         logical_probe_index: u64,
         _rejection_index: u32,
     ) -> u64 {
-        let ProbeDomain::ElasticOrdinary { level } = domain else {
+        let ProbeDomain::ElasticOrdinary { level, .. } = domain else {
             panic!("unexpected Funnel domain")
         };
         let level = usize::try_from(level).expect("test level must fit usize");

@@ -28,20 +28,23 @@ pub(super) struct PhiRoute {
     /// The level's bit of a closed-level set, so a step tests and closes the
     /// level with it as is.
     level_bit: u64,
-    /// [`probe::elastic_sequence_index`] of the probe, as wide as the
+    /// [`probe::elastic_run_index`] of the probe, as wide as the
     /// multiply that takes it.
     sequence_index: u64,
-    /// The index shift in the low byte and the level in the next. The shift
-    /// is below the word width, so the word itself is the shift amount.
+    /// The index shift in the low byte, the level in the next and the
+    /// logical probe above them. The shift is below the word width, so the
+    /// word's low six bits are the shift amount.
     reduction: u64,
     control: *const u8,
 }
 
 const LEVEL_BIT: u32 = u8::BITS;
+const LOGICAL_BIT: u32 = 2 * u8::BITS;
 
-const fn reduction(level: u8, index_shift: u8) -> u64 {
+const fn reduction(level: u8, index_shift: u8, logical_probe_index: u64) -> u64 {
     assert!(level <= SENTINEL_LEVEL && (index_shift as u32) < u64::BITS);
-    index_shift as u64 | (level as u64) << LEVEL_BIT
+    assert!(logical_probe_index <= u32::MAX as u64);
+    index_shift as u64 | (level as u64) << LEVEL_BIT | logical_probe_index << LOGICAL_BIT
 }
 
 impl PhiRoute {
@@ -52,11 +55,8 @@ impl PhiRoute {
         let level = u8::try_from(level).expect("Elastic level count fits u8");
         Self {
             level_bit: 1 << level_bit(level),
-            sequence_index: u64::from(probe::elastic_sequence_index(
-                u32::from(level),
-                logical_probe_index,
-            )),
-            reduction: reduction(level, index_shift),
+            sequence_index: probe::elastic_run_index(region.sequence_run, logical_probe_index),
+            reduction: reduction(level, index_shift, logical_probe_index),
             control,
         }
     }
@@ -111,16 +111,19 @@ impl PhiRoute {
         (self.reduction >> LEVEL_BIT) as u8
     }
 
-    /// Shift that reduces a probe word to a slot of the route's level. Only
-    /// its low six bits are the shift: a caller shifts by it with a wrapping
-    /// shift, which reads no others.
+    /// Logical probe of its level the route stands for.
+    fn logical_probe(&self) -> u64 {
+        self.reduction >> LOGICAL_BIT
+    }
+
+    /// Shift that reduces a probe word to a slot of the route's level.
     #[cfg(test)]
     #[allow(clippy::cast_possible_truncation)]
     pub(super) fn index_shift(&self) -> u32 {
-        self.reduction as u32
+        u32::from(self.reduction as u8)
     }
 
-    /// The route's [`probe::elastic_sequence_index`].
+    /// The route's [`probe::elastic_run_index`].
     #[cfg(test)]
     pub(super) fn sequence_index(&self) -> u64 {
         self.sequence_index
@@ -133,9 +136,8 @@ impl PhiRoute {
     }
 
     /// `(level, logical probe)` the route stands for.
-    #[allow(clippy::cast_possible_truncation)]
     pub(super) fn coordinates(&self) -> (u32, u64) {
-        probe::elastic_sequence_coordinates(self.sequence_index as u32)
+        (u32::from(self.level()), self.logical_probe())
     }
 
     /// Query position of the route.
@@ -233,7 +235,7 @@ impl RouteStep {
         closed_levels | self.level_bit
     }
 
-    /// The route's [`probe::elastic_sequence_index`].
+    /// The route's [`probe::elastic_run_index`].
     #[inline]
     pub(super) fn sequence_index(self) -> u64 {
         self.sequence_index
@@ -260,7 +262,7 @@ const fn level_bit(level: u8) -> u8 {
 const SENTINEL: PhiRoute = PhiRoute {
     level_bit: SENTINEL_BIT,
     sequence_index: 0,
-    reduction: reduction(SENTINEL_LEVEL, SENTINEL_LEVEL),
+    reduction: reduction(SENTINEL_LEVEL, SENTINEL_LEVEL, 0),
     control: SENTINEL_CONTROL.as_ptr(),
 };
 const _: () = assert!(SENTINEL_BIT == 1 << level_bit(SENTINEL_LEVEL));
@@ -1285,7 +1287,7 @@ impl ProbeSchedule {
         book.levels == levels.len()
             && self.slots().len() == slot_count(book.levels)
             && slot(0) == PhiRoute::direct(levels)
-            && self.direct_reach().0 == slot(0).index_shift()
+            && u64::from(self.direct_reach().0) == slot(0).reduction & u64::from(u32::MAX)
             && self.direct_reach().1 == slot(0).control()
             && self.direct_reach().2
                 == levels

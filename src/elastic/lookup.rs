@@ -152,7 +152,7 @@ where
                 let route = $route;
                 // SAFETY: both cursors step within the schedule through its sentinel.
                 let (index_shift, level_control) = unsafe { PhiRoute::reach(route) };
-                let slot = probe::masked_shift_elastic_index(sequence.word_at($index), index_shift);
+                let slot = probe::masked_shift_elastic_index(sequence.word($index), index_shift);
                 // SAFETY: the shifted index maps into the route's control bytes.
                 let control = unsafe { *level_control.add(slot) };
                 if control == key_fingerprint {

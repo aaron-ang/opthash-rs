@@ -1582,7 +1582,10 @@ fn vacancy_search_agrees_with_the_routed_probes() {
 fn assert_cached_state_matches<S>(table: &ElasticTable<u64, u64, S>) {
     for (index, level) in table.levels.iter().enumerate() {
         assert_eq!(level.summary_bit(), 2 << metadata::summary_level(index));
-        assert_eq!(level.sequence_run, probe::elastic_level_run(index));
+        assert_eq!(
+            level.sequence_run,
+            probe::elastic_level_run(index, level.index_shift())
+        );
         assert_eq!(
             level.half_reserve as usize,
             table.reserve_fraction.floor_half_reserved(level.capacity())
@@ -3652,7 +3655,7 @@ fn a_recovery_rebuild_tries_every_target_before_placing_off_the_probes() {
     let spread_hash = |id: u64| splitmix_mix(id.wrapping_add(SHARED));
     let shared = |id: u64| HashedKey { hash: SHARED, id };
     let mut map: ElasticHashMap<HashedKey, u64, _> =
-        ElasticHashMap::with_capacity_and_hasher(256, IdentityBuildHasher);
+        ElasticHashMap::with_capacity_and_hasher(2_048, IdentityBuildHasher);
     let slots = map.table().total_slots;
     // A rebuild moves the keys of their own probes.
     for id in 0..SPREAD {
@@ -3724,7 +3727,7 @@ fn a_removal_finds_a_key_placed_off_its_probes() {
         id,
     };
     let mut map: ElasticHashMap<HashedKey, u64, _> =
-        ElasticHashMap::with_capacity_and_hasher(256, IdentityBuildHasher);
+        ElasticHashMap::with_capacity_and_hasher(2_048, IdentityBuildHasher);
     let keys = map.capacity() as u64;
     // One hash for every key: its probes run out of slots before the
     // table's budget does, and the rest are placed off them.
