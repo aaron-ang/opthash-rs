@@ -3,8 +3,10 @@
 use core::mem;
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 use super::level::Level;
+use crate::error::TryReserveError;
 
 /// Schedule paper batches and allocation-epoch boundaries.
 ///
@@ -52,6 +54,21 @@ const _: () = assert!(
         && mem::offset_of!(BatchScheduler, deletes_left) == size_of::<usize>()
 );
 
+/// [`BatchScheduler::batch_ends`] of `batch_plan`'s quotas, or `Err` where
+/// the allocator gives no room for them.
+pub(super) fn try_batch_ends(batch_plan: &[usize]) -> Result<Box<[usize]>, TryReserveError> {
+    let mut batch_ends = Vec::new();
+    batch_ends
+        .try_reserve_exact(batch_plan.len())
+        .map_err(|_| TryReserveError::AllocError)?;
+    let mut total = 0_usize;
+    batch_ends.extend(batch_plan.iter().map(|&quota| {
+        total = total.saturating_add(quota);
+        total
+    }));
+    Ok(batch_ends.into_boxed_slice())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BatchTarget {
     Bootstrap,
@@ -59,15 +76,12 @@ pub(super) enum BatchTarget {
 }
 
 impl BatchScheduler {
-    pub(crate) fn new(batch_plan: &[usize], settled_limit: usize, delete_budget: usize) -> Self {
-        let mut total = 0_usize;
-        let batch_ends = batch_plan
-            .iter()
-            .map(|&quota| {
-                total = total.saturating_add(quota);
-                total
-            })
-            .collect::<Box<[usize]>>();
+    /// The scheduler of the batches whose ends [`try_batch_ends`] gave.
+    pub(crate) fn new(
+        batch_ends: Box<[usize]>,
+        settled_limit: usize,
+        delete_budget: usize,
+    ) -> Self {
         let mut scheduler = Self {
             batch_ends,
             current_batch_index: 0,

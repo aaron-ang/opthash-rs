@@ -3550,7 +3550,7 @@ fn reusing_a_tombstone_under_the_threshold_keeps_the_batch() {
 /// Past the last batch's end the last batch stays the active one.
 #[test]
 fn a_live_count_at_or_past_the_last_batch_end_stays_in_the_last_batch() {
-    let mut scheduler = BatchScheduler::new(&[4, 6, 2], 0, 0);
+    let mut scheduler = BatchScheduler::new(scheduler::try_batch_ends(&[4, 6, 2]).unwrap(), 0, 0);
     assert_eq!(scheduler.target(3), BatchTarget::Bootstrap);
     assert_eq!(scheduler.target(11), BatchTarget::LevelPair(1));
     for len in [12, 13, usize::MAX] {

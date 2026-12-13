@@ -667,6 +667,12 @@ where
         &generation.levels
     }
 
+    /// The placements raised the levels' scheduled probes; the schedule
+    /// takes them all at once.
+    fn try_complete(&mut self) -> Result<(), TryReserveError> {
+        self.probe_schedule.try_rebuild(&self.levels)
+    }
+
     fn release(&self, generation: ElasticGeneration<K, V>) {
         generation.arena.deallocate(&self.alloc);
     }

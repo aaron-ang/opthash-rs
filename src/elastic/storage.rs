@@ -16,7 +16,7 @@ use super::level::{Level, LevelSlice};
 use super::live_count::Uncounted;
 use super::metadata::{MetadataPlace, TailWord};
 use super::schedule::{ProbeSchedule, ProbeScheduleRoom};
-use super::scheduler::BatchScheduler;
+use super::scheduler::{self, BatchScheduler};
 use super::settled;
 
 /// `(slot pointer, location)` yielded by the scan cursor: the pointer is read
@@ -108,6 +108,7 @@ impl<K, V> ElasticGeneration<K, V> {
             LevelSlice::from(Box::<[Level<SlotEntry<K, V>>]>::default()),
             MembershipRegion::EMPTY,
             ProbeScheduleRoom::for_levels(0),
+            Box::default(),
             &ElasticGeometry::EMPTY,
         )
     }
@@ -119,6 +120,8 @@ impl<K, V> ElasticGeneration<K, V> {
         alloc: &A,
     ) -> Result<Self, TryReserveError> {
         let schedule_room = ProbeScheduleRoom::try_for_levels(geometry.level_capacities.len())?;
+        let batch_ends = scheduler::try_batch_ends(&geometry.batch_plan)?;
+        // The arena last: nothing frees it on an early return.
         let (arena, levels, membership) =
             geometry::try_alloc_elastic_arena(&geometry.level_capacities, reserve_fraction, alloc)?;
         Ok(Self::assemble(
@@ -126,6 +129,7 @@ impl<K, V> ElasticGeneration<K, V> {
             levels,
             membership,
             schedule_room,
+            batch_ends,
             geometry,
         ))
     }
@@ -136,6 +140,7 @@ impl<K, V> ElasticGeneration<K, V> {
         levels: LevelSlice<K, V>,
         membership: MembershipRegion,
         schedule_room: ProbeScheduleRoom,
+        batch_ends: Box<[usize]>,
         geometry: &ElasticGeometry,
     ) -> Self {
         let settled_limit = settled::settled_limit(
@@ -152,7 +157,7 @@ impl<K, V> ElasticGeneration<K, V> {
             total_slots: geometry.total_slots,
             max_insertions: geometry.max_insertions,
             scheduler: BatchScheduler::new(
-                &geometry.batch_plan,
+                batch_ends,
                 settled_limit,
                 membership::refresh_deletes(geometry.max_insertions),
             ),

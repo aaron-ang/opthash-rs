@@ -114,18 +114,15 @@ where
 
     /// Moves every entry into fresh levels for `geometry`. Each key is hashed
     /// in place before its entry is copied, and the old levels are freed only
-    /// after the last copy, so `Err` or a panicking hasher leaves the table
-    /// intact.
+    /// after the last copy and the schedule's routes are allocated, so `Err`
+    /// or a panicking hasher leaves the table intact.
     pub(super) fn try_resize_to(
         &mut self,
         geometry: &ElasticGeometry,
         transition: EpochTransition,
     ) -> Result<(), TryReserveError> {
         let generation = ElasticGeneration::try_for(geometry, self.reserve_fraction, &self.alloc)?;
-        rebuild::rebuild(self, generation);
-        // The placements raised the levels' scheduled probes; the schedule
-        // takes them all at once.
-        self.probe_schedule.rebuild(&self.levels);
+        rebuild::rebuild(self, generation)?;
         self.epoch.start(transition);
         Ok(())
     }

@@ -3,6 +3,7 @@
 //! first few levels for a lookup with only that level or set left to visit.
 
 use alloc::vec::Vec;
+use core::convert::Infallible;
 use core::mem::{ManuallyDrop, MaybeUninit};
 use core::ptr::{self, NonNull};
 
@@ -819,9 +820,33 @@ impl ProbeSchedule {
     /// `levels`, the slice the schedule was built for, as its routes, in
     /// storage it reuses where that has room.
     pub(super) fn rebuild<T>(&mut self, levels: &[Level<T>]) {
+        let Ok(()) = self.write_routes(levels, |slots, len| {
+            slots.reserve(len);
+            Ok::<(), Infallible>(())
+        });
+    }
+
+    /// [`Self::rebuild`] that returns `Err` where it would take more storage
+    /// than the allocator gives. The schedule then holds no usable routes
+    /// and must be dropped or rebuilt.
+    pub(super) fn try_rebuild<T>(&mut self, levels: &[Level<T>]) -> Result<(), TryReserveError> {
+        self.write_routes(levels, |slots, len| {
+            slots
+                .try_reserve(len)
+                .map_err(|_| TryReserveError::AllocError)
+        })
+    }
+
+    /// [`Self::rebuild`] with the slots, emptied, grown by `reserve` to the
+    /// routes' length before any is written.
+    fn write_routes<T, E>(
+        &mut self,
+        levels: &[Level<T>],
+        reserve: impl FnOnce(&mut Vec<MaybeUninit<PhiRoute>>, usize) -> Result<(), E>,
+    ) -> Result<(), E> {
         if self.book.levels == 0 {
             // No route to write, and the book and slots are shared.
-            return;
+            return Ok(());
         }
         assert_eq!(levels.len(), self.book.levels);
         // Each level offers its next probe's position, `u128::MAX` once it
@@ -852,6 +877,7 @@ impl ProbeSchedule {
         let named = named_levels(levels.len());
         let layout = Layout::new(levels.len(), &routes, has_group_runs(levels.len(), after));
         self.slots.clear();
+        reserve(&mut self.slots, layout.last + 1)?;
         self.slots
             .resize(layout.last + 1, MaybeUninit::new(SENTINEL));
         let direct = PhiRoute::direct(levels);
@@ -889,6 +915,7 @@ impl ProbeSchedule {
         book.layout = layout;
         self.direct_reduction = speculating(direct.reduction, after);
         self.fill_starts();
+        Ok(())
     }
 
     /// Points every walk start at a slot the walk may step on from: the
