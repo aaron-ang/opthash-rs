@@ -1805,8 +1805,6 @@ fn clone_carries_the_schedule_onto_its_own_levels() {
         assert!(copy.probe_schedule.addresses(&copy.levels));
         assert!(!copy.probe_schedule.addresses(&source.levels));
         // The copy's walks start where the source's do.
-        assert!(source.probe_schedule.has_group_runs());
-        assert!(copy.probe_schedule.has_group_runs());
         assert_eq!(
             copy.probe_schedule.speculates(),
             source.probe_schedule.speculates()
@@ -2735,20 +2733,12 @@ fn every_walk_start_leads_to_the_routes_its_summary_leaves_open() {
     for slots in [16, 64, 1_024, 1 << 15] {
         let mut table = table_with_slots(slots, IdentityBuildHasher);
         let level_count = table.levels.len();
-        let named = table.probe_schedule.named_levels();
         let profiles: [fn(usize, u32) -> u32; 4] = [
             |level, probes| if level == 0 { probes } else { 0 },
-            |level, probes| {
-                if level < schedule::GROUPED_LEVELS {
-                    probes
-                } else {
-                    0
-                }
-            },
+            |level, probes| if level < 3 { probes } else { 0 },
             |_, probes| probes,
             |level, probes| probes >> level.min(31),
         ];
-        let mut grouped_walks = 0;
         for profile in profiles {
             for probes in [0, 1, 2, 8, 64, 1_024] {
                 schedule_probes(&mut table, |level| profile(level, probes));
@@ -2765,8 +2755,8 @@ fn every_walk_start_leads_to_the_routes_its_summary_leaves_open() {
                             .eq(schedule.routes().iter().filter(open)),
                         "{slots} slots, {probes} probes, summary {summary:#010b}"
                     );
-                    // A walk that starts at a level's run, or at a group's,
-                    // steps over no route its summary closes.
+                    // A walk that starts at a level's run steps over no
+                    // route its summary closes, and leaves one level open.
                     let stored = summary & !NO_LEVELS_OCCUPIED == 0
                         && (level_count..ROUTE_SUMMARY_LEVELS)
                             .all(|level| summary & (2 << level) != 0);
@@ -2776,13 +2766,11 @@ fn every_walk_start_leads_to_the_routes_its_summary_leaves_open() {
                         let open_levels = (0..level_count)
                             .filter(|&level| closed & (2 << level) == 0)
                             .count();
-                        grouped_walks += u32::from(open_levels > 1);
+                        assert!(open_levels <= 1, "{slots} slots, summary {summary:#010b}");
                     }
                 }
             }
         }
-        // Only a table with levels past the named ones has group runs.
-        assert_eq!(grouped_walks != 0, named < level_count, "{slots} slots");
     }
 }
 
@@ -2821,17 +2809,22 @@ fn run_walk_steps_over_its_level_routes_and_stops_at_a_sentinel() {
     for level in 0..ROUTE_SUMMARY_LEVELS - 1 {
         assert_ne!(walk(NO_LEVELS_OCCUPIED & !(2 << level), Some(level)), 0);
     }
-    // Two open levels are no level's run, and here a group's: the walk
-    // steps over the routes of the two and no other.
+    // Two open levels are no level's run: the walk steps on from the direct
+    // route, and the routes it leaves open are those of the two.
     let pair = NO_LEVELS_OCCUPIED & !0b110;
     assert!(
         schedule
             .walk_start(pair)
             .run()
-            .is_err_and(|start| start != schedule.direct())
+            .is_err_and(|start| start == schedule.direct())
     );
+    let closed = schedule::closed_levels(pair);
     assert_eq!(
-        schedule.walk_routes(pair),
+        schedule
+            .walk_routes(pair)
+            .into_iter()
+            .filter(|route| !route.as_step().is_closed(closed))
+            .collect::<Vec<_>>(),
         schedule
             .routes()
             .iter()
@@ -2880,15 +2873,11 @@ fn walks_speculate_on_level_zero_until_a_deeper_level_is_scheduled() {
 }
 
 /// A copy keeps its source's choice not to speculate where the source
-/// holds a deeper level but no group's run, which a table whose levels
-/// are all named has.
+/// holds a deeper level, in a table whose levels are all named.
 #[test]
-fn clone_of_a_deep_schedule_without_group_runs_does_not_speculate() {
+fn clone_of_a_deep_schedule_does_not_speculate() {
     let mut table = table_with_slots(64, IdentityBuildHasher);
-    schedule_probes(&mut table, |level| {
-        u32::from(level <= schedule::GROUPED_LEVELS)
-    });
-    assert!(!table.probe_schedule.has_group_runs());
+    schedule_probes(&mut table, |level| u32::from(level <= 2));
     assert!(!table.probe_schedule.speculates());
     let copy = table.clone_table();
     assert!(!copy.probe_schedule.speculates());
@@ -2909,9 +2898,9 @@ fn assert_twin_lookups_agree(
     direct: &ComparesCountedMap,
     model: &alloc::collections::BTreeMap<u64, u64>,
     universe: u64,
-) -> (u64, u64, u64) {
+) -> (u64, u64) {
     let (started, direct) = (started.table(), direct.table());
-    let (mut from_runs, mut from_groups, mut from_direct) = (0, 0, 0);
+    let (mut from_runs, mut from_direct) = (0, 0);
     for key in 0..universe {
         let counted = ComparesCounted::new(key, &started.hash_builder);
         let hash = started.hash_builder.hash_one(counted);
@@ -2930,11 +2919,13 @@ fn assert_twin_lookups_agree(
         assert!(direct.probe_schedule.walk_start(summary).run().is_err());
         match started.probe_schedule.walk_start(summary).run() {
             Ok(_) => from_runs += 1,
-            Err(start) if start == started.probe_schedule.direct() => from_direct += 1,
-            Err(_) => from_groups += 1,
+            Err(start) => {
+                assert_eq!(start, started.probe_schedule.direct());
+                from_direct += 1;
+            }
         }
     }
-    (from_runs, from_groups, from_direct)
+    (from_runs, from_direct)
 }
 
 /// Twin maps take the same inserts and removals, with an ordered map as the
@@ -2958,7 +2949,7 @@ fn walks_from_their_starts_probe_what_walks_from_the_direct_route_do() {
         let mut model = alloc::collections::BTreeMap::new();
         let universe = started.capacity() as u64;
 
-        let (mut from_runs, mut from_groups, mut from_direct) = (0_u64, 0_u64, 0_u64);
+        let (mut from_runs, mut from_direct) = (0_u64, 0_u64);
         let mut tombstones = 0_u64;
         for (step, key, insert) in churn(universe, universe * 2) {
             let counted = ComparesCounted::new(key, started.hasher());
@@ -2989,25 +2980,16 @@ fn walks_from_their_starts_probe_what_walks_from_the_direct_route_do() {
             let levels = &started.table().levels;
             tombstones += u64::from(levels.iter().any(|level| level.tombstones() != 0));
             if (step + 1) % universe == 0 {
-                let (runs, groups, direct) =
-                    assert_twin_lookups_agree(&started, &direct, &model, universe);
+                let (runs, direct) = assert_twin_lookups_agree(&started, &direct, &model, universe);
                 from_runs += runs;
-                from_groups += groups;
                 from_direct += direct;
             }
         }
         assert_eq!(started.capacity() as u64, universe);
         assert!(tombstones > universe, "{capacity}");
         assert!(
-            from_runs > universe && from_groups + from_direct > universe / 8,
-            "{capacity}: {from_runs} walks from runs, {from_groups} from groups, {from_direct} from \
-             the direct route"
-        );
-        // Only a table with levels past the named ones has groups.
-        assert_eq!(
-            from_groups != 0,
-            started.table().probe_schedule.has_group_runs(),
-            "{capacity}: {from_groups} walks from groups"
+            from_runs > universe && from_direct > universe / 8,
+            "{capacity}: {from_runs} walks from runs, {from_direct} from the direct route"
         );
 
         // Then past the capacity, into a grown table.

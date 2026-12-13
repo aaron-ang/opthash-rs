@@ -1,6 +1,6 @@
 //! The lookup schedule: one route per `(level, probe)` pair a lookup may
-//! visit, in query-position order, plus a run per level and per set of the
-//! first few levels for a lookup with only that level or set left to visit.
+//! visit, in query-position order, plus a run per level for a lookup with
+//! only that level left to visit.
 
 use alloc::vec::Vec;
 use core::convert::Infallible;
@@ -148,9 +148,9 @@ const _: () = assert!(
         && core::mem::offset_of!(PhiRoute, sequence_index) == size_of::<u64>()
 );
 
-/// Where a walk steps on from: the slot ahead of routes of several levels
-/// (the direct route or a group's run lead), or the lead of one level's run
-/// for a walk with that level alone, or none, to visit.
+/// Where a walk steps on from: the direct route, ahead of routes of several
+/// levels, or the lead of one level's run for a walk with that level alone,
+/// or none, to visit.
 ///
 /// It addresses the word the step reads in the next route: the first word,
 /// or, for a level's run lead, the sequence index, which no route's own
@@ -365,7 +365,6 @@ const LEVEL_ZERO_ALONE: SummaryBin = NO_LEVELS_OCCUPIED & !(1 << level_bit(0));
 /// and one, so until a deeper level holds an entry that is the commonest
 /// summary; after, summaries spread and a branch on one would mispredict.
 const SPECULATED_LEVELS: usize = 2;
-const _: () = assert!(SPECULATED_LEVELS < GROUPED_LEVELS);
 
 /// A value no summary takes as a signed byte.
 const NO_SPECULATION: i64 = i8::MAX as i64 + 1;
@@ -394,16 +393,13 @@ struct ScheduleBook {
 }
 
 /// Where a schedule's runs lie: after the routes in query-position order
-/// and their sentinel, each named level's run, then each group's where the
-/// schedule has groups' runs. Each run is the slot ahead of it, its lead,
-/// then its routes; the slot after them is the next run's lead, or the
+/// and their sentinel, each named level's run. Each run is the slot ahead
+/// of it, its lead, then its routes; the slot after them is the next run's lead, or the
 /// last slot, and holds a sentinel.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Layout {
     /// The lead of each named level's run.
     run_leads: [usize; MAX_LEVELS],
-    /// The lead of each group's run, in a schedule that has them.
-    group_leads: Option<[usize; GROUPS]>,
     /// The last slot, a sentinel.
     last: usize,
 }
@@ -413,33 +409,20 @@ impl Layout {
     /// the sentinel, and the last slot.
     const EMPTY: Self = Self {
         run_leads: [0; MAX_LEVELS],
-        group_leads: None,
         last: FIXED_ROUTES - 1,
     };
 
     /// The layout of the schedule of `levels` levels that holds `routes[i]`
-    /// routes of level `i`, with groups' runs where `grouped`.
-    fn new(levels: usize, routes: &[usize; MAX_LEVELS], grouped: bool) -> Self {
+    /// routes of level `i`.
+    fn new(levels: usize, routes: &[usize; MAX_LEVELS]) -> Self {
         let mut lead = routes.iter().sum::<usize>() + 1;
         let mut run_leads = [0; MAX_LEVELS];
         for (level, run_lead) in run_leads.iter_mut().enumerate().take(named_levels(levels)) {
             *run_lead = lead;
             lead += routes[level] + 1;
         }
-        let group_leads = grouped.then(|| {
-            core::array::from_fn(|group| {
-                let group_lead = lead;
-                lead += (0..GROUPED_LEVELS)
-                    .filter(|&level| in_group(group, level))
-                    .map(|level| routes[level])
-                    .sum::<usize>()
-                    + 1;
-                group_lead
-            })
-        });
         Self {
             run_leads,
-            group_leads,
             last: lead,
         }
     }
@@ -508,61 +491,6 @@ const fn named_levels(levels: usize) -> usize {
     named
 }
 
-/// Levels whose routes the schedule also holds together: one run per set of
-/// two or more of them, a group, for the summary that leaves that set open.
-pub(super) const GROUPED_LEVELS: usize = 3;
-const GROUPS: usize = (1 << GROUPED_LEVELS) - 1 - GROUPED_LEVELS;
-
-/// Each group's levels, bit `i` for level `i`, in the order the groups'
-/// runs lie in the schedule.
-const GROUP_LEVELS: [u8; GROUPS] = [0b111, 0b110, 0b101, 0b011];
-
-const _: () = {
-    let mut group = 0;
-    while group < GROUPS {
-        let levels = GROUP_LEVELS[group];
-        assert!(levels.count_ones() >= 2 && levels >> GROUPED_LEVELS == 0);
-        let mut other = 0;
-        while other < group {
-            assert!(GROUP_LEVELS[other] != levels);
-            other += 1;
-        }
-        group += 1;
-    }
-    assert!(GROUPED_LEVELS <= named_levels(MAX_LEVELS) && GROUPS <= u8::BITS as usize);
-    assert!(GROUP_LEVELS[0].count_ones() as usize == GROUPED_LEVELS);
-};
-
-/// Whether `level` is one of `group`'s.
-const fn in_group(group: usize, level: usize) -> bool {
-    level < GROUPED_LEVELS && GROUP_LEVELS[group] >> level & 1 != 0
-}
-
-/// Whether a schedule of `levels` levels that holds routes of the first
-/// `after` gives its groups runs. A table whose levels are all named has
-/// none, and a walk of a group's levels has no route to skip until every
-/// grouped level holds routes.
-const fn has_group_runs(levels: usize, after: usize) -> bool {
-    let named = named_levels(levels);
-    named != levels && named >= GROUPED_LEVELS && after >= GROUPED_LEVELS
-}
-
-/// The summary that leaves `group`'s levels open and no other.
-const fn group_summary(group: usize) -> SummaryBin {
-    let mut summary = NO_LEVELS_OCCUPIED;
-    let mut level = 0;
-    while level < GROUPED_LEVELS {
-        if in_group(group, level) {
-            #[allow(clippy::cast_possible_truncation)]
-            {
-                summary &= !(1 << level_bit(level as u8));
-            }
-        }
-        level += 1;
-    }
-    summary
-}
-
 /// The summary that leaves `level` alone open in a table of `levels`
 /// levels, if one does: a level past the summary's width shares its bit
 /// with every other such level.
@@ -581,8 +509,7 @@ const fn lone_level_summary(levels: usize, level: usize) -> Option<SummaryBin> {
 /// by a sentinel route so a walk needs no end test: the sentinel's level is
 /// open in every walk and its probe reads an `EMPTY` control byte, which is
 /// where a walk stops. Each named level's routes are held again in probe
-/// order as a run closed by its own sentinel, and each group's in
-/// query-position order likewise ([`Layout`]).
+/// order as a run closed by its own sentinel ([`Layout`]).
 ///
 /// The routes are each level's first [`Level::scheduled_probes`] probes,
 /// less level zero's first, which is the direct route. Every route
@@ -875,7 +802,7 @@ impl ProbeSchedule {
             .rposition(|region| region.scheduled_probes != 0)
             .map_or(0, |level| level + 1);
         let named = named_levels(levels.len());
-        let layout = Layout::new(levels.len(), &routes, has_group_runs(levels.len(), after));
+        let layout = Layout::new(levels.len(), &routes);
         self.slots.clear();
         reserve(&mut self.slots, layout.last + 1)?;
         self.slots
@@ -883,7 +810,6 @@ impl ProbeSchedule {
         let direct = PhiRoute::direct(levels);
         self.slots[0].write(direct);
         let mut run_next = layout.run_leads.map(|lead| lead + 1);
-        let mut group_next = layout.group_leads.map(|leads| leads.map(|lead| lead + 1));
         for index in 0..total {
             let (level, _) = offers[..levels.len()]
                 .iter()
@@ -903,12 +829,6 @@ impl ProbeSchedule {
                 self.slots[run_next[level]].write(route);
                 run_next[level] += 1;
             }
-            for (group, next) in group_next.iter_mut().flatten().enumerate() {
-                if in_group(group, level) {
-                    self.slots[*next].write(route);
-                    *next += 1;
-                }
-            }
         }
         let book = &mut *self.book;
         book.routes = total;
@@ -919,7 +839,7 @@ impl ProbeSchedule {
     }
 
     /// Points every walk start at a slot the walk may step on from: the
-    /// lead of the run of the one level or group its summary leaves open,
+    /// lead of the run of the one level its summary leaves open,
     /// the slot ahead of the last (a sentinel) where it leaves none, and the
     /// direct route otherwise. Each probes what a walk from the direct route
     /// would, less the steps it skips over closed levels.
@@ -935,9 +855,6 @@ impl ProbeSchedule {
             if let Some(summary) = lone_level_summary(book.levels, level) {
                 book.starts[start_entry(summary)] = WalkStart::at_run(slot(lead));
             }
-        }
-        for (group, &lead) in layout.group_leads.iter().flatten().enumerate() {
-            book.starts[start_entry(group_summary(group))] = WalkStart::at_list(slot(lead));
         }
     }
 
@@ -1017,16 +934,9 @@ impl ProbeSchedule {
         };
         let start_of = |summary: SummaryBin| {
             let at = |slot: usize| self.slots()[slot].as_ptr().cast::<PhiRoute>();
-            let group = book.layout.group_leads.and_then(|leads| {
-                (0..GROUPS)
-                    .find(|&group| summary == group_summary(group))
-                    .map(|group| leads[group])
-            });
             let level = (0..named_levels(book.levels))
                 .find(|&level| lone_level_summary(book.levels, level) == Some(summary));
-            if let Some(lead) = group {
-                WalkStart::at_list(at(lead))
-            } else if let Some(level) = level {
+            if let Some(level) = level {
                 WalkStart::at_run(at(book.layout.run_leads[level]))
             } else if summary == NO_LEVELS_OCCUPIED {
                 WalkStart::at_run(at(book.layout.last - 1))
@@ -1061,9 +971,6 @@ impl ProbeSchedule {
             && slot(book.layout.last) == SENTINEL
             && (0..named_levels(book.levels))
                 .all(|level| holds(book.layout.run_leads[level], &of(&|of| of == level)))
-            && book.layout.group_leads.is_none_or(|leads| {
-                (0..GROUPS).all(|group| holds(leads[group], &of(&|of| in_group(group, of))))
-            })
             && (SummaryBin::MIN..=SummaryBin::MAX)
                 .all(|summary| self.walk_start(summary) == start_of(summary))
     }
@@ -1080,11 +987,5 @@ impl ProbeSchedule {
     #[cfg(test)]
     pub(super) fn named_levels(&self) -> usize {
         named_levels(self.book.levels)
-    }
-
-    /// Whether the schedule gives its groups runs.
-    #[cfg(test)]
-    pub(super) fn has_group_runs(&self) -> bool {
-        self.book.layout.group_leads.is_some()
     }
 }
