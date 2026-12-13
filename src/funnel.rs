@@ -55,7 +55,8 @@ pub struct FunnelTable<K, V, S = DefaultHashBuilder, A: Allocator + Clone = Glob
     membership: FilterTail,
     /// Whether the epoch placed a key outside its walk, which a finished
     /// resize or insert does only for a key whose walk holds an entry with
-    /// its full hash. Lookups that miss then scan the table.
+    /// its full hash, or after a resize's best-effort redraw fell through.
+    /// Lookups that miss then scan the table.
     exceptional_placement: bool,
     /// Whether a key [`Self::first_match`] finds in none of its recorded
     /// levels may still be present: the buckets have tails, which that scan

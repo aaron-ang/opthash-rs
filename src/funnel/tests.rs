@@ -369,6 +369,31 @@ fn exhausted_walk_redraws_at_the_same_size_then_grows() {
     }
 }
 
+/// A shrink whose redraws keep displacing a survivor stops at the slots the
+/// table had before it, keeping every entry.
+#[test]
+fn shrink_redraw_grows_no_larger_than_the_table_it_shrank() {
+    let (d, _) = smallest_wide_shape();
+    let mut table = shape_table::<u64, u64>(budget_shape(6_000, d), d);
+    let before = table.shape.n;
+    let keys: Vec<u64> = (1..=budget_shape(4_096, d).max_insertions as u64)
+        .map(spread)
+        .collect();
+    for &key in &keys {
+        table.insert_for_vacant_by_walk(key, key, key);
+    }
+    let half = keys.len() / 2;
+    force_exhaustions(&[half, keys.len() - 1]);
+    table.shrink_to(0);
+    assert_eq!(forced_exhaustions_left(), 0);
+    assert!(table.shape.n < before, "the shrink stands");
+    assert!(table.exceptional_placement, "the redraw fell through");
+    // The forced exhaustion displaced a survivor whose walk still holds an
+    // `EMPTY` slot, which only the test hook can do, so lookups are not
+    // checked here.
+    assert_eq!(table.entries(), keys.len());
+}
+
 /// A rebuild that leaves a survivor outside its walk, sharing its hash with
 /// no entry of that walk, redraws at the same size, and grows when the
 /// redraw fails too.

@@ -112,15 +112,17 @@ where
     /// An entry the rebuild places outside its walk without sharing its
     /// hash with an entry of that walk is one a fresh draw may place, so the
     /// table redraws: at the same size once, then growing with each further
-    /// draw. Such a redraw is best-effort: if its shape or allocation
-    /// fails, the committed rebuild stands, and lookups reach the displaced
-    /// entry outside its walk.
+    /// draw. A shrink's redraw grows no larger than the slots the table had
+    /// before it. Such a redraw is best-effort: if it would grow past that
+    /// bound or its shape or allocation fails, the committed rebuild stands,
+    /// and lookups reach the displaced entry outside its walk.
     pub(super) fn try_resize_to(
         &mut self,
         shape: FunnelShape,
         mut transition: EpochTransition,
     ) -> Result<(), TryReserveError> {
         let mut redraw = transition == EpochTransition::PlacementRecovery;
+        let shrink_bound = (shape.n < self.shape.n).then_some(self.shape.n);
         let prf = if redraw {
             self.prf.reseeded(FUNNEL_RESEED_STEP)
         } else {
@@ -140,6 +142,7 @@ where
                 Some(self.shape.n)
             };
             let next = slots
+                .filter(|&slots| shrink_bound.is_none_or(|bound| slots <= bound))
                 .and_then(|slots| FunnelShape::from_slots(slots, self.reserve_fraction).ok())
                 .and_then(|shape| {
                     let prf = self.prf.reseeded(FUNNEL_RESEED_STEP);
