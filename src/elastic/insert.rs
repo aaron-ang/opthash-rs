@@ -60,7 +60,8 @@ where
     /// Inserts an absent key, whose filter read is `read`, where the paper's
     /// insertion case for the batch of the live count places it. Returns the
     /// chosen slot so the caller can borrow into it without re-probing.
-    #[inline]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub(super) fn insert_new(
         &mut self,
         key: K,
