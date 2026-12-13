@@ -3,10 +3,12 @@
 //! the ladder at the bottom re-exports its mask functions and the end of a
 //! mask its lead walk starts from.
 //!
-//! Every mask function is `unsafe`: `ptr` must be valid to read `GROUP_SIZE`
-//! control bytes.
+//! A group is `GROUP_SIZE` control bytes, the widest one scan reads, and a
+//! narrow group `NARROW_GROUP_SIZE` of them on every target. Every mask
+//! function is `unsafe`: `ptr` must be valid to read the bytes of its group.
 
 use super::bitmask::BitMask;
+use super::config::{GROUP_SIZE, NARROW_GROUP_SIZE};
 
 /// Eight-lane NEON scan; each lane's match fills its byte of the `u64` mask.
 #[cfg(opthash_neon_group)]
@@ -30,8 +32,8 @@ mod neon {
 
     #[inline]
     #[must_use]
-    pub(crate) unsafe fn eq_mask_group(ptr: *const u8, target: u8) -> BitMask {
-        // SAFETY: caller guarantees `GROUP_SIZE` (8) readable bytes at `ptr`.
+    pub(crate) unsafe fn eq_mask_narrow(ptr: *const u8, target: u8) -> BitMask {
+        // SAFETY: caller guarantees `NARROW_GROUP_SIZE` (8) readable bytes at `ptr`.
         unsafe {
             let bytes = aarch64::vld1_u8(ptr);
             lane_mask(aarch64::vceq_u8(bytes, aarch64::vdup_n_u8(target)))
@@ -40,16 +42,16 @@ mod neon {
 
     #[inline]
     #[must_use]
-    pub(crate) unsafe fn eq_fingerprint_group(ptr: *const u8, word: u64) -> BitMask {
-        // SAFETY: caller guarantees `GROUP_SIZE` (8) readable bytes at `ptr`.
-        unsafe { eq_mask_group(ptr, control_fingerprint_low(word)) }
+    pub(crate) unsafe fn eq_fingerprint_narrow(ptr: *const u8, word: u64) -> BitMask {
+        // SAFETY: caller guarantees `NARROW_GROUP_SIZE` (8) readable bytes at `ptr`.
+        unsafe { eq_mask_narrow(ptr, control_fingerprint_low(word)) }
     }
 
     /// The free lanes of a group, read through the vector unit: the
-    /// reference [`free_lanes_group`] is tested against.
+    /// reference [`free_lanes_narrow`] is tested against.
     #[cfg(test)]
-    unsafe fn free_mask_group(ptr: *const u8) -> BitMask {
-        // SAFETY: caller guarantees `GROUP_SIZE` (8) readable bytes at `ptr`.
+    unsafe fn free_mask_narrow(ptr: *const u8) -> BitMask {
+        // SAFETY: caller guarantees `NARROW_GROUP_SIZE` (8) readable bytes at `ptr`.
         unsafe {
             let bytes = aarch64::vld1_u8(ptr);
             // `OCCUPIED_BIT` is the sign bit of each lane.
@@ -62,8 +64,8 @@ mod neon {
     /// group out of the vector registers.
     #[inline]
     #[must_use]
-    pub(crate) unsafe fn free_lanes_group(ptr: *const u8, lanes: u64) -> BitMask {
-        // SAFETY: caller guarantees `GROUP_SIZE` (8) readable bytes at `ptr`;
+    pub(crate) unsafe fn free_lanes_narrow(ptr: *const u8, lanes: u64) -> BitMask {
+        // SAFETY: caller guarantees `NARROW_GROUP_SIZE` (8) readable bytes at `ptr`;
         // a byte array has no alignment to meet.
         let word = u64::from_le_bytes(unsafe { ptr.cast::<[u8; 8]>().read() });
         // `OCCUPIED_BIT` is the top bit of each lane; the shift brings it to
@@ -101,10 +103,10 @@ mod neon {
                         controls[lane] = low;
                         controls[lane + 1] = high;
                         // SAFETY: `controls` holds exactly one 8-byte group.
-                        let free = unsafe { free_mask_group(controls.as_ptr()) }.0;
+                        let free = unsafe { free_mask_narrow(controls.as_ptr()) }.0;
                         for lanes in [ALL_LANES, ALL_LANES >> 16, 1 << (8 * lane), 0] {
                             // SAFETY: as above.
-                            let cut = unsafe { free_lanes_group(controls.as_ptr(), lanes) }.0;
+                            let cut = unsafe { free_lanes_narrow(controls.as_ptr(), lanes) }.0;
                             assert_eq!(cut, free & lanes, "{controls:02x?} lanes={lanes:#x}");
                         }
                     }
@@ -127,9 +129,9 @@ mod neon {
 
             // SAFETY: `controls` holds exactly one 8-byte group.
             let matches: alloc::vec::Vec<_> =
-                unsafe { eq_mask_group(controls.as_ptr(), OCCUPIED_BIT | 7) }.collect();
+                unsafe { eq_mask_narrow(controls.as_ptr(), OCCUPIED_BIT | 7) }.collect();
             // SAFETY: as above.
-            let free: alloc::vec::Vec<_> = unsafe { free_mask_group(controls.as_ptr()) }.collect();
+            let free: alloc::vec::Vec<_> = unsafe { free_mask_narrow(controls.as_ptr()) }.collect();
             // SAFETY: as above.
             let occupied: alloc::vec::Vec<_> =
                 unsafe { occupied_mask_group(controls.as_ptr()) }.collect();
@@ -141,7 +143,8 @@ mod neon {
     }
 }
 
-/// Sixteen-lane SSE2 scan; `movemask` packs one bit per lane.
+/// Sixteen-lane SSE2 scan, narrow groups in the low half of a vector;
+/// `movemask` packs one bit per lane.
 #[cfg(opthash_x86_16_group)]
 mod sse2 {
     // x86 unaligned loads require alignment casts that clippy cannot prove safe.
@@ -162,62 +165,116 @@ mod sse2 {
     #[must_use]
     unsafe fn occupied_bits(ptr: *const u8) -> u32 {
         // SAFETY: SSE2 is baseline on x86_64; caller guarantees 16 readable
-        // bytes and `loadu` has no alignment requirement.
-        unsafe {
-            let data = x86_64::_mm_loadu_si128(ptr.cast::<__m128i>());
-            x86_64::_mm_movemask_epi8(data).cast_unsigned() & 0xFFFF
-        }
-    }
-
-    /// Collapses a 16-lane compare into its `BitMask` bit pattern.
-    #[inline]
-    #[must_use]
-    unsafe fn lane_mask(cmp: __m128i) -> BitMask {
-        // SAFETY: SSE2 is baseline on x86_64.
-        let bits = unsafe { x86_64::_mm_movemask_epi8(cmp) }.cast_unsigned() & 0xFFFF;
-        BitMask(u64::from(bits))
+        // bytes.
+        unsafe { x86_64::_mm_movemask_epi8(load_group(ptr)).cast_unsigned() & 0xFFFF }
     }
 
     /// Copies a byte to each byte of a 32-bit word when multiplied by it.
     const BYTE_LANES: u32 = 0x0101_0101;
 
-    /// Lanes whose control byte equals the matching byte of `spread`, a
-    /// 32-bit word repeated across the vector by one shuffle, as baseline
-    /// SSE2 has no single byte broadcast.
+    /// The slot bits of a narrow group's lanes.
+    const NARROW_LANES: u32 = 0xFF;
+
+    /// Loads a narrow group into the low half of a vector, its high half
+    /// zero bytes.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must be valid to read 8 bytes.
+    #[inline]
+    #[must_use]
+    unsafe fn load_narrow(ptr: *const u8) -> __m128i {
+        // SAFETY: SSE2 is baseline on x86_64; caller guarantees 8 readable
+        // bytes and `loadl` has no alignment requirement.
+        unsafe { x86_64::_mm_loadl_epi64(ptr.cast::<__m128i>()) }
+    }
+
+    /// Loads a group.
     ///
     /// # Safety
     ///
     /// `ptr` must be valid to read 16 bytes.
     #[inline]
     #[must_use]
-    unsafe fn eq_spread_group(ptr: *const u8, spread: u32) -> BitMask {
+    unsafe fn load_group(ptr: *const u8) -> __m128i {
         // SAFETY: SSE2 is baseline on x86_64; caller guarantees 16 readable
         // bytes and `loadu` has no alignment requirement.
+        unsafe { x86_64::_mm_loadu_si128(ptr.cast::<__m128i>()) }
+    }
+
+    /// The lanes of `data` whose byte equals the matching byte of `spread`,
+    /// a 32-bit word repeated across the vector by one shuffle, as baseline
+    /// SSE2 has no single byte broadcast.
+    #[inline]
+    #[must_use]
+    fn eq_spread(data: __m128i, spread: u32) -> u32 {
+        // SAFETY: SSE2 is baseline on x86_64.
         unsafe {
-            let data = x86_64::_mm_loadu_si128(ptr.cast::<__m128i>());
             let target =
                 x86_64::_mm_shuffle_epi32::<0>(x86_64::_mm_cvtsi32_si128(spread.cast_signed()));
-            lane_mask(x86_64::_mm_cmpeq_epi8(data, target))
+            x86_64::_mm_movemask_epi8(x86_64::_mm_cmpeq_epi8(data, target)).cast_unsigned()
         }
+    }
+
+    /// The spread word of the fingerprint `control_fingerprint_low(word)`:
+    /// the low byte of `word` in every byte, with `OCCUPIED_BIT` set in the
+    /// spread word, so the byte needs no masking before the spread.
+    #[inline]
+    fn fingerprint_spread(word: u64) -> u32 {
+        #[allow(clippy::cast_possible_truncation)]
+        let low = u32::from(word as u8);
+        (low * BYTE_LANES) | (u32::from(OCCUPIED_BIT) * BYTE_LANES)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) unsafe fn eq_mask_narrow(ptr: *const u8, target: u8) -> BitMask {
+        // SAFETY: caller guarantees `NARROW_GROUP_SIZE` (8) readable bytes at `ptr`.
+        let data = unsafe { load_narrow(ptr) };
+        // A zero target matches the zero bytes past the group.
+        BitMask(u64::from(
+            eq_spread(data, u32::from(target) * BYTE_LANES) & NARROW_LANES,
+        ))
     }
 
     #[inline]
     #[must_use]
     pub(crate) unsafe fn eq_mask_group(ptr: *const u8, target: u8) -> BitMask {
         // SAFETY: caller guarantees 16 readable bytes.
-        unsafe { eq_spread_group(ptr, u32::from(target) * BYTE_LANES) }
+        let data = unsafe { load_group(ptr) };
+        BitMask(u64::from(eq_spread(data, u32::from(target) * BYTE_LANES)))
     }
 
-    /// Lanes whose control byte is `control_fingerprint_low(word)`. The low
-    /// byte of `word` is spread to every lane first and `OCCUPIED_BIT` is set
-    /// in the spread word, so the byte needs no masking before the spread.
+    /// Lanes whose control byte is `control_fingerprint_low(word)`. The
+    /// mask needs no cut: no zero byte past the group matches a
+    /// fingerprint.
+    #[inline]
+    #[must_use]
+    pub(crate) unsafe fn eq_fingerprint_narrow(ptr: *const u8, word: u64) -> BitMask {
+        // SAFETY: caller guarantees `NARROW_GROUP_SIZE` (8) readable bytes at `ptr`.
+        let data = unsafe { load_narrow(ptr) };
+        BitMask(u64::from(eq_spread(data, fingerprint_spread(word))))
+    }
+
+    /// Lanes whose control byte is `control_fingerprint_low(word)`.
     #[inline]
     #[must_use]
     pub(crate) unsafe fn eq_fingerprint_group(ptr: *const u8, word: u64) -> BitMask {
-        #[allow(clippy::cast_possible_truncation)]
-        let spread = (u32::from(word as u8) * BYTE_LANES) | (u32::from(OCCUPIED_BIT) * BYTE_LANES);
         // SAFETY: caller guarantees 16 readable bytes.
-        unsafe { eq_spread_group(ptr, spread) }
+        let data = unsafe { load_group(ptr) };
+        BitMask(u64::from(eq_spread(data, fingerprint_spread(word))))
+    }
+
+    /// The slot bits of `lanes`, lanes of a narrow group, whose control is
+    /// free.
+    #[inline]
+    #[must_use]
+    pub(crate) unsafe fn free_lanes_narrow(ptr: *const u8, lanes: u64) -> BitMask {
+        debug_assert_eq!(lanes & !u64::from(NARROW_LANES), 0);
+        // SAFETY: SSE2 is baseline on x86_64; caller guarantees
+        // `NARROW_GROUP_SIZE` (8) readable bytes at `ptr`.
+        let occupied = unsafe { x86_64::_mm_movemask_epi8(load_narrow(ptr)) }.cast_unsigned();
+        BitMask(u64::from(occupied ^ NARROW_LANES) & lanes)
     }
 
     /// The slot bits of `lanes` whose control is free.
@@ -241,11 +298,35 @@ mod sse2 {
         use super::*;
         use crate::raw::control::{CTRL_EMPTY, CTRL_TOMBSTONE, OCCUPIED_BIT};
 
-        /// One slot bit per lane of a group.
-        const ALL_LANES: u64 = 0xFFFF;
+        /// One slot bit per lane of a narrow group.
+        const ALL_LANES: u64 = NARROW_LANES as u64;
 
         #[test]
         fn free_lanes_are_the_free_lanes_among_the_asked_ones() {
+            for low in (0..=u8::MAX).step_by(if cfg!(miri) { 15 } else { 1 }) {
+                for high in [CTRL_EMPTY, CTRL_TOMBSTONE, 0x7f, OCCUPIED_BIT, u8::MAX] {
+                    for lane in 0..7 {
+                        let mut controls = [OCCUPIED_BIT | 0x2a; 8];
+                        controls[lane] = low;
+                        controls[lane + 1] = high;
+                        let free = controls
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, control)| *control & OCCUPIED_BIT == 0)
+                            .fold(0_u64, |free, (lane, _)| free | 1 << lane);
+                        for lanes in [ALL_LANES, ALL_LANES >> 3, 1 << lane, 0] {
+                            // SAFETY: `controls` holds exactly one narrow
+                            // group.
+                            let cut = unsafe { free_lanes_narrow(controls.as_ptr(), lanes) }.0;
+                            assert_eq!(cut, free & lanes, "{controls:02x?} lanes={lanes:#x}");
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn group_free_lanes_are_the_free_lanes_among_the_asked_ones() {
             for low in (0..=u8::MAX).step_by(if cfg!(miri) { 15 } else { 1 }) {
                 for high in [CTRL_EMPTY, CTRL_TOMBSTONE, 0x7f, OCCUPIED_BIT, u8::MAX] {
                     for lane in 0..15 {
@@ -257,14 +338,46 @@ mod sse2 {
                             .enumerate()
                             .filter(|(_, control)| *control & OCCUPIED_BIT == 0)
                             .fold(0_u64, |free, (lane, _)| free | 1 << lane);
-                        for lanes in [ALL_LANES, ALL_LANES >> 6, 1 << lane, 0] {
-                            // SAFETY: `controls` holds exactly one 16-byte
-                            // group.
+                        for lanes in [0xFFFF, 0xFFFF >> 6, 1 << lane, 0] {
+                            // SAFETY: `controls` holds exactly one group.
                             let cut = unsafe { free_lanes_group(controls.as_ptr(), lanes) }.0;
                             assert_eq!(cut, free & lanes, "{controls:02x?} lanes={lanes:#x}");
                         }
                     }
                 }
+            }
+        }
+
+        #[test]
+        fn narrow_masks_hold_the_lanes_of_the_group_alone() {
+            // A whole-group read would see these bytes past the narrow
+            // group; the narrow scans must not.
+            let mut controls = [CTRL_EMPTY; 16];
+            controls[..8].copy_from_slice(&[
+                CTRL_TOMBSTONE,
+                CTRL_EMPTY,
+                OCCUPIED_BIT | 7,
+                0x02,
+                OCCUPIED_BIT | 7,
+                OCCUPIED_BIT,
+                CTRL_EMPTY,
+                OCCUPIED_BIT | 1,
+            ]);
+            controls[8..].fill(OCCUPIED_BIT | 7);
+            let ptr = controls.as_ptr();
+            // SAFETY: `controls` holds sixteen readable bytes.
+            unsafe {
+                assert_eq!(eq_mask_narrow(ptr, CTRL_EMPTY).0, 0b0100_0010);
+                assert_eq!(eq_mask_narrow(ptr, OCCUPIED_BIT | 7).0, 0b0001_0100);
+                assert_eq!(eq_fingerprint_narrow(ptr, 7).0, 0b0001_0100);
+                assert_eq!(free_lanes_narrow(ptr, ALL_LANES).0, 0b0100_1011);
+            }
+            // Zero bytes past the group, as the narrow load reads them.
+            controls[8..].fill(CTRL_EMPTY);
+            // SAFETY: as above.
+            unsafe {
+                assert_eq!(eq_mask_narrow(ptr, CTRL_EMPTY).0, 0b0100_0010);
+                assert_eq!(eq_fingerprint_narrow(ptr, 0x80).0, 0b0010_0000);
             }
         }
     }
@@ -322,23 +435,23 @@ mod swar {
 
     #[inline]
     #[must_use]
-    pub(crate) unsafe fn eq_mask_group(ptr: *const u8, target: u8) -> BitMask {
-        // SAFETY: caller guarantees `GROUP_SIZE` (8) readable bytes at `ptr`.
+    pub(crate) unsafe fn eq_mask_narrow(ptr: *const u8, target: u8) -> BitMask {
+        // SAFETY: caller guarantees `NARROW_GROUP_SIZE` (8) readable bytes at `ptr`.
         BitMask(eq_mask(unsafe { word(ptr) }, target))
     }
 
     #[inline]
     #[must_use]
-    pub(crate) unsafe fn eq_fingerprint_group(ptr: *const u8, word: u64) -> BitMask {
-        // SAFETY: caller guarantees `GROUP_SIZE` (8) readable bytes at `ptr`.
-        unsafe { eq_mask_group(ptr, control_fingerprint_low(word)) }
+    pub(crate) unsafe fn eq_fingerprint_narrow(ptr: *const u8, word: u64) -> BitMask {
+        // SAFETY: caller guarantees `NARROW_GROUP_SIZE` (8) readable bytes at `ptr`.
+        unsafe { eq_mask_narrow(ptr, control_fingerprint_low(word)) }
     }
 
     /// The slot bits of `lanes` whose control is free.
     #[inline]
     #[must_use]
-    pub(crate) unsafe fn free_lanes_group(ptr: *const u8, lanes: u64) -> BitMask {
-        // SAFETY: caller guarantees `GROUP_SIZE` (8) readable bytes at `ptr`.
+    pub(crate) unsafe fn free_lanes_narrow(ptr: *const u8, lanes: u64) -> BitMask {
+        // SAFETY: caller guarantees `NARROW_GROUP_SIZE` (8) readable bytes at `ptr`.
         BitMask(free_mask(unsafe { word(ptr) }) & lanes)
     }
 
@@ -440,7 +553,7 @@ mod swar {
                 let free = ref_occupied(bytes) ^ HI;
                 for lanes in [ALL_LANES, ALL_LANES >> 16, 0x80 << 24, 0] {
                     // SAFETY: `bytes` holds exactly one 8-byte group.
-                    let cut = unsafe { free_lanes_group(bytes.as_ptr(), lanes) }.0;
+                    let cut = unsafe { free_lanes_narrow(bytes.as_ptr(), lanes) }.0;
                     assert_eq!(cut, free & lanes, "{bytes:02x?} lanes={lanes:#x}");
                 }
             }
@@ -455,18 +568,77 @@ use sse2 as backend;
 #[cfg(opthash_scalar_group)]
 use swar as backend;
 
-pub(crate) use backend::{
-    LEADS_FROM_LAST_LANE, eq_fingerprint_group, eq_mask_group, free_lanes_group,
-    occupied_mask_group,
+pub(crate) use backend::{LEADS_FROM_LAST_LANE, occupied_mask_group};
+// A group of eight lanes is a narrow one.
+#[cfg(opthash_x86_16_group)]
+use backend::{eq_fingerprint_group, eq_mask_group, free_lanes_group};
+#[cfg(not(opthash_x86_16_group))]
+use backend::{
+    eq_fingerprint_narrow as eq_fingerprint_group, eq_mask_narrow as eq_mask_group,
+    free_lanes_narrow as free_lanes_group,
 };
+
+/// Whether `LANES` is the width of a group rather than of a narrow group,
+/// the only two widths a scan takes.
+const fn is_group<const LANES: usize>() -> bool {
+    const { assert!(LANES == NARROW_GROUP_SIZE || LANES == GROUP_SIZE) };
+    LANES != NARROW_GROUP_SIZE
+}
+
+/// Lanes of the `LANES`-lane group at `ptr` whose control byte is `target`.
+#[inline]
+#[must_use]
+pub(crate) unsafe fn eq_mask<const LANES: usize>(ptr: *const u8, target: u8) -> BitMask {
+    // SAFETY: the caller's contract.
+    unsafe {
+        if is_group::<LANES>() {
+            eq_mask_group(ptr, target)
+        } else {
+            backend::eq_mask_narrow(ptr, target)
+        }
+    }
+}
+
+/// Lanes of the `LANES`-lane group at `ptr` whose control byte is
+/// `control_fingerprint_low(word)`.
+#[inline]
+#[must_use]
+pub(crate) unsafe fn eq_fingerprint<const LANES: usize>(ptr: *const u8, word: u64) -> BitMask {
+    // SAFETY: the caller's contract.
+    unsafe {
+        if is_group::<LANES>() {
+            eq_fingerprint_group(ptr, word)
+        } else {
+            backend::eq_fingerprint_narrow(ptr, word)
+        }
+    }
+}
+
+/// The slot bits of `lanes`, lanes of the `LANES`-lane group at `ptr`, whose
+/// control is free. A caller that only tests and locates the lowest free
+/// lane keeps a narrow group out of the vector registers where the backend
+/// reads it as one word.
+#[inline]
+#[must_use]
+pub(crate) unsafe fn free_lanes<const LANES: usize>(ptr: *const u8, lanes: u64) -> BitMask {
+    // SAFETY: the caller's contract.
+    unsafe {
+        if is_group::<LANES>() {
+            free_lanes_group(ptr, lanes)
+        } else {
+            backend::free_lanes_narrow(ptr, lanes)
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
-    use super::{eq_fingerprint_group, eq_mask_group};
+    use super::{eq_fingerprint, eq_mask};
+    use crate::raw::config::{GROUP_SIZE, NARROW_GROUP_SIZE};
     use crate::raw::control::{CTRL_EMPTY, CTRL_TOMBSTONE, OCCUPIED_BIT, control_fingerprint_low};
 
     #[test]
-    fn fingerprint_group_matches_the_byte_of_its_word() {
+    fn fingerprint_matches_the_byte_of_its_word() {
         let words = [
             0,
             0x7f,
@@ -485,11 +657,19 @@ mod tests {
             controls[6] = byte ^ 1;
             controls[7] = byte & !OCCUPIED_BIT;
             controls[15] = byte;
-            // SAFETY: `controls` holds one group of either width.
+            // SAFETY: `controls` holds a group of either width.
             let (fingerprint, plain) = unsafe {
                 (
-                    eq_fingerprint_group(controls.as_ptr(), word),
-                    eq_mask_group(controls.as_ptr(), byte),
+                    eq_fingerprint::<NARROW_GROUP_SIZE>(controls.as_ptr(), word),
+                    eq_mask::<NARROW_GROUP_SIZE>(controls.as_ptr(), byte),
+                )
+            };
+            assert_eq!(fingerprint.0, plain.0, "word {word:#x}");
+            // SAFETY: as above.
+            let (fingerprint, plain) = unsafe {
+                (
+                    eq_fingerprint::<GROUP_SIZE>(controls.as_ptr(), word),
+                    eq_mask::<GROUP_SIZE>(controls.as_ptr(), byte),
                 )
             };
             assert_eq!(fingerprint.0, plain.0, "word {word:#x}");

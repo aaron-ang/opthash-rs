@@ -13,7 +13,6 @@ use crate::error::TryReserveError;
 use crate::exact::probe::FunnelPrf;
 use crate::membership::MembershipRegion;
 use crate::raw::arena::{self, Arena, ArenaSlots, SlotEntry};
-use crate::raw::config::GROUP_SIZE;
 use crate::raw::control;
 use crate::raw::iter::OccupiedIndices;
 
@@ -32,7 +31,7 @@ impl FunnelScan {
     pub(super) fn new(shape: &FunnelShape, entries: usize) -> Self {
         let mode = if entries <= shape.slots / 4 {
             FunnelScanMode::Sparse(OccupiedIndices::new())
-        } else if !shape.beta.is_multiple_of(GROUP_SIZE) && shape.primary_offset != 0 {
+        } else if shape.bucket_stride() != shape.beta && shape.primary_offset != 0 {
             FunnelScanMode::Dense(DenseScan {
                 next: 0,
                 lane_end: shape.beta,

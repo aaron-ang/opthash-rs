@@ -10,7 +10,7 @@ use crate::capacity;
 use crate::error::TryReserveError;
 use crate::exact::geometry::{self, PaperConfig};
 use crate::exact::probe::{self, FunnelPrf, PreparedFastFunnelProbe};
-use crate::raw::config::GROUP_SIZE;
+use crate::raw::config::{GROUP_SIZE, NARROW_GROUP_SIZE};
 use crate::raw::control::CTRL_EMPTY;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -46,21 +46,53 @@ pub(super) struct FunnelShape {
 }
 
 // An ordinary level stores its buckets one after another, each as whole
-// groups: `bucket_groups` of them, the lanes of the bucket first and the
-// rest of its last group padding, which holds `CTRL_PADDING` and no entry.
-// A bucket's lanes are then its first `beta` slots, and its first group is
-// group `b * bucket_groups` of its level.
+// groups of `group_lanes` lanes: `bucket_groups` of them, the lanes of the
+// bucket first and the rest of its last group padding, which holds
+// `CTRL_PADDING` and no entry. A bucket's lanes are then its first `beta`
+// slots, and its first group is group `b * bucket_groups` of its level.
 impl FunnelShape {
+    /// Lanes of each group an ordinary bucket spans; see
+    /// [`bucket::group_lanes`].
+    #[inline]
+    pub(super) fn group_lanes(&self) -> usize {
+        bucket::group_lanes(self.beta)
+    }
+
+    /// Whether an ordinary bucket is wider than a narrow group, so that it
+    /// spans more than one narrow group or one wider group.
+    #[inline]
+    pub(super) fn wide_bucket(&self) -> bool {
+        self.beta > NARROW_GROUP_SIZE
+    }
+
+    /// Whether an ordinary bucket is one group wider than a narrow group.
+    /// Never on a target whose groups are narrow ones.
+    #[inline]
+    pub(super) fn wide_group(&self) -> bool {
+        self.group_lanes() != NARROW_GROUP_SIZE
+    }
+
     /// Whole groups an ordinary bucket spans.
     #[inline]
     pub(super) fn bucket_groups(&self) -> usize {
-        self.beta.div_ceil(GROUP_SIZE)
+        self.beta.div_ceil(self.group_lanes())
     }
 
-    /// Slots an ordinary bucket spans, padding included.
+    /// [`Self::bucket_groups`] where the shape's groups are known to be
+    /// `LANES` lanes wide, which folds the division to a shift.
+    #[inline]
+    pub(super) fn bucket_groups_in<const LANES: usize>(&self) -> usize {
+        debug_assert!(self.n == 0 || LANES == self.group_lanes());
+        self.beta.div_ceil(LANES)
+    }
+
+    /// Slots an ordinary bucket spans, padding included. A wide group spans
+    /// the slots of the narrow groups a bucket of its width would, so the
+    /// stride is in narrow groups whatever the shape's groups.
     #[inline]
     pub(super) fn bucket_stride(&self) -> usize {
-        self.bucket_groups() * GROUP_SIZE
+        const { assert!(GROUP_SIZE <= 2 * NARROW_GROUP_SIZE) };
+        self.beta.div_ceil(NARROW_GROUP_SIZE) * NARROW_GROUP_SIZE
     }
 
     /// Control bytes past the slots, each [`CTRL_PADDING`]: one bucket's
@@ -82,7 +114,7 @@ impl FunnelShape {
         if self.n == 0 {
             return 0;
         }
-        bucket::low_lanes(self.beta - (self.bucket_groups() - 1) * GROUP_SIZE)
+        bucket::low_lanes(self.beta - (self.bucket_groups() - 1) * self.group_lanes())
     }
 
     /// The first slot of bucket `bucket` in `level`.
@@ -169,23 +201,40 @@ impl FunnelShape {
     /// `ctrl_ptr` must be writable for `self.slots` bytes, none of them the
     /// control of an initialized entry.
     pub(super) unsafe fn reset_ordinary_controls(&self, ctrl_ptr: *mut u8) {
-        let lanes = self.beta % GROUP_SIZE;
+        // SAFETY: the caller's contract.
+        unsafe {
+            if self.group_lanes() == NARROW_GROUP_SIZE {
+                self.reset_padding::<NARROW_GROUP_SIZE>(ctrl_ptr);
+            } else {
+                self.reset_padding::<GROUP_SIZE>(ctrl_ptr);
+            }
+        }
+    }
+
+    /// [`Self::reset_ordinary_controls`] in a shape whose buckets span
+    /// groups of `LANES` lanes.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::reset_ordinary_controls`].
+    unsafe fn reset_padding<const LANES: usize>(&self, ctrl_ptr: *mut u8) {
+        debug_assert_eq!(LANES, self.group_lanes());
+        let lanes = self.beta % LANES;
         if lanes == 0 {
             return;
         }
-        let mut last = [CTRL_EMPTY; GROUP_SIZE];
+        let mut last = [CTRL_EMPTY; LANES];
         last[lanes..].fill(CTRL_PADDING);
         // SAFETY: the ordinary levels are whole buckets below
         // `primary_offset`, itself at most `slots`, and each bucket ends with
         // its last group.
-        let write =
-            |start: usize| unsafe { ctrl_ptr.add(start).cast::<[u8; GROUP_SIZE]>().write(last) };
+        let write = |start: usize| unsafe { ctrl_ptr.add(start).cast::<[u8; LANES]>().write(last) };
         let stride = self.bucket_stride();
-        if stride == GROUP_SIZE {
+        if stride == LANES {
             // A constant step, which the compiler can unroll.
-            (0..self.primary_offset).step_by(GROUP_SIZE).for_each(write);
+            (0..self.primary_offset).step_by(LANES).for_each(write);
         } else {
-            (stride - GROUP_SIZE..self.primary_offset)
+            (stride - LANES..self.primary_offset)
                 .step_by(stride)
                 .for_each(write);
         }
@@ -198,7 +247,8 @@ impl FunnelShape {
         let config = PaperConfig::new(n, reserve.exponent()).map_err(|_| ShapeError::Infeasible)?;
         let plan = config.funnel_plan().map_err(|_| ShapeError::Infeasible)?;
         // A bucket's lanes and the padding of its last group.
-        let bucket_slots = plan.beta().div_ceil(GROUP_SIZE) * GROUP_SIZE;
+        let lanes = bucket::group_lanes(plan.beta());
+        let bucket_slots = plan.beta().div_ceil(lanes) * lanes;
         let mut offset = 0_usize;
         let mut unpadded = 0_usize;
         let mut levels = Vec::new();

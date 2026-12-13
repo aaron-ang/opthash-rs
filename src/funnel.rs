@@ -12,6 +12,7 @@ use crate::error::{TryBuildError, TryReserveError};
 use crate::exact::probe::FunnelPrf;
 use crate::hasher::DefaultHashBuilder;
 use crate::raw::arena::{self, Arena, ArenaSlots, SlotEntry};
+use crate::raw::config::{GROUP_SIZE, NARROW_GROUP_SIZE};
 use crate::raw::control::CTRL_TOMBSTONE;
 use crate::raw::hint;
 use crate::raw::iter::OccupiedIndices;
@@ -58,10 +59,15 @@ pub struct FunnelTable<K, V, S = DefaultHashBuilder, A: Allocator + Clone = Glob
     /// its full hash, or after a resize's best-effort redraw fell through.
     /// Lookups that miss then scan the table.
     exceptional_placement: bool,
-    /// Whether an ordinary bucket spans more than one group. Lookups,
-    /// inserts and the placement walk read it before they walk, and take
-    /// their out-of-line copies over such buckets when it is set.
-    multi_group: bool,
+    /// Whether an ordinary bucket is wider than a narrow group; see
+    /// [`FunnelShape::wide_bucket`]. Lookups, inserts and the placement walk
+    /// read it before they walk, and take their out-of-line copies over
+    /// such buckets when it is set.
+    wide_bucket: bool,
+    /// Whether such a bucket is one group wider than a narrow one, rather
+    /// than several narrow groups; see [`Self::wide_group`]. In padding the
+    /// layout already holds.
+    wide_group: bool,
     /// The lanes of a bucket's last group; see [`FunnelShape::last_lanes`].
     /// Next to [`Self::head_left`], which the head placement reads with it.
     last_lanes: u64,
@@ -109,6 +115,16 @@ unsafe impl<K: Send, V: Send, S: Send, A: Allocator + Clone + Send> Send
 unsafe impl<K: Sync, V: Sync, S: Sync, A: Allocator + Clone + Sync> Sync
     for FunnelTable<K, V, S, A>
 {
+}
+
+impl<K, V, S, A: Allocator + Clone> FunnelTable<K, V, S, A> {
+    /// Whether an ordinary bucket is one group wider than a narrow one, so
+    /// a walk reads it through its copy over whole groups. Never on a
+    /// target whose groups are narrow, which then keeps one copy.
+    #[inline]
+    fn wide_group(&self) -> bool {
+        GROUP_SIZE != NARROW_GROUP_SIZE && self.wide_group
+    }
 }
 
 impl<K, V, S, A: Allocator + Clone> fmt::Debug for FunnelTable<K, V, S, A> {
@@ -205,7 +221,8 @@ where
         mem::swap(&mut self.shape, &mut other.shape);
         mem::swap(&mut self.storage, &mut other.storage);
         head::write_head_levels(&mut self.head, &self.shape, &self.storage);
-        self.multi_group = self.shape.bucket_groups() > 1;
+        self.wide_bucket = self.shape.wide_bucket();
+        self.wide_group = self.shape.wide_group();
         self.last_lanes = self.shape.last_lanes();
         // The deletes this generation has yet to count are its own.
         self.settle_counts();

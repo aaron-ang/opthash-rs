@@ -9,7 +9,7 @@ use super::{FunnelTable, bucket, filter};
 use crate::exact::probe::{self, PreparedFastFunnelProbe};
 use crate::map::TableBackend;
 use crate::raw::arena::ArenaSlots;
-use crate::raw::config::GROUP_SIZE;
+use crate::raw::config::{GROUP_SIZE, NARROW_GROUP_SIZE};
 use crate::raw::{control, hint};
 
 /// A free slot and the level-bin bit an entry placed there records. The
@@ -54,34 +54,43 @@ where
         if self.shape.n == 0 {
             return None;
         }
-        if self.multi_group {
-            // Laid out after the single-group walk.
+        if self.wide_bucket {
+            // Laid out after the narrow-bucket walk.
             hint::cold_path();
-            return self.search_vacancy_multi_group(probe);
+            if self.wide_group() {
+                return self.search_vacancy_out_of_line::<GROUP_SIZE, false>(probe);
+            }
+            return self.search_vacancy_out_of_line::<NARROW_GROUP_SIZE, true>(probe);
         }
-        self.search_vacancy_in::<false>(probe)
+        self.search_vacancy_in::<NARROW_GROUP_SIZE, false>(probe)
     }
 
-    /// [`Self::search_vacancy`] in a shape whose buckets span more than one
-    /// group. Out of line, so the single-group walk keeps one copy of the
-    /// walk.
+    /// [`Self::search_vacancy`] over buckets of groups of `LANES` lanes, more
+    /// than one if `MULTI_GROUP`, in a shape whose buckets are wider than a
+    /// narrow group. Out of line, so the narrow-bucket walk keeps one copy of
+    /// the walk, which no branch on the width enters.
     #[inline(never)]
-    fn search_vacancy_multi_group(&self, probe: PreparedFastFunnelProbe) -> Option<Vacancy> {
-        self.search_vacancy_in::<true>(probe)
+    fn search_vacancy_out_of_line<const LANES: usize, const MULTI_GROUP: bool>(
+        &self,
+        probe: PreparedFastFunnelProbe,
+    ) -> Option<Vacancy> {
+        self.search_vacancy_in::<LANES, MULTI_GROUP>(probe)
     }
 
     /// The walk of [`Self::search_vacancy`] in a shape with slots, over
-    /// buckets of more than one group if `MULTI_GROUP` and of one otherwise.
+    /// buckets of groups of `LANES` lanes, more than one if `MULTI_GROUP`
+    /// and one otherwise.
     #[allow(clippy::inline_always)]
     #[inline(always)]
-    fn search_vacancy_in<const MULTI_GROUP: bool>(
+    fn search_vacancy_in<const LANES: usize, const MULTI_GROUP: bool>(
         &self,
         probe: PreparedFastFunnelProbe,
     ) -> Option<Vacancy> {
         let shape = &self.shape;
+        debug_assert_eq!(LANES, shape.group_lanes());
         let ctrl_ptr = self.storage.ctrl_ptr();
         let groups = if MULTI_GROUP {
-            shape.bucket_groups()
+            shape.bucket_groups_in::<LANES>()
         } else {
             1
         };
@@ -92,10 +101,11 @@ where
         for (index, level) in shape.levels.iter().enumerate() {
             let bucket = probe::reduce_word(word, level.buckets);
             word = word.wrapping_mul(level_step);
-            let start = level.offset + bucket * groups * GROUP_SIZE;
+            let start = level.offset + bucket * groups * LANES;
             // SAFETY: a bucket's groups end at or before `slots`.
-            let free =
-                unsafe { bucket::first_free_in_bucket(ctrl_ptr, start, groups, self.last_lanes) };
+            let free = unsafe {
+                bucket::first_free_in_bucket::<LANES>(ctrl_ptr, start, groups, self.last_lanes)
+            };
             if let Some(slot) = free {
                 return Some(Vacancy {
                     slot,

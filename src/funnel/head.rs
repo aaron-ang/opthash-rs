@@ -13,7 +13,7 @@ use super::{FunnelTable, bucket, filter};
 use crate::exact::probe::{self, PreparedFastFunnelProbe};
 use crate::raw::arena::{ArenaSlots, SlotEntry};
 use crate::raw::bitmask::LEAD_ORIGIN;
-use crate::raw::config::GROUP_SIZE;
+use crate::raw::config::{GROUP_SIZE, NARROW_GROUP_SIZE};
 use crate::raw::{hint, simd};
 
 /// Entries of [`FunnelTable::head`]: one for each count of leading zeros a
@@ -57,30 +57,35 @@ impl<T> HeadLevel<T> {
         self.multiplier == 0
     }
 
-    /// Control group `group` of the level. Addressed in groups so the
-    /// group index scales in the load that reads it.
+    /// Control group `group` of the level, its groups `LANES` lanes wide.
+    /// Addressed in groups so the group index scales in the load that reads
+    /// it.
     ///
     /// # Safety
     ///
     /// `group` is a group of one of the level's buckets, or zero for an
     /// entry that is no level.
     #[inline]
-    pub(super) unsafe fn group(&self, group: usize) -> *mut [u8; GROUP_SIZE] {
+    pub(super) unsafe fn group<const LANES: usize>(&self, group: usize) -> *mut [u8; LANES] {
         // SAFETY: the caller keeps the group inside the level.
-        unsafe { self.ctrl.cast::<[u8; GROUP_SIZE]>().add(group) }
+        unsafe { self.ctrl.cast::<[u8; LANES]>().add(group) }
     }
 
-    /// The entry of lane [`LEAD_ORIGIN`] of group `group` of the level.
+    /// The entry of lane [`LEAD_ORIGIN`] of group `group` of the level, its
+    /// groups `LANES` lanes wide.
     ///
     /// # Safety
     ///
     /// As for [`Self::group`].
     #[inline]
-    pub(super) unsafe fn lead_origin_entry(&self, group: usize) -> *mut MaybeUninit<T> {
+    pub(super) unsafe fn lead_origin_entry<const LANES: usize>(
+        &self,
+        group: usize,
+    ) -> *mut MaybeUninit<T> {
         // SAFETY: the caller keeps the group inside the level.
         unsafe {
             self.lead_origin
-                .cast::<[MaybeUninit<T>; GROUP_SIZE]>()
+                .cast::<[MaybeUninit<T>; LANES]>()
                 .add(group)
                 .cast()
         }
@@ -175,8 +180,21 @@ where
         let groups = self.shape.bucket_groups();
         let mut word = probe.chain_word(self.prf.level_step());
         (0..OVERFLOW_LEVEL).find_map(|index| {
-            let vacancy =
-                self.first_free_in_head_level::<true>(word, index, groups, self.last_lanes);
+            let vacancy = if self.shape.group_lanes() == NARROW_GROUP_SIZE {
+                self.first_free_in_head_level::<NARROW_GROUP_SIZE, true>(
+                    word,
+                    index,
+                    groups,
+                    self.last_lanes,
+                )
+            } else {
+                self.first_free_in_head_level::<GROUP_SIZE, true>(
+                    word,
+                    index,
+                    groups,
+                    self.last_lanes,
+                )
+            };
             word = word.wrapping_mul(self.prf.level_step());
             vacancy
         })
@@ -186,11 +204,11 @@ where
     /// head entry `index`, if it has one. `word` is the key's
     /// random word in that level, which the caller steps from the level
     /// before by [`FunnelPrf::level_step`](crate::exact::probe::FunnelPrf::level_step).
-    /// `MULTI_GROUP` walks a bucket of `groups` groups, and its absence one
-    /// of a single group; `last` is [`Self::last_lanes`].
+    /// `MULTI_GROUP` walks a bucket of `groups` groups of `LANES` lanes, and
+    /// its absence one of a single group; `last` is [`Self::last_lanes`].
     #[allow(clippy::inline_always)]
     #[inline(always)]
-    fn first_free_in_head_level<const MULTI_GROUP: bool>(
+    fn first_free_in_head_level<const LANES: usize, const MULTI_GROUP: bool>(
         &self,
         word: u64,
         index: usize,
@@ -204,16 +222,18 @@ where
         // than the walk.
         debug_assert!(index < self.shape.levels.len());
         debug_assert_eq!(groups, self.shape.bucket_groups());
+        debug_assert_eq!(LANES, self.shape.group_lanes());
         debug_assert_eq!(last, self.last_lanes);
         let (group, free) = if MULTI_GROUP {
             // SAFETY: a bucket's groups end at or before `slots`.
             unsafe {
-                bucket::first_free_group(level.ctrl, bucket * groups * GROUP_SIZE, groups, last)
+                bucket::first_free_group::<LANES>(level.ctrl, bucket * groups * LANES, groups, last)
             }
         } else {
             // SAFETY: as above.
-            let free = unsafe { simd::free_lanes_group(level.group(bucket).cast(), last) };
-            (bucket * GROUP_SIZE, free.0)
+            let free =
+                unsafe { simd::free_lanes::<LANES>(level.group::<LANES>(bucket).cast(), last) };
+            (bucket * LANES, free.0)
         };
         (free != 0).then(|| {
             // One slot index for both addresses.
@@ -234,7 +254,7 @@ where
     /// free lane of the head walk, EMPTY or a tombstone, and records the
     /// key in the filter, returning the lane it took. `None` when the head
     /// has no placement left or no vacancy for the key, which then stays
-    /// where it is. In a shape of one group a bucket, calls nothing.
+    /// where it is. In a shape of narrow buckets, calls nothing.
     ///
     /// # Safety
     ///
@@ -253,14 +273,14 @@ where
         probe: PreparedFastFunnelProbe,
     ) -> Option<NonNull<u8>> {
         // SAFETY: the caller's contract.
-        unsafe { self.place_through_head_as(key, value, membership, unit, probe, self.multi_group) }
+        unsafe { self.place_through_head_as(key, value, membership, unit, probe, self.wide_bucket) }
     }
 
-    /// [`Self::place_through_head`] in a shape that is `multi_group` or not.
+    /// [`Self::place_through_head`] in a shape that is `wide_bucket` or not.
     ///
     /// # Safety
     ///
-    /// As for [`Self::place_through_head`], and `multi_group` is the
+    /// As for [`Self::place_through_head`], and `wide_bucket` is the
     /// table's.
     #[allow(clippy::inline_always)]
     #[inline(always)]
@@ -271,9 +291,9 @@ where
         membership: MembershipSlot,
         unit: FilterUnit,
         probe: PreparedFastFunnelProbe,
-        multi_group: bool,
+        wide_bucket: bool,
     ) -> Option<NonNull<u8>> {
-        debug_assert_eq!(multi_group, self.multi_group);
+        debug_assert_eq!(wide_bucket, self.wide_bucket);
         // No more placements than the limit less the entries, and none on
         // the far side of the limit.
         debug_assert!(self.head_left <= self.shape.max_insertions.saturating_sub(self.entries()));
@@ -286,32 +306,41 @@ where
         if super::tests::head_closed() {
             return None;
         }
-        if multi_group {
-            // Laid out after the single-group walk.
+        if wide_bucket {
+            // Laid out after the narrow-bucket walk.
             hint::cold_path();
             // SAFETY: the caller's contract.
             return unsafe {
-                self.place_through_multi_group_head(key, value, membership, unit, probe, head_left)
+                if self.wide_group() {
+                    self.place_through_head_out_of_line::<GROUP_SIZE, false>(
+                        key, value, membership, unit, probe, head_left,
+                    )
+                } else {
+                    self.place_through_head_out_of_line::<NARROW_GROUP_SIZE, true>(
+                        key, value, membership, unit, probe, head_left,
+                    )
+                }
             };
         }
         // SAFETY: the caller's contract, and `head_left` is the table's.
         unsafe {
-            self.place_through_head_in::<false>(
+            self.place_through_head_in::<NARROW_GROUP_SIZE, false>(
                 key, value, membership, unit, probe, head_left, 1, last,
             )
         }
     }
 
-    /// [`Self::place_through_head`] in a shape whose buckets span more than
-    /// one group. Out of line, so the single-group walk keeps one copy of
-    /// the head walk.
+    /// [`Self::place_through_head`] over buckets of groups of `LANES` lanes,
+    /// more than one if `MULTI_GROUP`, in a shape whose buckets are wider than
+    /// a narrow group. Out of line, so the narrow-bucket walk keeps one copy of
+    /// the head walk, which no branch on the width enters.
     ///
     /// # Safety
     ///
     /// As for [`Self::place_through_head`], and `head_left` is the table's
     /// and not zero.
     #[inline(never)]
-    unsafe fn place_through_multi_group_head(
+    unsafe fn place_through_head_out_of_line<const LANES: usize, const MULTI_GROUP: bool>(
         &mut self,
         key: &K,
         value: &V,
@@ -320,10 +349,14 @@ where
         probe: PreparedFastFunnelProbe,
         head_left: usize,
     ) -> Option<NonNull<u8>> {
-        let groups = self.shape.bucket_groups();
+        let groups = if MULTI_GROUP {
+            self.shape.bucket_groups_in::<LANES>()
+        } else {
+            1
+        };
         // SAFETY: the caller's contract.
         unsafe {
-            self.place_through_head_in::<true>(
+            self.place_through_head_in::<LANES, MULTI_GROUP>(
                 key,
                 value,
                 membership,
@@ -337,8 +370,8 @@ where
     }
 
     /// The walk of [`Self::place_through_head`] over buckets of `groups`
-    /// groups, `MULTI_GROUP` unless that is one, with `last` the table's
-    /// [`Self::last_lanes`].
+    /// groups of `LANES` lanes, `MULTI_GROUP` unless that is one, with `last`
+    /// the table's [`Self::last_lanes`].
     ///
     /// The placement is written out once per level, after that level's
     /// scan: each copy then records its own level bit as a constant. The
@@ -351,7 +384,7 @@ where
     /// and not zero.
     #[allow(clippy::inline_always, clippy::too_many_arguments)]
     #[inline(always)]
-    unsafe fn place_through_head_in<const MULTI_GROUP: bool>(
+    unsafe fn place_through_head_in<const LANES: usize, const MULTI_GROUP: bool>(
         &mut self,
         key: &K,
         value: &V,
@@ -377,7 +410,9 @@ where
                         word = word.wrapping_mul(level_step);
                     }
                     if let Some(vacancy) =
-                        self.first_free_in_head_level::<MULTI_GROUP>(word, $index, groups, last)
+                        self.first_free_in_head_level::<LANES, MULTI_GROUP>(
+                            word, $index, groups, last,
+                        )
                     {
                         let entry = vacancy.entry.cast::<SlotEntry<K, V>>();
                         // SAFETY: the vacancy is a free lane read just

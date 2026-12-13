@@ -19,7 +19,7 @@ use super::{FunnelTable, bucket};
 use crate::exact::probe::{self, PreparedFastFunnelProbe};
 use crate::raw::arena::{self, ArenaSlots, SlotEntry};
 use crate::raw::bitmask::{BitMask, LEAD_ORIGIN};
-use crate::raw::config::GROUP_SIZE;
+use crate::raw::config::{GROUP_SIZE, NARROW_GROUP_SIZE};
 use crate::raw::control::CTRL_EMPTY;
 use crate::raw::hint;
 use crate::raw::simd;
@@ -138,7 +138,7 @@ where
     /// moves on without the ordered walk's `EMPTY` test, which only shortens
     /// misses the filter let through.
     ///
-    /// In a shape of one group a bucket, calls nothing but the key
+    /// In a shape of narrow buckets, calls nothing but the key
     /// comparison, so the lookup that finds its key runs wherever this is
     /// inlined without a call.
     #[allow(clippy::inline_always)]
@@ -152,10 +152,10 @@ where
     where
         Q: Equivalent<K> + ?Sized,
     {
-        self.first_match_as(key, probe, levels, self.multi_group)
+        self.first_match_as(key, probe, levels, self.wide_bucket)
     }
 
-    /// [`Self::first_match`] in a shape that is `multi_group` or not, which
+    /// [`Self::first_match`] in a shape that is `wide_bucket` or not, which
     /// must be the table's.
     #[allow(clippy::inline_always)]
     #[inline(always)]
@@ -164,25 +164,29 @@ where
         key: &Q,
         probe: PreparedFastFunnelProbe,
         levels: WideLevelBin,
-        multi_group: bool,
+        wide_bucket: bool,
     ) -> Result<Found<'_, K, V>, &HeadLevel<SlotEntry<K, V>>>
     where
         Q: Equivalent<K> + ?Sized,
     {
-        debug_assert_eq!(multi_group, self.multi_group);
-        if multi_group {
-            // Laid out after the single-group walk.
+        debug_assert_eq!(wide_bucket, self.wide_bucket);
+        if wide_bucket {
+            // Laid out after the narrow-bucket walk.
             hint::cold_path();
-            return self.first_match_multi_group(key, probe, levels);
+            if self.wide_group() {
+                return self.first_match_out_of_line::<GROUP_SIZE, false, Q>(key, probe, levels);
+            }
+            return self.first_match_out_of_line::<NARROW_GROUP_SIZE, true, Q>(key, probe, levels);
         }
-        self.first_match_in::<false, Q>(key, probe, levels, 1)
+        self.first_match_in::<NARROW_GROUP_SIZE, false, Q>(key, probe, levels, 1)
     }
 
-    /// [`Self::first_match`] in a shape whose buckets span more than one
-    /// group. Out of line, so the single-group walk keeps one copy of the
-    /// scan.
+    /// [`Self::first_match`] over buckets of groups of `LANES` lanes, more than
+    /// one if `MULTI_GROUP`, in a shape whose buckets are wider than a narrow
+    /// group. Out of line, so the narrow-bucket walk keeps one copy of the
+    /// scan, which no branch on the width enters.
     #[inline(never)]
-    fn first_match_multi_group<Q>(
+    fn first_match_out_of_line<const LANES: usize, const MULTI_GROUP: bool, Q>(
         &self,
         key: &Q,
         probe: PreparedFastFunnelProbe,
@@ -191,14 +195,19 @@ where
     where
         Q: Equivalent<K> + ?Sized,
     {
-        self.first_match_in::<true, Q>(key, probe, levels, self.shape.bucket_groups())
+        let groups = if MULTI_GROUP {
+            self.shape.bucket_groups_in::<LANES>()
+        } else {
+            1
+        };
+        self.first_match_in::<LANES, MULTI_GROUP, Q>(key, probe, levels, groups)
     }
 
-    /// The walk of [`Self::first_match`] over buckets of `groups` groups,
-    /// `MULTI_GROUP` unless that is one.
+    /// The walk of [`Self::first_match`] over buckets of `groups` groups of
+    /// `LANES` lanes, `MULTI_GROUP` unless that is one.
     #[allow(clippy::inline_always)]
     #[inline(always)]
-    fn first_match_in<const MULTI_GROUP: bool, Q>(
+    fn first_match_in<const LANES: usize, const MULTI_GROUP: bool, Q>(
         &self,
         key: &Q,
         probe: PreparedFastFunnelProbe,
@@ -209,9 +218,10 @@ where
         Q: Equivalent<K> + ?Sized,
     {
         debug_assert_eq!(groups, self.shape.bucket_groups().max(1));
+        debug_assert!(self.shape.n == 0 || LANES == self.shape.group_lanes());
         let fingerprint_word = probe.fingerprint_word();
         // Fingerprint matches of the group at `ctrl`.
-        let scan = |ctrl: *mut [u8; GROUP_SIZE]| -> u64 {
+        let scan = |ctrl: *mut [u8; LANES]| -> u64 {
             // SAFETY: a group of the key's bucket ends at or before `slots`.
             // An entry that is no level draws its bucket from `slots`, and
             // the control array pads a whole bucket past them
@@ -219,14 +229,14 @@ where
             // reads padding alone; every shape that recorded a key has
             // slots. Every lane of a group is a lane of the bucket but its
             // padding, which no fingerprint matches.
-            unsafe { simd::eq_fingerprint_group(ctrl.cast(), fingerprint_word) }.0
+            unsafe { simd::eq_fingerprint::<LANES>(ctrl.cast(), fingerprint_word) }.0
         };
         // The entry at the lead match of the group at `ctrl`, whose lane
         // [`LEAD_ORIGIN`] has its entry at `origin`, if it holds the key. A
         // bucket holds a key once, so the order the matches are compared in
         // changes no answer, and the walk takes them in the order the group
         // backend locates cheapest.
-        let holding_key = |ctrl: *mut [u8; GROUP_SIZE],
+        let holding_key = |ctrl: *mut [u8; LANES],
                            origin: *mut MaybeUninit<SlotEntry<K, V>>,
                            matches: u64|
          -> Option<Found<'_, K, V>> {
@@ -293,9 +303,9 @@ where
                 // The bucket's groups are consecutive, from its first.
                 let first = if MULTI_GROUP { bucket * groups } else { bucket };
                 // SAFETY: the bucket's groups are groups of the level.
-                let mut ctrl = unsafe { level.group(first) };
+                let mut ctrl = unsafe { level.group::<LANES>(first) };
                 // SAFETY: as above.
-                let mut origin = unsafe { level.lead_origin_entry(first) };
+                let mut origin = unsafe { level.lead_origin_entry::<LANES>(first) };
                 let mut left = groups;
                 'bucket: loop {
                     let mut matches = scan(ctrl);
@@ -318,7 +328,7 @@ where
                     }
                     ctrl = ctrl.wrapping_add(1);
                     origin = origin
-                        .cast::<[MaybeUninit<SlotEntry<K, V>>; GROUP_SIZE]>()
+                        .cast::<[MaybeUninit<SlotEntry<K, V>>; LANES]>()
                         .wrapping_add(1)
                         .cast();
                 }
@@ -377,20 +387,33 @@ where
         let shape = &self.shape;
         let level = &shape.levels[index];
         let bucket = level.bucket_of(probe);
-        // SAFETY: a bucket ends at or before `slots`; a matched lane lies
-        // inside the bucket and carries the fingerprint, so it is an
-        // occupied slot.
+        let (ctrl_ptr, start) = (self.storage.ctrl_ptr(), shape.bucket_start(level, bucket));
+        let holding_key = |slot| {
+            // SAFETY: a matched lane lies inside the bucket and carries the
+            // fingerprint, so it is an occupied slot.
+            let entry = unsafe { self.storage.get_ref(slot) };
+            key.equivalent(&entry.key).then_some(slot)
+        };
+        // SAFETY: a bucket ends at or before `slots`, in groups of the
+        // shape's width; `holding_key` is given matched lanes alone.
         unsafe {
-            bucket::scan_clean_funnel_bucket(
-                self.storage.ctrl_ptr(),
-                shape.bucket_start(level, bucket),
-                shape.bucket_groups(),
-                key_fingerprint,
-                |slot| {
-                    let entry = self.storage.get_ref(slot);
-                    key.equivalent(&entry.key).then_some(slot)
-                },
-            )
+            if self.wide_group() {
+                bucket::scan_clean_funnel_bucket::<GROUP_SIZE, _>(
+                    ctrl_ptr,
+                    start,
+                    1,
+                    key_fingerprint,
+                    holding_key,
+                )
+            } else {
+                bucket::scan_clean_funnel_bucket::<NARROW_GROUP_SIZE, _>(
+                    ctrl_ptr,
+                    start,
+                    shape.bucket_groups_in::<NARROW_GROUP_SIZE>(),
+                    key_fingerprint,
+                    holding_key,
+                )
+            }
         }
     }
 
@@ -526,19 +549,25 @@ where
         // The unit stays at register width, as the gate's load left it, so
         // the walk does not widen it again.
         let levels = self.membership_gate(key_hash).recorded()?;
-        if self.multi_group {
-            // Laid out after the single-group walk.
+        if self.wide_bucket {
+            // Laid out after the narrow-bucket walk.
             hint::cold_path();
-            return self.find_recorded_multi_group::<Q, P>(key, key_hash, levels);
+            if self.wide_group() {
+                return self
+                    .find_recorded_out_of_line::<GROUP_SIZE, false, Q, P>(key, key_hash, levels);
+            }
+            return self
+                .find_recorded_out_of_line::<NARROW_GROUP_SIZE, true, Q, P>(key, key_hash, levels);
         }
-        self.find_recorded_in::<false, Q, P>(key, key_hash, levels, 1)
+        self.find_recorded_in::<NARROW_GROUP_SIZE, false, Q, P>(key, key_hash, levels, 1)
     }
 
-    /// [`Self::find_live`] past the gate in a shape whose buckets span more
-    /// than one group. Out of line whole, so the single-group lookup's
-    /// caller keeps none of this walk's state.
+    /// [`Self::find_live`] past the gate over buckets of groups of `LANES`
+    /// lanes, more than one if `MULTI_GROUP`, in a shape whose buckets are
+    /// wider than a narrow group. Out of line whole, so the narrow-bucket
+    /// lookup's caller keeps none of this walk's state.
     #[inline(never)]
-    fn find_recorded_multi_group<'a, Q, P>(
+    fn find_recorded_out_of_line<'a, const LANES: usize, const MULTI_GROUP: bool, Q, P>(
         &'a self,
         key: &Q,
         key_hash: u64,
@@ -548,14 +577,19 @@ where
         Q: Equivalent<K> + ?Sized,
         P: FoundPart<'a, K, V>,
     {
-        self.find_recorded_in::<true, Q, P>(key, key_hash, levels, self.shape.bucket_groups())
+        let groups = if MULTI_GROUP {
+            self.shape.bucket_groups_in::<LANES>()
+        } else {
+            1
+        };
+        self.find_recorded_in::<LANES, MULTI_GROUP, Q, P>(key, key_hash, levels, groups)
     }
 
-    /// [`Self::find_live`] past the gate, over buckets of `groups` groups,
-    /// `MULTI_GROUP` unless that is one.
+    /// [`Self::find_live`] past the gate, over buckets of `groups` groups of
+    /// `LANES` lanes, `MULTI_GROUP` unless that is one.
     #[allow(clippy::inline_always)]
     #[inline(always)]
-    fn find_recorded_in<'a, const MULTI_GROUP: bool, Q, P>(
+    fn find_recorded_in<'a, const LANES: usize, const MULTI_GROUP: bool, Q, P>(
         &'a self,
         key: &Q,
         key_hash: u64,
@@ -567,7 +601,7 @@ where
         P: FoundPart<'a, K, V>,
     {
         let probe = self.prf.prepare(key_hash);
-        match self.first_match_in::<MULTI_GROUP, Q>(key, probe, levels, groups) {
+        match self.first_match_in::<LANES, MULTI_GROUP, Q>(key, probe, levels, groups) {
             Ok(found) => Some(P::of(found)),
             Err(last) if self.unmatched_is_absent(last) => None,
             Err(_) => self.find_past_head::<Q, P>(key, key_hash),

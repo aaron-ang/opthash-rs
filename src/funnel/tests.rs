@@ -20,7 +20,7 @@ use crate::exact::probe::{self, ProbeDomain, ProbeOracle};
 use crate::exact::reference::{ScalarFunnel, ScalarFunnelInsert, ScalarFunnelLocation};
 use crate::map::TableBackend;
 use crate::membership;
-use crate::raw::config::GROUP_SIZE;
+use crate::raw::config::{GROUP_SIZE, NARROW_GROUP_SIZE};
 use crate::raw::control::{self, CTRL_EMPTY};
 use crate::raw::rebuild;
 use crate::test_support::{
@@ -540,8 +540,7 @@ fn bucket_slots(
     level: &LevelShape,
     bucket: usize,
 ) -> impl Iterator<Item = usize> + use<> {
-    let stride = shape.beta.div_ceil(GROUP_SIZE) * GROUP_SIZE;
-    let start = level.offset + bucket * stride;
+    let start = level.offset + bucket * shape.bucket_stride();
     start..start + shape.beta
 }
 
@@ -550,7 +549,7 @@ fn bucket_slots(
 fn smallest_wide_shape() -> (u32, FunnelShape) {
     (3..=16)
         .map(|d| (d, budget_shape(1, d)))
-        .find(|(_, shape)| shape.beta > GROUP_SIZE)
+        .find(|(_, shape)| shape.beta > NARROW_GROUP_SIZE)
         .unwrap()
 }
 
@@ -677,7 +676,7 @@ fn dense_scan_steps_over_bucket_padding_into_the_special_arrays() {
     let (wide, _) = smallest_wide_shape();
     for d in [3, wide] {
         let mut table = shape_table(budget_shape(4_096, d), d);
-        assert_ne!(table.shape.beta % GROUP_SIZE, 0, "d {d}");
+        assert_ne!(table.shape.beta % NARROW_GROUP_SIZE, 0, "d {d}");
         let limit = table.shape.max_insertions as u64;
         for key in 0..limit - 2 {
             assert_eq!(map::TableBackend::insert(&mut table, key, key, key), None);
@@ -929,7 +928,7 @@ fn prefetching_rebuild_places_and_records_like_the_placement_walk() {
     let n = budget_shape(BUDGET, 3).n;
     let rebuilt =
         assert_rebuild_matches_placement_walk(n, 3, |index| -> WideValue { [index; 2047] });
-    assert!(rebuilt.shape.beta <= GROUP_SIZE);
+    assert!(rebuilt.shape.beta <= NARROW_GROUP_SIZE);
     assert!(rebuild_prefetches(&rebuilt));
 
     if cfg!(miri) {
@@ -939,7 +938,7 @@ fn prefetching_rebuild_places_and_records_like_the_placement_walk() {
     let n = budget_shape(BUDGET, wide).n;
     let rebuilt =
         assert_rebuild_matches_placement_walk(n, wide, |index| -> WideValue { [index; 2047] });
-    assert!(rebuilt.shape.beta > GROUP_SIZE);
+    assert!(rebuilt.shape.beta > NARROW_GROUP_SIZE);
     assert!(rebuild_prefetches(&rebuilt));
 }
 
@@ -1243,7 +1242,7 @@ fn lookup_finds_a_key_placed_outside_its_walk_in_a_recorded_level() {
         // The first lane of an untouched level-zero bucket the probe does
         // not select.
         let (_, slot) = (0..level.buckets)
-            .map(|bucket| (bucket, level.offset + bucket * GROUP_SIZE))
+            .map(|bucket| (bucket, level.offset + bucket * table.shape.bucket_stride()))
             .find(|&(bucket, slot)| {
                 // SAFETY: a level-zero bucket starts inside the storage.
                 own != bucket && control::is_free(unsafe { table.storage.control_at(slot) })
@@ -1350,8 +1349,8 @@ fn assert_matches_model(
     assert!(table.stale_membership() <= membership::refresh_deletes(table.shape.max_insertions));
     assert!(table.settle_left >= 1);
     coverage.uncounted_deletes += usize::from(table.uncounted_deletes() != 0);
-    coverage.wide_buckets |= table.shape.beta > GROUP_SIZE;
-    coverage.narrow_buckets |= table.shape.n != 0 && table.shape.beta <= GROUP_SIZE;
+    coverage.wide_buckets |= table.shape.beta > NARROW_GROUP_SIZE;
+    coverage.narrow_buckets |= table.shape.n != 0 && table.shape.beta <= NARROW_GROUP_SIZE;
     let mut scan = OccupiedIndices::new();
     let mut occupied = 0;
     while scan.step(&table.storage).is_some() {
@@ -1680,15 +1679,9 @@ fn operation_streams_agree_with_a_model_map_in_wide_buckets() {
         clear_every: 95_003,
         check_every: 4_099,
     };
-    // The stream has to outgrow the smallest shape, which grows with the
-    // group width.
-    let (wide, wide_shape) = smallest_wide_shape();
-    let smallest = if 4 * wide_shape.max_insertions <= 6_000 {
-        (wide, 6_000, DifferentialStream::SMALL)
-    } else {
-        (wide, 80_000, large)
-    };
-    for (d, keys, stream) in [smallest, (10, 80_000, large)] {
+    let (wide, _) = smallest_wide_shape();
+    for d in [wide, 10] {
+        let (keys, stream) = (80_000, large);
         let coverage = run_differential(d, &spread_universe(keys), stream, SPREAD);
         assert_covered!(
             coverage,
@@ -1912,7 +1905,8 @@ fn assert_head_addresses_storage<K, V, S>(table: &FunnelTable<K, V, S>) {
         assert_eq!(head.lead_origin, derived.lead_origin, "entry {index}");
     }
     assert_eq!(table.last_lanes, table.shape.last_lanes());
-    assert_eq!(table.multi_group, table.shape.bucket_groups() > 1);
+    assert_eq!(table.wide_bucket, table.shape.wide_bucket());
+    assert_eq!(table.wide_group, table.shape.wide_group());
 }
 
 /// Absent keys inserted between the operations that write and clear
@@ -2140,7 +2134,7 @@ fn every_shape_has_the_levels_the_head_placement_walks() {
             for (index, level) in table.head[..OVERFLOW_LEVEL].iter().enumerate() {
                 assert_ne!(level.buckets, 0, "d={d} n={n} entry {index}");
                 let first = level.ctrl as usize;
-                let end = first + level.buckets * GROUP_SIZE;
+                let end = first + level.buckets * table.shape.bucket_stride();
                 assert!(
                     controls <= first && end <= controls + table.shape.primary_offset,
                     "d={d} n={n} entry {index}"
@@ -2427,7 +2421,8 @@ fn decompose_scalar_location(shape: &FunnelShape, location: ScalarFunnelLocation
 fn scalar_slot_number(config: PaperConfig, slot: usize) -> usize {
     let plan = config.funnel_plan().unwrap();
     let beta = plan.beta();
-    let stride = beta.div_ceil(GROUP_SIZE) * GROUP_SIZE;
+    let lanes = bucket::group_lanes(beta);
+    let stride = beta.div_ceil(lanes) * lanes;
     let mut storage_base = 0;
     let mut oracle_base = 0;
     for buckets in plan.ordinary_bucket_counts() {
@@ -2661,7 +2656,7 @@ fn exact_geometry_sums_to_n() {
         .shape
         .levels
         .iter()
-        .map(|level| level.buckets * GROUP_SIZE.saturating_sub(table.shape.beta))
+        .map(|level| level.buckets * (table.shape.bucket_stride() - table.shape.beta))
         .sum::<usize>();
     assert_eq!(table.storage.capacity(), table.shape.n + padding);
     assert_eq!(table.shape.slots, table.shape.n + padding);
@@ -2888,8 +2883,8 @@ fn panicking_hasher_while_a_keyed_removal_settles_drops_the_removed_pair() {
         let live = shape.max_insertions as u64 - 1;
         (shape, wide, live, false)
     };
-    assert!(headed.0.beta <= GROUP_SIZE);
-    assert!(wide.0.beta > GROUP_SIZE);
+    assert!(headed.0.beta <= NARROW_GROUP_SIZE);
+    assert!(wide.0.beta > NARROW_GROUP_SIZE);
     // The full shape has to be cycled once per insertion it allows, which
     // the interpreter cannot finish.
     let shapes = if cfg!(miri) {
@@ -3062,9 +3057,9 @@ fn scalar_clean_scan(
 }
 
 /// Holds both vector bucket scans to their scalar order over the bucket
-/// `width` lanes wide whose groups start at group `first` of `controls`,
-/// with `hit` the lane of the key. The caller writes [`CTRL_PADDING`] to the
-/// bucket's padding lanes.
+/// `width` lanes wide whose groups, of [`bucket::group_lanes`] lanes, start
+/// at group `first` of `controls`, with `hit` the lane of the key. The
+/// caller writes [`CTRL_PADDING`] to the bucket's padding lanes.
 fn assert_bucket_scans_match_scalar(
     controls: &[u8],
     first: usize,
@@ -3073,11 +3068,41 @@ fn assert_bucket_scans_match_scalar(
     hit: Option<usize>,
     label: &str,
 ) {
-    let start = first * GROUP_SIZE;
-    let groups = width.div_ceil(GROUP_SIZE);
-    assert!(controls.len() >= start + groups * GROUP_SIZE, "{label}");
+    if bucket::group_lanes(width) == NARROW_GROUP_SIZE {
+        assert_bucket_scans_match_scalar_in::<NARROW_GROUP_SIZE>(
+            controls,
+            first,
+            width,
+            fingerprint,
+            hit,
+            label,
+        );
+    } else {
+        assert_bucket_scans_match_scalar_in::<GROUP_SIZE>(
+            controls,
+            first,
+            width,
+            fingerprint,
+            hit,
+            label,
+        );
+    }
+}
+
+/// [`assert_bucket_scans_match_scalar`] over groups of `LANES` lanes.
+fn assert_bucket_scans_match_scalar_in<const LANES: usize>(
+    controls: &[u8],
+    first: usize,
+    width: usize,
+    fingerprint: u8,
+    hit: Option<usize>,
+    label: &str,
+) {
+    let start = first * LANES;
+    let groups = width.div_ceil(LANES);
+    assert!(controls.len() >= start + groups * LANES, "{label}");
     assert!(
-        controls[start + width..start + groups * GROUP_SIZE]
+        controls[start + width..start + groups * LANES]
             .iter()
             .all(|&control| control == CTRL_PADDING),
         "{label}"
@@ -3087,10 +3112,16 @@ fn assert_bucket_scans_match_scalar(
     // SAFETY: the bucket's groups lie inside `controls`, as asserted above;
     // the closure touches no slot data.
     let actual = unsafe {
-        bucket::scan_clean_funnel_bucket(controls.as_ptr(), start, groups, fingerprint, |slot| {
-            compared.push(slot);
-            (Some(slot) == hit).then_some(slot)
-        })
+        bucket::scan_clean_funnel_bucket::<LANES, _>(
+            controls.as_ptr(),
+            start,
+            groups,
+            fingerprint,
+            |slot| {
+                compared.push(slot);
+                (Some(slot) == hit).then_some(slot)
+            },
+        )
     };
     assert_eq!(actual, expected, "{label}");
     assert_eq!(compared, expected_compared, "{label}");
@@ -3099,10 +3130,10 @@ fn assert_bucket_scans_match_scalar(
         .iter()
         .position(|&control| control::is_free(control))
         .map(|lane| start + lane);
-    let last = bucket::low_lanes(width - (groups - 1) * GROUP_SIZE);
+    let last = bucket::low_lanes(width - (groups - 1) * LANES);
     assert_eq!(
         // SAFETY: as above.
-        unsafe { bucket::first_free_in_bucket(controls.as_ptr(), start, groups, last) },
+        unsafe { bucket::first_free_in_bucket::<LANES>(controls.as_ptr(), start, groups, last) },
         first_free,
         "{label}"
     );
@@ -3120,8 +3151,8 @@ fn vector_bucket_scans_match_scalar_order_for_every_default_pattern() {
     for encoded in 0..PATTERN_COUNT {
         // The group past the bucket holds what a scan must not report.
         for past in [FP, CTRL_EMPTY, CTRL_TOMBSTONE] {
-            let mut controls = [past; 2 * GROUP_SIZE];
-            controls[WIDTH..GROUP_SIZE].fill(CTRL_PADDING);
+            let mut controls = [past; 2 * NARROW_GROUP_SIZE];
+            controls[WIDTH..NARROW_GROUP_SIZE].fill(CTRL_PADDING);
             let mut value = encoded;
             for control in &mut controls[..WIDTH] {
                 *control = states[value & 3];
@@ -3149,9 +3180,10 @@ fn vector_bucket_scans_preserve_order_across_group_boundaries_and_padding() {
     // A bucket from its level's second group, so a group of another bucket
     // lies on each side.
     let first = 1;
-    let start = first * GROUP_SIZE;
     for width in [10_usize, 15, 16, 18, 32, 34] {
-        let end = start + width.div_ceil(GROUP_SIZE) * GROUP_SIZE;
+        let lanes = bucket::group_lanes(width);
+        let start = first * lanes;
+        let end = start + width.div_ceil(lanes) * lanes;
         let logical_end = start + width;
         let mut controls = vec![OTHER; end + GROUP_SIZE];
         let reset_outside = |controls: &mut Vec<u8>| {
@@ -3167,8 +3199,8 @@ fn vector_bucket_scans_preserve_order_across_group_boundaries_and_padding() {
         };
         reset_outside(&mut controls);
         // Nothing free in the bucket: the scans end on its last lane.
-        let collision = start + (GROUP_SIZE - 1).min(width - 2);
-        let hit = start + GROUP_SIZE.min(width - 2);
+        let collision = start + (lanes - 1).min(width - 2);
+        let hit = start + lanes.min(width - 2);
         controls[collision] = FP;
         controls[hit] = FP;
         let label = format!("full width={width}");
@@ -3344,8 +3376,8 @@ fn first_match_walks_any_half_word_to_the_entry_of_its_lowest_bit() {
     let (wide, _) = smallest_wide_shape();
     let headed = shape_table(budget_shape(24, 3), 3);
     let wide = shape_table(budget_shape(24, wide), wide);
-    assert!(headed.shape.beta <= GROUP_SIZE);
-    assert!(wide.shape.beta > GROUP_SIZE);
+    assert!(headed.shape.beta <= NARROW_GROUP_SIZE);
+    assert!(wide.shape.beta > NARROW_GROUP_SIZE);
     for mut table in [headed, wide] {
         let inserted = 24;
         assert!(table.shape.max_insertions as u64 >= inserted);
@@ -3386,22 +3418,24 @@ fn first_match_walks_any_half_word_to_the_entry_of_its_lowest_bit() {
 
 /// A unit whose bin records the overflow bit ends the first-match walk on
 /// an absent head entry, which scans a bucket from the end of the slots. In
-/// a shape whose buckets span several groups, that whole bucket is control
-/// padding, and a lookup through such a unit finds no key it was not given.
+/// a shape whose buckets span several groups on every target, that whole
+/// bucket is control padding, and a lookup through such a unit finds no
+/// key it was not given.
 #[test]
 fn overflow_bit_scans_a_bucket_of_padding_past_the_slots() {
     const INSERTED: u64 = 8;
     let d = (3..=16)
-        .find(|&d| budget_shape(1, d).bucket_groups() > 1)
+        .find(|&d| budget_shape(1, d).beta > 2 * NARROW_GROUP_SIZE)
         .unwrap();
     let mut table = shape_table::<u64, u64>(budget_shape(8, d), d);
     assert!(table.shape.max_insertions as u64 >= INSERTED);
     assert!(table.shape.bucket_groups() > 1);
+    let bucket_bytes = table.shape.bucket_groups() * table.shape.group_lanes();
     // SAFETY: the arena pads a whole bucket of control bytes past the slots.
     let tail = unsafe {
         core::slice::from_raw_parts(
             table.storage.ctrl_ptr().add(table.shape.slots),
-            table.shape.bucket_stride(),
+            bucket_bytes,
         )
     };
     assert!(tail.iter().all(|&control| control == CTRL_PADDING));
@@ -3507,7 +3541,7 @@ fn assert_keyed_lookups_answer_as_the_walk(
     let stride = table.shape.bucket_stride();
     let past_first_group = |level: &LevelShape, slot: usize| {
         (level.offset..level.offset + level.buckets * stride).contains(&slot)
-            && (slot - level.offset) % stride >= GROUP_SIZE
+            && (slot - level.offset) % stride >= NARROW_GROUP_SIZE
     };
     let (mut special, mut later_groups) = (0_usize, 0_usize);
     for key in keys {
@@ -3548,8 +3582,8 @@ fn assert_keyed_lookups_answer_as_the_walk(
 #[test]
 #[cfg_attr(miri, ignore = "fills tens of thousands of slots")]
 fn keyed_operations_answer_as_the_ordered_walk_for_every_bucket_width() {
-    // Exponent `GROUP_SIZE / 2` gives buckets exactly one group wide.
-    let exact = (6_000, u32::try_from(GROUP_SIZE / 2).unwrap());
+    // Exponent `NARROW_GROUP_SIZE / 2` gives buckets exactly one group wide.
+    let exact = (6_000, u32::try_from(NARROW_GROUP_SIZE / 2).unwrap());
     for (at_least, d) in [(6_000, 3), exact, (6_000, 5), (12_000, 7), (21_856, 10)] {
         let n = feasible_slots(at_least, d);
         let mut table = raw_table_of::<HashedKey, u64>(n, d);
@@ -3569,7 +3603,11 @@ fn keyed_operations_answer_as_the_ordered_walk_for_every_bucket_width() {
         }
         let (special, later_groups) = check_lookups(&table, 2 * budget);
         assert_ne!(special, 0, "d {d}");
-        assert_eq!(later_groups != 0, table.shape.beta > GROUP_SIZE, "d {d}");
+        assert_eq!(
+            later_groups != 0,
+            table.shape.beta > NARROW_GROUP_SIZE,
+            "d {d}"
+        );
         // Present keys: an insert replaces the value in place.
         for id in (0..budget).step_by(5) {
             let key = key_of(id);

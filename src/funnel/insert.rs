@@ -39,18 +39,19 @@ where
         index: usize,
         unit: FilterUnit,
     ) -> Option<V> {
-        if self.multi_group {
-            // Laid out after the single-group insert.
+        if self.wide_bucket {
+            // Laid out after the narrow-bucket insert.
             hint::cold_path();
-            return self.insert_general_multi_group(key, value, hash, index, unit);
+            return self.insert_general_wide(key, value, hash, index, unit);
         }
         self.insert_general_in::<false>(key, value, hash, index, unit)
     }
 
-    /// [`Self::insert_general`] in a shape whose buckets span more than one
-    /// group. Out of line, so the single-group insert keeps no frame for it.
+    /// [`Self::insert_general`] in a shape whose buckets are wider than a
+    /// narrow group. Out of line, so the narrow-bucket insert keeps no frame
+    /// for it.
     #[inline(never)]
-    fn insert_general_multi_group(
+    fn insert_general_wide(
         &mut self,
         key: K,
         value: V,
@@ -61,10 +62,10 @@ where
         self.insert_general_in::<true>(key, value, hash, index, unit)
     }
 
-    /// [`Self::insert_general`] in a shape that is `MULTI_GROUP` or not.
+    /// [`Self::insert_general`] in a shape that is `WIDE_BUCKET` or not.
     #[allow(clippy::inline_always)]
     #[inline(always)]
-    fn insert_general_in<const MULTI_GROUP: bool>(
+    fn insert_general_in<const WIDE_BUCKET: bool>(
         &mut self,
         key: K,
         value: V,
@@ -73,7 +74,7 @@ where
         unit: FilterUnit,
     ) -> Option<V> {
         if let Some(levels) = WideLevelBin::of_recording_unit(unit, filter::membership_bit(hash)) {
-            match self.first_match_as(&key, self.prf.prepare(hash), levels, MULTI_GROUP) {
+            match self.first_match_as(&key, self.prf.prepare(hash), levels, WIDE_BUCKET) {
                 Ok(found) => {
                     let mut entry = found.entry;
                     // SAFETY: a `Found` names an initialized entry of this
@@ -88,7 +89,7 @@ where
             // The caller's head walk ran and found no free lane.
             return self.insert_past_head(key, value, hash, true);
         }
-        self.insert_absent::<MULTI_GROUP>(key, value, hash, index, unit, self.prf.prepare(hash))
+        self.insert_absent::<WIDE_BUCKET>(key, value, hash, index, unit, self.prf.prepare(hash))
     }
 
     /// The rest of [`Self::insert_general`] for an absent key: through the
@@ -98,7 +99,7 @@ where
     /// The head placement calls nothing, and the one call here is the last
     /// thing a key the head does not take needs.
     #[inline(never)]
-    fn insert_absent<const MULTI_GROUP: bool>(
+    fn insert_absent<const WIDE_BUCKET: bool>(
         &mut self,
         key: K,
         value: V,
@@ -117,7 +118,7 @@ where
         }
         // SAFETY: the caller read `unit` at `index`, with no write since.
         let placed = unsafe {
-            self.place_through_head_as(&key, &value, membership, unit, probe, MULTI_GROUP)
+            self.place_through_head_as(&key, &value, membership, unit, probe, WIDE_BUCKET)
         };
         if placed.is_some() {
             // The table took both.
