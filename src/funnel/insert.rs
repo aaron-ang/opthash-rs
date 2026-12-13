@@ -121,7 +121,7 @@ where
         if super::tests::forced_exhaustions_left() != 0 {
             return Err((key, value));
         }
-        if self.placed >= self.shape.max_insertions || self.wide_bucket {
+        if self.len >= self.shape.max_insertions || self.wide_bucket {
             return Err((key, value));
         }
         let probe = self.prf.prepare(hash);
@@ -141,8 +141,8 @@ where
     /// placement walk. Out of line, and the last thing its callers do.
     #[inline(never)]
     pub(super) fn insert_absent(&mut self, key: K, value: V, hash: u64) -> usize {
-        if self.placed >= self.shape.max_insertions {
-            self.make_room_for_insert();
+        if self.len >= self.shape.max_insertions {
+            self.grow_for_next_insert();
         }
         if self.wide_bucket {
             // Laid out after the narrow-bucket insert.
@@ -232,7 +232,7 @@ where
         }
         // Before the stores through the storage's pointers, which could
         // otherwise force the count to be loaded again.
-        self.placed += 1;
+        self.len += 1;
         // A table with slots has filter units, so `membership.index` is
         // below their count.
         debug_assert_ne!(self.membership.region.words, 0);
@@ -260,19 +260,6 @@ where
         FunnelShape::for_insert_budget(requested, self.reserve_fraction)
             .ok()
             .map(|shape| shape.n)
-    }
-
-    /// Makes room for one more insert once [`Self::placed`] reaches the
-    /// insertion limit: grows the table if the entries have reached it too,
-    /// and otherwise counts the deletes that made the room.
-    #[cold]
-    #[inline(never)]
-    fn make_room_for_insert(&mut self) {
-        if self.entries() >= self.shape.max_insertions {
-            self.grow_for_next_insert();
-        } else {
-            self.settle_counts();
-        }
     }
 
     #[cold]

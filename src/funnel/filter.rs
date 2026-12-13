@@ -304,6 +304,7 @@ where
                 .clear::<FilterUnit>(self.arena.as_ptr());
         }
         self.stale_membership = 0;
+        self.arm_settle();
     }
 
     /// Re-record the filter from the live entries, dropping the bits departed
@@ -341,8 +342,8 @@ where
             return;
         };
         bin_entries[bin] = in_bin;
-        // The tombstones of the deletes the filter now forgets stay.
-        self.refreshed_deletes = self.refreshed_deletes.wrapping_add(self.stale_membership);
+        // The tombstones of the deletes the filter now forgets stay in
+        // `tombstones`, which already holds them.
         self.clear_membership();
         let mut hashes = hashes.into_iter();
         for (bin, entries) in bin_entries.into_iter().enumerate() {

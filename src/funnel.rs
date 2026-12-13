@@ -70,9 +70,8 @@ pub struct FunnelTable<K, V, S = DefaultHashBuilder, A: Allocator + Clone = Glob
     wide_group: bool,
     /// The lanes of a bucket's last group; see [`FunnelShape::last_lanes`].
     last_lanes: u64,
-    /// The entry count plus [`Self::uncounted_deletes`]; see
-    /// [`Self::entries`]. An insert counts itself here alone.
-    placed: usize,
+    /// The entry count.
+    len: usize,
     /// The levels the first-match lookup and the placement walk read, with
     /// their addresses in [`Self::storage`]; see
     /// [`write_head_levels`](head::write_head_levels).
@@ -86,17 +85,15 @@ pub struct FunnelTable<K, V, S = DefaultHashBuilder, A: Allocator + Clone = Glob
     /// Deletes since the filter last matched the live set, less
     /// [`Self::uncounted_deletes`]; see [`membership::refresh_deletes`](crate::membership::refresh_deletes).
     stale_membership: usize,
-    /// What [`Self::stale_membership`] and [`Self::uncounted_deletes`] lack
-    /// of a bound on the tombstones, modulo the word: the sum of the three
-    /// is the bound. A filter refresh moves its deletes here, a count of the
-    /// tombstones sets the sum to the count, and a placement that takes a
-    /// tombstone's lane leaves it as it is.
-    refreshed_deletes: usize,
-    /// Deletes left before one has to look at the counters: a delete only
-    /// counts this word down, and the first to exhaust it settles the rest.
+    /// A bound on the tombstones less [`Self::uncounted_deletes`], modulo
+    /// the word. Settled deletes add to it, a count of the tombstones sets
+    /// it, and a placement that takes a tombstone's lane leaves it as it is.
+    tombstones: usize,
+    /// Deletes left before the counts must be settled: a delete counts this
+    /// word and the entry count down, and the first to exhaust it settles
+    /// the rest. Armed from [`Self::stale_membership`]; see
+    /// [`Self::settle_armed`].
     settle_left: usize,
-    /// [`Self::settle_left`] as the counts were last settled with it.
-    settle_armed: usize,
     alloc: A,
 }
 
@@ -214,17 +211,23 @@ where
     type Region = FlatStorage<SlotEntry<K, V>>;
 
     fn swap_generation(&mut self, other: &mut FunnelGeneration<K, V>) {
+        // The deletes this generation has yet to count are its own, and
+        // the countdown is armed from its shape.
+        self.settle_counts();
         mem::swap(&mut self.shape, &mut other.shape);
         mem::swap(&mut self.storage, &mut other.storage);
         head::write_head_levels(&mut self.head, &self.shape, &self.storage);
         self.wide_bucket = self.shape.wide_bucket();
         self.wide_group = self.shape.wide_group();
         self.last_lanes = self.shape.last_lanes();
-        // The deletes this generation has yet to count are its own.
-        self.settle_counts();
-        let entries = mem::replace(&mut other.len, self.entries());
+        mem::swap(&mut self.len, &mut other.len);
+        // The tombstones' share of the stale count goes with it.
+        self.tombstones = self
+            .tombstones
+            .wrapping_sub(self.stale_membership)
+            .wrapping_add(other.stale_membership);
         mem::swap(&mut self.stale_membership, &mut other.stale_membership);
-        self.set_entries(entries);
+        self.arm_settle();
         mem::swap(&mut self.arena, &mut other.arena);
         mem::swap(
             &mut self.exceptional_placement,
@@ -523,7 +526,7 @@ where
             unreachable!("an empty Funnel shape allocates nothing");
         };
         self.swap_generation(&mut detached);
-        self.refreshed_deletes = 0;
+        self.tombstones = self.stale_membership;
         self.epoch.start(EpochTransition::Clear);
         detached
     }
@@ -634,8 +637,8 @@ where
                 let entry = unsafe { self.storage.take(slot) };
                 // SAFETY: `slot` is in bounds and its value was moved out.
                 unsafe { self.storage.set_control(slot, CTRL_TOMBSTONE) };
-                self.refreshed_deletes = self.refreshed_deletes.wrapping_add(1);
-                self.set_entries(self.entries() - 1);
+                self.tombstones = self.tombstones.wrapping_add(1);
+                self.len -= 1;
                 drop(entry);
             }
         }
@@ -659,11 +662,12 @@ where
         cloned.storage.clone_region_from(&self.storage);
         cloned.epoch = self.epoch;
         cloned.stale_membership = self.stale_membership;
-        cloned.refreshed_deletes = self.refreshed_deletes;
+        cloned.tombstones = self.tombstones;
+        cloned.len = self.len;
         // The uncounted deletes come along: counted here, they land in the
         // clone's own counts.
-        cloned.settle_left = cloned.settle_armed.wrapping_sub(self.uncounted_deletes());
-        cloned.set_entries(self.entries());
+        cloned.settle_left = self.settle_left;
+        cloned.settle_counts();
         cloned.exceptional_placement = self.exceptional_placement;
         cloned.prf = self.prf;
         // Slots are copied rather than reinserted, so the filter comes with them.

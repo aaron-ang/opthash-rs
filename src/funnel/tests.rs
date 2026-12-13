@@ -1008,7 +1008,7 @@ fn churn_places_like_the_placement_walk_and_never_rebuilds() {
         let generation = table.epoch_snapshot().generation;
         let mut fresh = budget;
         let threshold = capacity::tombstone_cleanup_threshold(table.shape.n);
-        let (mut taken_back, mut at_limit, mut refreshed, mut past_threshold) = (0, 0, 0, 0);
+        let (mut taken_back, mut refreshed, mut past_threshold) = (0, 0, 0);
         for turn in 0..3 * table.shape.max_insertions {
             let pairs = if turn % 7 == 6 { 2 } else { 1 };
             let mut removed = Vec::new();
@@ -1038,7 +1038,6 @@ fn churn_places_like_the_placement_walk_and_never_rebuilds() {
                 // SAFETY: the walk's slot is below the storage capacity.
                 let control = unsafe { table.storage.control_at(walk.slot) };
                 taken_back += usize::from(control == CTRL_TOMBSTONE);
-                at_limit += usize::from(table.placed >= table.shape.max_insertions);
                 past_threshold += usize::from(table.tombstone_bound() > threshold);
                 assert_eq!(
                     map::TableBackend::insert(&mut table, key, index, key),
@@ -1066,7 +1065,6 @@ fn churn_places_like_the_placement_walk_and_never_rebuilds() {
         assert_ne!(taken_back, 0, "n {n} fill {fill}");
         assert_ne!(refreshed, 0, "n {n} fill {fill}");
         assert_ne!(past_threshold, 0, "n {n} fill {fill}");
-        assert_ne!(at_limit, 0, "n {n} fill {fill}");
         for (key, value) in &model {
             let slot = table.find(key, *key).unwrap();
             assert_eq!(table.find_entry(key, *key).unwrap().value, *value);
@@ -1261,9 +1259,6 @@ struct DifferentialCoverage {
     placements: usize,
     /// Placements that took a tombstone.
     tombstone_placements: usize,
-    /// Placements that counted the deletes before them to stay below the
-    /// insertion limit.
-    settled_placements: usize,
     /// Checks of a table holding deletes its counters had yet to see.
     uncounted_deletes: usize,
 }
@@ -1435,7 +1430,6 @@ fn insert_checking_the_walk(
         // SAFETY: the slot is below the storage capacity.
         let control = unsafe { table.storage.control_at(vacancy.slot) };
         coverage.tombstone_placements += usize::from(control == CTRL_TOMBSTONE);
-        coverage.settled_placements += usize::from(table.placed >= table.shape.max_insertions);
         coverage.placements += 1;
     }
     assert_eq!(table.insert(key, value, key.hash), previous, "{key:?}");
@@ -1620,7 +1614,6 @@ fn operation_streams_agree_with_a_model_map_and_the_ordered_walk() {
             !coverage.exceptional,
             coverage.placements > 0,
             coverage.tombstone_placements > 0,
-            coverage.settled_placements > 0,
             coverage.uncounted_deletes > 0,
         );
     }
@@ -1884,7 +1877,7 @@ fn inserts_place_like_the_placement_walk_around_every_removal() {
     }
     fn check(map: &Map, model: &BTreeMap<u64, u64>) {
         let table = map.table();
-        assert!(table.placed <= table.shape.max_insertions);
+        assert!(map.len() <= table.shape.max_insertions);
         assert!(table.tombstone_bound() >= tombstone_lanes(map));
         assert_eq!(map.len(), model.len());
         for (key, value) in model {
@@ -1982,7 +1975,6 @@ fn inserts_place_like_the_placement_walk_around_every_removal() {
     map.shrink_to_fit();
     check(&map, &model);
     assert_eq!(tombstone_lanes(&map), 0);
-    assert_eq!(map.table().placed, map.len());
     stream.insert(&mut map, &mut model, 20);
 
     // A drain run to its end, a clear, and a clear after removals.
@@ -2002,7 +1994,6 @@ fn inserts_place_like_the_placement_walk_around_every_removal() {
     map.clear();
     model.clear();
     check(&map, &model);
-    assert_eq!(map.table().placed, 0);
 
     // Churn through tombstone reuse and growth.
     stream.insert(&mut map, &mut model, 100);
@@ -2492,7 +2483,7 @@ fn funnel_search_reaches_primary_and_alternating_fallback_in_order() {
             // Placing a slot directly still owes the filter its record.
             let membership = table.membership_slot(key);
             table.record_membership(membership, table.level_bit(slot));
-            table.set_entries(table.entries() + 1);
+            table.len += 1;
         }
     }
 

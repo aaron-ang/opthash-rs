@@ -36,7 +36,7 @@ where
         let (arena, storage, membership) = storage::try_allocate_storage(&shape, &alloc)?;
         let mut table = Self {
             head: [HeadLevel::UNWRITTEN; HEAD_ENTRIES],
-            placed: 0,
+            len: 0,
             wide_bucket: shape.wide_bucket(),
             wide_group: shape.wide_group(),
             last_lanes: shape.last_lanes(),
@@ -51,12 +51,11 @@ where
             prf: FunnelPrf::new(FUNNEL_PROBE_SEED),
             membership,
             stale_membership: 0,
-            refreshed_deletes: 0,
-            settle_left: 1,
-            settle_armed: 1,
+            tombstones: 0,
+            settle_left: 0,
         };
         head::write_head_levels(&mut table.head, &table.shape, &table.storage);
-        table.set_entries(0);
+        table.arm_settle();
         Ok(table)
     }
 
@@ -83,12 +82,10 @@ where
         // entry was dropped.
         unsafe { self.shape.reset_ordinary_controls(self.storage.ctrl_ptr()) };
         self.settle_counts();
-        self.refreshed_deletes = 0;
         self.exceptional_placement = false;
-        // Before the counts, which arm the next settle from the filter's
-        // stale count.
         self.clear_membership();
-        self.set_entries(0);
+        self.tombstones = 0;
+        self.len = 0;
     }
 
     pub(super) fn resize_with_transition(&mut self, slots: usize, transition: EpochTransition) {
@@ -130,7 +127,7 @@ where
         let mut generation = FunnelGeneration::try_allocate(shape, prf, &self.alloc)?;
         loop {
             let displaced = rebuild::rebuild(self, generation)?;
-            self.refreshed_deletes = 0;
+            self.tombstones = self.stale_membership;
             self.epoch.start_epoch(transition, redraw || displaced);
             if !displaced || self.displaced_share_hashes() {
                 return Ok(());
