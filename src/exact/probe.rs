@@ -392,9 +392,10 @@ impl PreparedElasticProbe {
 /// The stride is the origin with its low bit set, so origins `2m` and
 /// `2m + 1` share it. Their words then differ by one at every index, which
 /// changes a slot only through a carry across the bits below it, so the two
-/// keys share every probe in every level. A pair of keys gives such origins
-/// when their folds differ by the inverse of the fold multiplier, as likely
-/// as any other one fold difference: about `2^-63` for two independent keys.
+/// keys share every probe in every level but those carries. A pair of keys
+/// gives such origins only when their folds differ by the inverse of the
+/// fold multiplier and the lower origin is even: about `2^-64` for two
+/// independent keys.
 /// Two keys with the same origin share every probe too; that takes a
 /// collision of the fold.
 #[derive(Clone, Copy, Debug)]

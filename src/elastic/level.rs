@@ -227,7 +227,7 @@ impl<T> Level<T> {
     /// Whether the level, holding `live` entries, takes a new key: more than
     /// half its reserve is free. A trace without deletes never fills a level
     /// past that, since case 2 leaves the current level there and the next
-    /// level's batch ends below it. Under deletes the level counts as full
+    /// level's batch ends at or below it. Under deletes the level counts as full
     /// there, so every search of a level runs over a free fraction above
     /// half its reserve.
     #[inline]
