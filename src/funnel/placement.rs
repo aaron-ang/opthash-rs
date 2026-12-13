@@ -9,6 +9,7 @@ use super::filter::OVERFLOW_LEVEL_BIT;
 use super::shape::FunnelShape;
 use super::{FunnelTable, bucket, filter};
 use crate::exact::probe::{self, PreparedFastFunnelProbe};
+use crate::map::TableBackend;
 use crate::raw::arena::ArenaSlots;
 use crate::raw::config::GROUP_SIZE;
 use crate::raw::control;
@@ -49,7 +50,9 @@ where
     #[inline(always)]
     pub(super) fn search_vacancy(&self, probe: PreparedFastFunnelProbe) -> Option<Vacancy> {
         #[cfg(test)]
-        super::tests::VACANCY_WALKS.with(|walks| walks.set(walks.get() + 1));
+        if super::tests::walk_counted_and_forced_exhausted() {
+            return None;
+        }
         if self.shape.n == 0 {
             return None;
         }
@@ -98,32 +101,84 @@ where
         })
     }
 
-    /// Only an exhausted placement walk reaches this scan.
+    /// Whether `visit` accepts a slot of the placement walk of `probe`, taken
+    /// in walk order: the key's bucket in each ordinary level, then its
+    /// special-array probes. Only exhausted walks and lookups in a table
+    /// that placed a key outside its walk visit every slot.
     #[cold]
     #[inline(never)]
-    fn first_free_global(&self) -> Option<usize> {
+    pub(super) fn walk_any(
+        &self,
+        probe: PreparedFastFunnelProbe,
+        mut visit: impl FnMut(usize) -> bool,
+    ) -> bool {
         let shape = &self.shape;
-        // A padding lane is never placed in.
-        let padding = |slot: usize| slot < shape.primary_offset && slot % GROUP_SIZE >= shape.beta;
-        (0..shape.slots).find(|&slot| {
-            // SAFETY: `slot` is below the storage capacity.
-            !padding(slot) && control::is_free(unsafe { self.storage.control_at(slot) })
+        if shape.n == 0 {
+            return false;
+        }
+        for level in &shape.levels {
+            let bucket = level.bucket_of(probe);
+            let head = FunnelShape::head_start(level, bucket);
+            let tail = shape.tail_start(level, bucket);
+            if (head..head + shape.head_width())
+                .chain(tail..tail + shape.tail_width())
+                .any(&mut visit)
+            {
+                return true;
+            }
+        }
+        shape
+            .find_special_slot(probe, |slot| visit(slot).then_some(true))
+            .is_some()
+    }
+
+    /// Whether an entry of the placement walk of `key_hash` has that full
+    /// hash. Every draw sends equal hashes down the same walk, so no redraw
+    /// separates a key from such an entry.
+    pub(super) fn walk_shares_hash(&self, key_hash: u64) -> bool {
+        let probe = self.prf.prepare(key_hash);
+        let key_fingerprint = probe.fingerprint();
+        self.walk_any(probe, |slot| {
+            // SAFETY: a walk visits in-bounds slots, and one holding the
+            // key's fingerprint is occupied.
+            unsafe {
+                self.storage.control_at(slot) == key_fingerprint
+                    && self.hash(&self.storage.get_ref(slot).key) == key_hash
+            }
         })
     }
 
-    /// Maps a known-absent search to `(vacancy, exceptional)`: its vacancy, or
-    /// the first free slot anywhere once the walk is exhausted. Both callers
-    /// run under the insertion limit, which reserves a free slot.
-    #[allow(clippy::inline_always)]
-    #[inline(always)]
-    pub(super) fn resolve_vacancy(&self, vacancy: Option<Vacancy>) -> (Vacancy, bool) {
-        if let Some(vacancy) = vacancy {
-            (vacancy, false)
-        } else {
-            let slot = self
-                .first_free_global()
-                .expect("Funnel insertion limit reserves a free slot");
-            (self.vacancy_at(slot), true)
-        }
+    /// Whether every entry outside its placement walk shares its full hash
+    /// with an entry of that walk, so that no redraw would place it.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn displaced_share_hashes(&self) -> bool {
+        (0..self.shape.slots).all(|slot| {
+            // SAFETY: `slot` is below the storage capacity.
+            if !control::is_occupied(unsafe { self.storage.control_at(slot) }) {
+                return true;
+            }
+            // SAFETY: the slot is occupied.
+            let key_hash = self.hash(&unsafe { self.storage.get_ref(slot) }.key);
+            self.walk_any(self.prf.prepare(key_hash), |walked| walked == slot)
+                || self.walk_shares_hash(key_hash)
+        })
+    }
+
+    /// The first free slot anywhere, for a key whose placement walk is
+    /// exhausted. Callers run under the insertion limit, which reserves one.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn vacancy_outside_walk(&self) -> Vacancy {
+        let shape = &self.shape;
+        // A padding lane is never placed in.
+        let padding = |slot: usize| slot < shape.primary_offset && slot % GROUP_SIZE >= shape.beta;
+        let slot = (0..shape.slots)
+            .find(|&slot| {
+                // SAFETY: `slot` is below the storage capacity.
+                !padding(slot) && control::is_free(unsafe { self.storage.control_at(slot) })
+            })
+            .expect("Funnel insertion limit reserves a free slot");
+        self.vacancy_at(slot)
     }
 }

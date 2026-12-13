@@ -178,22 +178,29 @@ where
         self.resize_with_transition(slots, EpochTransition::Growth);
     }
 
-    /// Rebuilds at the same size under a fresh probe seed and walks `key_hash`
+    /// Rebuilds to `slots` under a fresh probe seed and walks `key_hash`
     /// again, returning the new vacancy and filter slot. Out of line so the
     /// insert paths carry one inlined copy of the placement walk, not two.
     #[cold]
     #[inline(never)]
-    fn rebuild_for_placement(&mut self, key_hash: u64) -> (Option<Vacancy>, MembershipSlot) {
-        self.resize_with_transition(self.shape.n, EpochTransition::PlacementRecovery);
+    fn redraw_for_placement(
+        &mut self,
+        slots: usize,
+        key_hash: u64,
+    ) -> (Option<Vacancy>, MembershipSlot) {
+        self.resize_with_transition(slots, EpochTransition::PlacementRecovery);
         let membership = self.membership_slot(key_hash);
         let vacancy = self.search_vacancy(self.prf.prepare(key_hash));
         (vacancy, membership)
     }
 
-    /// Places a known-absent key whose placement walk found no vacancy. The
-    /// table first rebuilds at the same size under a fresh probe seed,
-    /// which clears tombstones and re-places every survivor, then walks
-    /// again; only a second exhaustion places the key outside its funnel.
+    /// Places a known-absent key whose placement walk found no free slot.
+    ///
+    /// An entry of the walk with the key's full hash is one no redraw can
+    /// separate from it, so the key takes the first free slot outside its
+    /// walk. Otherwise the table redraws its probe seed, rebuilding at the
+    /// same size once and growing with each further draw, and walks again.
+    /// Every draw past the first doubles the table, so the loop ends.
     #[cold]
     #[inline(never)]
     fn place_after_exhausted_walk(
@@ -203,28 +210,51 @@ where
         key_hash: u64,
         mut membership: MembershipSlot,
     ) -> usize {
-        // An epoch that already placed outside its funnels was either rebuilt
-        // for this reason or failed in its own rebuild; another would cost
-        // O(n) per insert without helping.
-        let rebuilt = !self.exceptional_placement;
-        let mut vacancy = None;
-        if rebuilt {
-            (vacancy, membership) = self.rebuild_for_placement(key_hash);
+        let mut redrawn = false;
+        loop {
+            if self.walk_shares_hash(key_hash) {
+                return self.place_outside_walk(key, value, key_hash, membership, redrawn);
+            }
+            let slots = if redrawn {
+                self.next_growth_slots(self.entries().saturating_add(1))
+                    .expect("capacity overflow")
+            } else {
+                self.shape.n
+            };
+            let vacancy;
+            (vacancy, membership) = self.redraw_for_placement(slots, key_hash);
+            redrawn = true;
+            if let Some(vacancy) = vacancy {
+                // Derived past the redraw, whose seed changes the fingerprint.
+                let key_fingerprint = self.prf.prepare(key_hash).fingerprint();
+                self.place_new_entry(vacancy, key, value, membership, key_fingerprint);
+                return vacancy.slot;
+            }
         }
-        let (vacancy, exceptional) = self.resolve_vacancy(vacancy);
-        // Derived past the rebuild, whose fresh seed changes the fingerprint.
+    }
+
+    /// Places a key whose exhausted walk shares its hash in the first free
+    /// slot anywhere, and counts the placement recovery: in the epoch a
+    /// redraw just started, or in a new one.
+    fn place_outside_walk(
+        &mut self,
+        key: K,
+        value: V,
+        key_hash: u64,
+        membership: MembershipSlot,
+        redrawn: bool,
+    ) -> usize {
+        let vacancy = self.vacancy_outside_walk();
         let key_fingerprint = self.prf.prepare(key_hash).fingerprint();
         self.place_new_entry(vacancy, key, value, membership, key_fingerprint);
-        if exceptional {
-            self.set_exceptional_placement(true);
-            if rebuilt {
-                self.epoch.note_placement_recovery();
-            } else {
-                // The deletes not yet counted belong to the epoch that ends.
-                self.settle_counts();
-                self.epoch
-                    .start_with_placement_recovery(EpochTransition::PlacementRecovery);
-            }
+        self.set_exceptional_placement(true);
+        if redrawn {
+            self.epoch.note_placement_recovery();
+        } else {
+            // The deletes not yet counted belong to the epoch that ends.
+            self.settle_counts();
+            self.epoch
+                .start_with_placement_recovery(EpochTransition::PlacementRecovery);
         }
         vacancy.slot
     }

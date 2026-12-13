@@ -37,7 +37,7 @@ use shape::FunnelShape;
 use storage::{FlatStorage, FunnelGeneration, FunnelScan};
 
 /// Paper-exact Funnel hashing within each table epoch. Deletion, growth, and
-/// exceptional collision recovery are built-in dynamic-map behavior beyond
+/// collision recovery are built-in dynamic-map behavior beyond
 /// the paper's fixed-size insertion model.
 // Declaration order is layout order: the words the lookup and the common
 // insert read, then the head array, then the rest. The allocator comes
@@ -45,17 +45,21 @@ use storage::{FlatStorage, FunnelGeneration, FunnelScan};
 #[repr(C)]
 pub struct FunnelTable<K, V, S = DefaultHashBuilder, A: Allocator + Clone = Global> {
     storage: FlatStorage<SlotEntry<K, V>>,
-    /// Seeds every probe sequence. A placement-recovery rebuild advances it,
-    /// because survivors of slot-order deletes are skewed toward the buckets
-    /// the old seed left full.
+    /// Seeds every probe sequence. A placement-recovery rebuild redraws it,
+    /// because a walk that found no free slot is an unlucky draw, and the
+    /// survivors of slot-order deletes are skewed toward the buckets the old
+    /// seed left full.
     prf: FunnelPrf,
     /// Cached location of the membership filter tail. Lookups load one word
     /// from it before probing; see [`crate::membership`].
     membership: FilterTail,
+    /// Whether the epoch placed a key outside its walk, which a finished
+    /// resize or insert does only for a key whose walk holds an entry with
+    /// its full hash. Lookups that miss then scan the table.
     exceptional_placement: bool,
     /// Whether a key [`Self::first_match`] finds in none of its recorded
     /// levels may still be present: the buckets have tails, which that scan
-    /// does not read, or the epoch placed a key outside its funnel. Set with
+    /// does not read, or the epoch placed a key outside its walk. Set with
     /// [`Self::exceptional_placement`], and read alone, by
     /// [`Self::unmatched_is_absent`].
     walk_unmatched: bool,
@@ -261,7 +265,10 @@ where
             return false;
         }
         let key_fingerprint = probe.fingerprint();
-        let (vacancy, exceptional) = self.resolve_vacancy(self.search_vacancy(probe));
+        let (vacancy, exceptional) = match self.search_vacancy(probe) {
+            Some(vacancy) => (vacancy, false),
+            None => (self.vacancy_outside_walk(), true),
+        };
         self.place_new_entry(vacancy, entry.key, entry.value, membership, key_fingerprint);
         if exceptional {
             self.set_exceptional_placement(true);

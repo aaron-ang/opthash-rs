@@ -280,7 +280,7 @@ where
 
     /// Whether a lookup [`Self::first_match`] found nothing for is absent,
     /// given the head entry it scanned last. Otherwise the walk past the
-    /// head decides: the key may sit outside its funnel, in a bucket's tail,
+    /// head decides: the key may sit outside its walk, in a bucket's tail,
     /// or in a level the head does not hold. The scan ends at an absent entry
     /// exactly when the bin records such a level, or records none: the
     /// overflow bit is the last it reaches, and the entry an empty bin's
@@ -357,7 +357,12 @@ where
     /// takes the first free slot of the walk, so the key is not deeper. The
     /// level holding a live key always has its bit set, as bits only
     /// accumulate and a refresh re-records every live entry. Entries placed
-    /// outside their funnel are the caller's full scan's concern.
+    /// outside their walk are the caller's full scan's concern.
+    ///
+    /// Forced inline into both callers, so the common one makes no call for
+    /// the walk.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn lookup_past_head<Q>(
         &self,
         key: &Q,
@@ -442,7 +447,7 @@ where
         })
     }
 
-    /// Only epochs that placed a key outside its funnel reach this scan.
+    /// Only epochs that placed a key outside its walk reach this scan.
     #[cold]
     #[inline(never)]
     fn find_by_full_scan<Q>(&self, key: &Q, key_fingerprint: u8) -> Option<usize>
@@ -451,6 +456,37 @@ where
     {
         arena::find_by_fingerprint(core::slice::from_ref(&self.storage), key_fingerprint, key)
             .map(|(_, slot, _)| slot)
+    }
+
+    /// [`Self::find_location_past_head`] in an epoch that placed a key
+    /// outside its walk: [`Self::lookup_past_head`], then the full scan. A
+    /// key goes outside its walk only when no slot of the walk is free, and
+    /// a slot returns to `EMPTY` only when the epoch is rebuilt, so a walk
+    /// with an `EMPTY` slot rules the key out without the scan.
+    #[cold]
+    #[inline(never)]
+    fn find_location_in_displaced_epoch<Q>(
+        &self,
+        key: &Q,
+        key_hash: u64,
+        levels: u16,
+    ) -> Option<usize>
+    where
+        Q: Equivalent<K> + ?Sized,
+    {
+        let probe = self.prf.prepare(key_hash);
+        let key_fingerprint = probe.fingerprint();
+        if let Some(slot) = self.lookup_past_head(key, probe, key_fingerprint, levels) {
+            return Some(slot);
+        }
+        let walk_has_empty = self.walk_any(probe, |slot| {
+            // SAFETY: a walk visits in-bounds slots.
+            unsafe { self.storage.control_at(slot) == CTRL_EMPTY }
+        });
+        if walk_has_empty {
+            return None;
+        }
+        self.find_by_full_scan(key, key_fingerprint)
     }
 
     /// The filter gate and exceptional full scan around the tombstone-blind
@@ -505,9 +541,11 @@ where
     }
 
     /// The slot of a key [`Self::first_match`] found in none of the head
-    /// groups it scanned, its bin `levels`: [`Self::lookup_past_head`], then
-    /// the full scan in an epoch that placed a key outside its funnel.
-    #[inline]
+    /// groups it scanned, its bin `levels`: [`Self::lookup_past_head`], or
+    /// [`Self::find_location_in_displaced_epoch`] in an epoch that placed a
+    /// key outside its walk. The epoch is tested first, so the common walk
+    /// keeps nothing live for the scan.
+    #[inline(never)]
     pub(super) fn find_location_past_head<Q>(
         &self,
         key: &Q,
@@ -517,18 +555,16 @@ where
     where
         Q: Equivalent<K> + ?Sized,
     {
-        let probe = self.prf.prepare(key_hash);
-        let key_fingerprint = probe.fingerprint();
-        match self.lookup_past_head(key, probe, key_fingerprint, levels) {
-            Some(slot) => Some(slot),
-            None if self.exceptional_placement => self.find_by_full_scan(key, key_fingerprint),
-            None => None,
+        if self.exceptional_placement {
+            return self.find_location_in_displaced_epoch(key, key_hash, levels);
         }
+        let probe = self.prf.prepare(key_hash);
+        self.lookup_past_head(key, probe, probe.fingerprint(), levels)
     }
 
     /// The ordered walk's slot for a key with bin `levels`:
     /// [`Self::lookup_recorded_levels`], then the full scan in an epoch
-    /// that placed a key outside its funnel. The reference every lookup
+    /// that placed a key outside its walk. The reference every lookup
     /// answers as.
     #[cfg(test)]
     pub(super) fn find_location_by_walk<Q>(

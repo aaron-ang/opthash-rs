@@ -20,7 +20,9 @@ pub enum EpochTransition {
     ExplicitResize,
     /// `clear` or a draining operation reset the retained allocation.
     Clear,
-    /// A placement failure below live capacity forced exceptional recovery.
+    /// A placement failure below live capacity forced a recovery: a rebuild
+    /// under a fresh probe seed, or a placement outside the key's probe
+    /// sequence.
     PlacementRecovery,
 }
 
@@ -35,7 +37,10 @@ pub struct EpochSnapshot {
     pub distinct_insertions: usize,
     /// Whether this epoch has observed a delete since its last boundary.
     pub had_delete: bool,
-    /// Cumulative exceptional placement recoveries across the map's lifetime.
+    /// Cumulative placement recoveries across the map's lifetime: one for
+    /// each rebuild that drew a fresh probe seed or placed an entry outside
+    /// its probe sequence, and one for each insertion that placed its key
+    /// outside its probe sequence.
     pub placement_recoveries: u64,
     /// Cause of the current epoch.
     pub transition: EpochTransition,
@@ -90,8 +95,9 @@ impl EpochState {
         self.lifecycle = (self.lifecycle & !RECOVERY_MASK) | (recoveries << RECOVERY_SHIFT);
     }
 
-    /// Starts a rebuild epoch, counting a placement recovery if any entry
-    /// needed exceptional placement during the rebuild.
+    /// Starts a rebuild epoch, counting one placement recovery if
+    /// `recovered`: the rebuild drew a fresh probe seed or placed an entry
+    /// outside its probe sequence.
     pub(crate) fn start_epoch(&mut self, transition: EpochTransition, recovered: bool) {
         if recovered {
             self.start_with_placement_recovery(transition);

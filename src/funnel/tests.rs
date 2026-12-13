@@ -1,4 +1,4 @@
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::num::NonZeroU32;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -10,7 +10,7 @@ use super::bucket::{BucketLanes, BucketScanResult, CTRL_PADDING};
 use super::filter::{
     MEMBERSHIP_BITS, OVERFLOW_LEVEL, OVERFLOW_LEVEL_BIT, UNIT_BIN_BITS, WideLevelBin,
 };
-use super::lifecycle::FUNNEL_PROBE_SEED;
+use super::lifecycle::{FUNNEL_PROBE_SEED, FUNNEL_RESEED_STEP};
 use super::placement::Vacancy;
 use super::shape::LevelShape;
 use super::storage::FunnelScanMode;
@@ -34,6 +34,34 @@ use crate::test_support::{
 
 std::thread_local! {
     pub(super) static VACANCY_WALKS: Cell<usize> = const { Cell::new(0) };
+    /// Placement walks to report exhausted, whatever they find: each entry
+    /// is the walks to let through before the next, the last entry first.
+    static FORCED_EXHAUSTIONS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Walks to let through before each forced exhaustion, in order.
+fn force_exhaustions(gaps: &[usize]) {
+    FORCED_EXHAUSTIONS.with_borrow_mut(|left| *left = gaps.iter().rev().copied().collect());
+}
+
+fn forced_exhaustions_left() -> usize {
+    FORCED_EXHAUSTIONS.with_borrow(Vec::len)
+}
+
+/// Counts a placement walk, and takes a forced exhaustion if one is due.
+pub(super) fn walk_counted_and_forced_exhausted() -> bool {
+    VACANCY_WALKS.with(|walks| walks.set(walks.get() + 1));
+    FORCED_EXHAUSTIONS.with_borrow_mut(|left| match left.last_mut() {
+        None => false,
+        Some(0) => {
+            left.pop();
+            true
+        }
+        Some(gap) => {
+            *gap -= 1;
+            false
+        }
+    })
 }
 
 /// Odd multiplier that spreads sequential indices over the hash space.
@@ -225,25 +253,31 @@ fn vacant_paths_place_without_a_walk_unless_the_table_grows() {
     }
 }
 
+/// Fills the placement walk of `hash` with keys from `first` on, each
+/// stored under that hash, until the walk has no free slot.
+fn fill_walk(table: &mut FunnelTable<u64, u64, IdentityBuildHasher>, hash: u64, first: u64) {
+    let mut key = first;
+    while let Walked::Vacant(_) = ordered_walk(table, &u64::MAX, hash) {
+        table.insert_for_vacant_by_walk(key, key, hash);
+        assert!(table.entries() < table.shape.max_insertions);
+        key += 1;
+    }
+}
+
 #[test]
 fn entry_search_checks_exceptional_hits_before_reporting_a_key_absent() {
     let mut table = raw_table(512, 3);
     let key = 42;
-    let exact = ordered_walk(&table, &key, key);
-    let slot = table.shape.slots - 1;
-    assert_ne!(exact, Walked::Vacant(slot));
+    fill_walk(&mut table, key, 1_000);
+    let slot = table.vacancy_outside_walk().slot;
     plant(&mut table, slot, key, 7);
     assert_eq!(table.find_for_entry(&key, key).ok(), Some(slot));
+    assert_eq!(table.find(&key, key), Some(slot));
 
     // A different key with the same hash must complete the exceptional
     // scan before it is reported absent.
-    let vacant = table.find_for_entry(&99, key).err().unwrap();
-    VACANCY_WALKS.with(|walks| walks.set(0));
-    let inserted = table.insert_for_vacant(99, 8, vacant);
-    assert_eq!(VACANCY_WALKS.with(Cell::get), 0);
-    assert_eq!(exact, Walked::Vacant(inserted));
-    assert_eq!(table.find(&99, key), Some(inserted));
-    assert_eq!(table.find(&key, key), Some(slot));
+    assert!(table.find_for_entry(&99, key).is_err());
+    assert_eq!(table.find(&99, key), None);
 }
 
 /// A key the filter rejects reaches its vacant entry unsearched, and the
@@ -271,15 +305,13 @@ fn exhausted_vacant_entry_rebuilds_and_walks_again_before_exceptional_placement(
     let mut table = raw_table(512, 3);
     let hash = 42;
     let absent = u64::MAX;
-    while let Walked::Vacant(_) = ordered_walk(&table, &absent, hash) {
-        let key = table.entries() as u64;
-        table.insert_for_vacant_by_walk(key, key, hash);
-        assert!(table.entries() < table.shape.max_insertions);
-    }
+    // No key of the walk has the hash itself, so a redraw can separate them.
+    fill_walk(&mut table, hash, 1_000);
     assert_eq!(ordered_walk(&table, &absent, hash), Walked::Full);
     let vacant = table.find_for_entry(&absent, hash).err().unwrap();
     let old_len = table.entries();
     let old_seed = table.prf;
+    let old_epoch = table.epoch_snapshot();
     VACANCY_WALKS.with(|walks| walks.set(0));
     let inserted = table.insert_for_vacant(absent, 99, vacant);
 
@@ -293,28 +325,158 @@ fn exhausted_vacant_entry_rebuilds_and_walks_again_before_exceptional_placement(
     assert_eq!(table.entries(), old_len + 1);
     assert_ne!(table.prf, old_seed);
     assert!(!table.exceptional_placement);
+    assert_eq!(table.shape.n, 512, "the first redraw keeps the size");
+    let epoch = table.epoch_snapshot();
+    assert_eq!(epoch.transition, EpochTransition::PlacementRecovery);
+    assert_eq!(epoch.generation, old_epoch.generation + 1);
     assert_eq!(
-        table.epoch_snapshot().transition,
-        EpochTransition::PlacementRecovery
+        epoch.placement_recoveries,
+        old_epoch.placement_recoveries + 1
     );
-    assert_eq!(table.entries(), old_len + 1);
     assert_eq!(table.find(&absent, hash), Some(inserted));
 }
 
-/// A table already placing outside its funnels starts a new epoch on its
-/// next exhausted walk without a rebuild, and a delete not yet counted
-/// belongs to the epoch that ends there.
+/// An insert whose walk a same-size redraw leaves exhausted grows under a
+/// second draw, and never places outside the walk.
+#[test]
+fn exhausted_walk_redraws_at_the_same_size_then_grows() {
+    let mut table = raw_table(512, 3);
+    let keys: Vec<u64> = (1..=16).map(spread).collect();
+    for &key in &keys {
+        table.insert_for_vacant_by_walk(key, key, key);
+    }
+    let (prf, epoch) = (table.prf, table.epoch_snapshot());
+    let absent = spread(99);
+    // The first walk, then the walk after the same-size redraw.
+    force_exhaustions(&[0, 0]);
+    let inserted = table.insert_for_vacant_by_walk(absent, 0, absent);
+    assert_eq!(forced_exhaustions_left(), 0);
+
+    assert!(table.shape.n > 512);
+    assert_eq!(
+        table.prf,
+        prf.reseeded(FUNNEL_RESEED_STEP)
+            .reseeded(FUNNEL_RESEED_STEP)
+    );
+    assert!(!table.exceptional_placement);
+    let after = table.epoch_snapshot();
+    assert_eq!(after.transition, EpochTransition::PlacementRecovery);
+    assert_eq!(after.generation, epoch.generation + 2);
+    assert_eq!(after.placement_recoveries, epoch.placement_recoveries + 2);
+    assert_eq!(table.find(&absent, absent), Some(inserted));
+    for &key in &keys {
+        assert!(table.find(&key, key).is_some(), "{key}");
+    }
+}
+
+/// A rebuild that leaves a survivor outside its walk, sharing its hash with
+/// no entry of that walk, redraws at the same size, and grows when the
+/// redraw fails too.
+#[test]
+fn rebuild_with_a_displaced_survivor_redraws_then_grows() {
+    let (d, _) = smallest_wide_shape();
+    let shape = budget_shape(4_096, d);
+    let target = budget_shape(8_192, d).n;
+    for forced in [1, 2] {
+        let mut table = shape_table::<u64, u64>(shape.clone(), d);
+        let keys: Vec<u64> = (1..=table.shape.max_insertions as u64)
+            .map(spread)
+            .collect();
+        for &key in &keys {
+            table.insert_for_vacant_by_walk(key, key, key);
+        }
+        let (prf, epoch) = (table.prf, table.epoch_snapshot());
+        // Midway through each rebuild, where the first free slot, which a
+        // forced exhaustion takes, lies outside the survivor's walk. Every
+        // survivor of this shape walks, so the second gap reaches midway
+        // through the redraw.
+        let half = keys.len() / 2;
+        force_exhaustions(&[half, keys.len() - 1][..forced]);
+        VACANCY_WALKS.with(|walks| walks.set(0));
+        table.resize_with_transition(target, EpochTransition::ExplicitResize);
+        assert_eq!(forced_exhaustions_left(), 0, "forced {forced}");
+        assert_eq!(
+            VACANCY_WALKS.with(Cell::get),
+            keys.len() * (1 + forced),
+            "forced {forced}"
+        );
+
+        assert_eq!(table.shape.n > target, forced == 2, "forced {forced}");
+        let mut redrawn = prf;
+        for _ in 0..forced {
+            redrawn = redrawn.reseeded(FUNNEL_RESEED_STEP);
+        }
+        assert_eq!(table.prf, redrawn, "forced {forced}");
+        assert!(!table.exceptional_placement, "forced {forced}");
+        let after = table.epoch_snapshot();
+        assert_eq!(after.transition, EpochTransition::PlacementRecovery);
+        assert_eq!(after.generation, epoch.generation + 1 + forced as u64);
+        assert_eq!(
+            after.placement_recoveries,
+            epoch.placement_recoveries + 1 + forced as u64,
+            "the displacing rebuild and each redraw"
+        );
+        for &key in &keys {
+            assert!(table.find(&key, key).is_some(), "forced {forced} {key}");
+        }
+    }
+}
+
+/// Keys that all share one hash stay correct through insert, lookup,
+/// remove, iteration, clone, and rebuilds, and never redraw the seed.
+#[test]
+fn constant_hash_keys_survive_every_operation() {
+    const KEYS: u64 = 3_000;
+    let key = |id: u64| HashedKey { id, hash: SPREAD };
+    let mut map = FunnelHashMap::with_capacity_and_hasher(64, IdentityBuildHasher);
+    let prf = map.table().prf;
+    for id in 0..KEYS {
+        assert_eq!(map.insert(key(id), id), None, "{id}");
+    }
+    assert!(map.table().exceptional_placement);
+    assert_eq!(map.table().prf, prf, "no redraw separates equal hashes");
+    for id in 0..KEYS {
+        assert_eq!(map.get(&key(id)), Some(&id), "{id}");
+    }
+    assert_eq!(map.get(&key(KEYS)), None);
+    for id in (0..KEYS).step_by(2) {
+        assert_eq!(map.remove(&key(id)), Some(id), "{id}");
+    }
+    let check = |map: &FunnelHashMap<HashedKey, u64, IdentityBuildHasher>| {
+        let mut ids: Vec<u64> = map
+            .iter()
+            .map(|(key, &value)| {
+                assert_eq!(key.id, value);
+                value
+            })
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (1..KEYS).step_by(2).collect::<Vec<_>>());
+        for id in 0..KEYS {
+            assert_eq!(map.get(&key(id)), (id % 2 == 1).then_some(&id), "{id}");
+        }
+    };
+    check(&map);
+    check(&map.clone());
+    map.shrink_to_fit();
+    check(&map);
+    map.reserve(map.len());
+    check(&map);
+    assert_eq!(map.table().prf, prf);
+}
+
+/// An exhausted walk holding a key with the same full hash places outside
+/// the walk and starts a new epoch without a rebuild, and a delete not yet
+/// counted belongs to the epoch that ends there.
 #[test]
 fn epoch_started_without_a_rebuild_leaves_earlier_deletes_behind() {
     let mut table = raw_table(512, 3);
     let (hash, other) = (42, 7);
     let (absent, gone) = (u64::MAX, u64::MAX - 1);
     table.insert_for_vacant_by_walk(gone, gone, other);
-    while let Walked::Vacant(_) = ordered_walk(&table, &absent, hash) {
-        let key = table.entries() as u64;
-        table.insert_for_vacant_by_walk(key, key, hash);
-    }
-    table.set_exceptional_placement(true);
+    table.insert_for_vacant_by_walk(hash, hash, hash);
+    fill_walk(&mut table, hash, 1_000);
+    let prf = table.prf;
     assert!(map::TableBackend::take(&mut table, &gone, other).is_some());
     assert_ne!(table.uncounted_deletes(), 0);
     assert_eq!(ordered_walk(&table, &absent, hash), Walked::Full);
@@ -324,6 +486,8 @@ fn epoch_started_without_a_rebuild_leaves_earlier_deletes_behind() {
     table.insert_for_vacant(absent, 99, vacant);
 
     let snapshot = table.epoch_snapshot();
+    assert!(table.exceptional_placement);
+    assert_eq!(table.prf, prf, "no redraw separates equal hashes");
     assert_eq!(snapshot.generation, generation + 1);
     assert!(!snapshot.had_delete);
     assert_eq!(snapshot.distinct_insertions, table.entries());
@@ -1020,15 +1184,17 @@ fn vacant_entry_insert_places_like_the_placement_walk() {
     }
 }
 
-/// A key placed outside its funnel records the level it landed in, not the
-/// overflow bit, so only the table's flag sends its lookup past the buckets
-/// its probe selects.
+/// A key placed outside its full walk, in a level-zero bucket its probe does
+/// not select, is found by every lookup through the table's flag.
 #[test]
-fn lookup_finds_a_key_placed_outside_its_funnel_in_a_recorded_level() {
+fn lookup_finds_a_key_placed_outside_its_walk_in_a_recorded_level() {
+    const KEYS: u64 = 4;
     let mut table = raw_table(4096, 3);
     let level = table.shape.levels[0];
-    for index in 1..=32_u64 {
+    for index in 1..=KEYS {
         let key = spread(index);
+        // A key goes outside its walk only once the walk is full.
+        fill_walk(&mut table, key, u64::MAX / 2 + index * 1_000);
         let probe = table.prf.prepare(key);
         let own = probe::ordinary_funnel_bucket(probe, level.multiplier, level.buckets);
         // The first lane of an untouched level-zero bucket the probe does
@@ -1044,9 +1210,8 @@ fn lookup_finds_a_key_placed_outside_its_funnel_in_a_recorded_level() {
         plant(&mut table, slot, key, index);
     }
     assert!(table.exceptional_placement);
-    for index in 1..=32_u64 {
+    for index in 1..=KEYS {
         let key = spread(index);
-        assert_eq!(table.membership_gate(key).levels() & OVERFLOW_LEVEL_BIT, 0);
         assert_eq!(
             map::TableBackend::find_entry(&table, &key, key).map(|entry| entry.value),
             Some(index),
@@ -1497,8 +1662,8 @@ fn operation_streams_agree_with_a_model_map_in_wide_buckets() {
 }
 
 /// A few hashes shared by many keys overfill one probe path, which forces
-/// the special arrays, a reseeding rebuild, and placements outside the
-/// funnel.
+/// the special arrays and placements outside the walk, and no redraw: a new
+/// seed cannot separate equal hashes.
 #[test]
 #[cfg_attr(miri, ignore)]
 fn operation_streams_agree_with_a_model_map_under_colliding_hashes() {
@@ -1530,7 +1695,7 @@ fn operation_streams_agree_with_a_model_map_under_colliding_hashes() {
         if d != wide || outgrown {
             assert_covered!(
                 coverage,
-                coverage.reseeds > 0,
+                coverage.reseeds == 0,
                 coverage.exceptional,
                 coverage.past_cleanup_threshold,
                 coverage.tombstone_cleanups > 0,
@@ -1644,18 +1809,18 @@ fn smallest_shapes_agree_with_a_model_map_through_every_transition() {
         model.clear();
         check(&table, &model);
 
-        // Keys sharing one hash overfill its probe path, which a rebuild
-        // answers with a new seed.
+        // Keys sharing one hash overfill its probe path, which no redraw
+        // separates, so the next one goes outside it.
         let prf = table.prf;
         let mut id = 1 << 32;
-        while table.prf == prf {
+        while !table.exceptional_placement {
             let key = HashedKey { id, hash: SPREAD };
             assert_eq!(table.insert(key, id, key.hash), None, "d {d} {key:?}");
             model.insert(key, id);
             id += 1;
             assert!(model.len() <= table.shape.max_insertions, "d {d}");
         }
-        assert!(table.exceptional_placement, "d {d}");
+        assert_eq!(table.prf, prf, "d {d}");
         check(&table, &model);
 
         let absent = HashedKey { id, hash: SPREAD };

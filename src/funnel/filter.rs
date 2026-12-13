@@ -269,7 +269,7 @@ where
 
     /// Records a key under a filter location derived from this epoch, at the
     /// level-bin bit of the slot it is stored in, including entries
-    /// exceptional recovery places outside their funnel.
+    /// exceptional recovery places outside their walk.
     #[inline]
     pub(super) fn record_membership(&mut self, membership: MembershipSlot, level_bit: u16) {
         debug_assert!(level_bit.is_power_of_two());

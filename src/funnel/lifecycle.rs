@@ -17,10 +17,9 @@ use crate::raw::rebuild;
 
 /// Initial probe seed.
 pub(super) const FUNNEL_PROBE_SEED: u64 = probe::WYHASH_DEFAULT_SECRET[3];
-/// Added to the probe seed by each placement-recovery rebuild. The seed is
-/// added to the key hash ahead of the fold, so a reseed translates every hash
-/// by this step.
-const FUNNEL_RESEED_STEP: u64 = probe::WYHASH_DEFAULT_SECRET[0];
+/// Added to the probe seed by each placement-recovery rebuild, which also
+/// draws the fold multiplier afresh; see [`FunnelPrf::reseeded`].
+pub(super) const FUNNEL_RESEED_STEP: u64 = probe::WYHASH_DEFAULT_SECRET[0];
 
 impl<K, V, S, A> FunnelTable<K, V, S, A>
 where
@@ -105,23 +104,53 @@ where
     }
 
     /// Moves every entry into fresh storage for `shape`. A placement-recovery
-    /// rebuild also advances the probe seed. Each key is hashed in place
+    /// rebuild also redraws the probe seed. Each key is hashed in place
     /// before its entry is copied, and the old storage is freed only after
-    /// the last copy, so `Err` or a panicking hasher leaves the table intact.
+    /// the last copy, so `Err` or a panicking hasher leaves the table as the
+    /// last finished rebuild left it.
+    ///
+    /// An entry the rebuild places outside its walk without sharing its
+    /// hash with an entry of that walk is one a fresh draw may place, so the
+    /// table redraws: at the same size once, then growing with each further
+    /// draw. Such a redraw is best-effort: if its shape or allocation
+    /// fails, the committed rebuild stands, and lookups reach the displaced
+    /// entry outside its walk.
     pub(super) fn try_resize_to(
         &mut self,
         shape: FunnelShape,
-        transition: EpochTransition,
+        mut transition: EpochTransition,
     ) -> Result<(), TryReserveError> {
-        let prf = if matches!(transition, EpochTransition::PlacementRecovery) {
+        let mut redraw = transition == EpochTransition::PlacementRecovery;
+        let prf = if redraw {
             self.prf.reseeded(FUNNEL_RESEED_STEP)
         } else {
             self.prf
         };
-        let generation = FunnelGeneration::try_allocate(shape, prf, &self.alloc)?;
-        let recovered = rebuild::rebuild(self, generation)?;
-        self.refreshed_deletes = 0;
-        self.epoch.start_epoch(transition, recovered);
-        Ok(())
+        let mut generation = FunnelGeneration::try_allocate(shape, prf, &self.alloc)?;
+        loop {
+            let displaced = rebuild::rebuild(self, generation)?;
+            self.refreshed_deletes = 0;
+            self.epoch.start_epoch(transition, redraw || displaced);
+            if !displaced || self.displaced_share_hashes() {
+                return Ok(());
+            }
+            let slots = if redraw {
+                self.next_growth_slots(self.entries())
+            } else {
+                Some(self.shape.n)
+            };
+            let next = slots
+                .and_then(|slots| FunnelShape::from_slots(slots, self.reserve_fraction).ok())
+                .and_then(|shape| {
+                    let prf = self.prf.reseeded(FUNNEL_RESEED_STEP);
+                    FunnelGeneration::try_allocate(shape, prf, &self.alloc).ok()
+                });
+            let Some(next) = next else {
+                return Ok(());
+            };
+            generation = next;
+            redraw = true;
+            transition = EpochTransition::PlacementRecovery;
+        }
     }
 }
