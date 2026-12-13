@@ -38,36 +38,6 @@ fn edge_frees(level: usize) -> [usize; 8] {
     ]
 }
 
-#[test]
-#[cfg_attr(
-    miri,
-    ignore = "exhaustive integer parity is covered by native debug and release tests"
-)]
-fn bounded_elastic_phi_matches_checked_encoder_for_every_hot_coordinate() {
-    for i in 1..=u32::BITS {
-        for j in 1..=4_096_u64 {
-            let expected = u64::try_from(elastic_phi(u128::from(i), u128::from(j)).unwrap()).ok();
-            assert_eq!(elastic_phi_bounded(i, j), expected, "i={i}, j={j}");
-        }
-    }
-}
-
-/// The widest image that fits a word is encoded, and one bit more is not.
-#[test]
-fn bounded_elastic_phi_encodes_up_to_a_full_word() {
-    let widest_j = u64::from(u16::MAX);
-    for i in [1 << 30, (1 << 30) + 12_345, i32::MAX.cast_unsigned()] {
-        for j in [1 << 15, widest_j] {
-            let checked = elastic_phi(u128::from(i), u128::from(j)).unwrap();
-            assert_eq!(checked.leading_zeros(), u64::BITS, "i={i}, j={j}");
-            assert_eq!(elastic_phi_bounded(i, j).map(u128::from), Some(checked));
-        }
-    }
-    let wider = elastic_phi(1 << 31, u128::from(widest_j)).unwrap();
-    assert!(wider > u128::from(u64::MAX));
-    assert_eq!(elastic_phi_bounded(1 << 31, widest_j), None);
-}
-
 /// An image of exactly 128 bits is encoded and inverted; one bit more
 /// overflows.
 #[test]
@@ -78,14 +48,6 @@ fn elastic_phi_encodes_up_to_the_full_wide_word() {
     assert_eq!(elastic_phi_inverse(widest), Some((1, j)));
     assert_eq!(elastic_phi(2, j), Err(PhiError::Overflow));
     assert_eq!(elastic_phi(1, j + 1), Err(PhiError::Overflow));
-}
-
-#[test]
-fn bounded_elastic_phi_rejects_zero_and_unrepresentable_coordinates() {
-    assert_eq!(elastic_phi_bounded(0, 1), None);
-    assert_eq!(elastic_phi_bounded(1, 0), None);
-    assert_eq!(elastic_phi_bounded(u32::MAX, u64::from(u16::MAX)), None);
-    assert_eq!(elastic_phi_bounded(1, u64::from(u16::MAX) + 1), None);
 }
 
 /// Level sizes the Elastic word tests sample: the smallest level, a few in

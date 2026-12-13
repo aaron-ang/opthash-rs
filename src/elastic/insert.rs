@@ -1,4 +1,4 @@
-//! Inserts of absent keys: the general path, recovery, and the entry write.
+//! Inserts of absent keys: the general path and the entry write.
 
 use core::hash::{BuildHasher, Hash};
 use core::mem::MaybeUninit;
@@ -6,19 +6,17 @@ use core::mem::MaybeUninit;
 use allocator_api2::alloc::Allocator;
 
 use crate::epoch::EpochTransition;
-use crate::exact::probe;
-use crate::map;
 use crate::raw::arena::{ArenaSlots, SlotEntry};
 use crate::raw::config::INITIAL_CAPACITY;
 use crate::raw::control::{self, CTRL_EMPTY, CTRL_TOMBSTONE};
 
-use super::level::{self, MAX_LEVELS};
+use super::ElasticTable;
+use super::level;
 use super::metadata::LaneRead;
 use super::placement::ExactPlacement;
-use super::route::{PreparedElasticRoute, QUERY_POSITION_CAP, QUERY_PROBE_LIMIT};
+use super::route::PreparedElasticRoute;
 use super::scheduler::BatchTarget;
 use super::settled::SettledSlot;
-use super::{EXCEPTIONAL_PLACEMENT_FLAG, ElasticTable, HIGH_WATER_FLAGS, WALK_UNRESOLVED_FLAG};
 
 impl<K, V, S, A> ElasticTable<K, V, S, A>
 where
@@ -26,7 +24,7 @@ where
     S: BuildHasher,
     A: Allocator + Clone,
 {
-    /// [`map::TableBackend::insert_for_vacant`] of a prepared key: a settled
+    /// [`TableBackend::insert_for_vacant`](crate::map::TableBackend::insert_for_vacant) of a prepared key: a settled
     /// insert, reopening the gate for it where it may open, or else the
     /// general one. Returns the chosen slot so the caller can borrow into it
     /// without re-probing.
@@ -82,9 +80,10 @@ where
         let target = self.scheduler.cached_target();
         // The write closes the gate; the next insert finds it open again
         // where it may be.
-        if let Some(placement) = self.choose_slot::<true>(prepared.probe, target) {
+        if let Some(placement) = self.choose_slot(prepared.probe, target) {
             let open_to = self.scheduler.settled_end;
-            let location = self.place_new_entry(key, value, prepared, key_fingerprint, placement);
+            let location =
+                self.place_new_entry::<true>(key, value, prepared, key_fingerprint, placement);
             self.keep_settled(open_to);
             location
         } else {
@@ -95,10 +94,8 @@ where
         }
     }
 
-    /// [`map::TableBackend::insert`] off its common path: a key the walk
-    /// left unresolved, or an absent key without a settled slot. It tells
-    /// the two apart itself, so its callers pass the same arguments and
-    /// share one call.
+    /// [`TableBackend::insert`](crate::map::TableBackend::insert) of an
+    /// absent key without a settled slot, kept out of line.
     #[inline(never)]
     pub(super) fn insert_slow(
         &mut self,
@@ -107,19 +104,11 @@ where
         prepared: PreparedElasticRoute,
         key_fingerprint: u8,
     ) -> Option<V> {
-        let filter = self.route_filter(prepared);
-        if filter.maybe_present && self.walk_ends_unresolved() {
-            let found =
-                self.find_by_full_scan(&key, key_fingerprint, |level, slot, _| (level, slot));
-            if let Some(location) = found {
-                return Some(map::TableBackend::replace_value(self, location, value));
-            }
-        }
         self.insert_absent(key, value, prepared, key_fingerprint);
         None
     }
 
-    /// [`map::TableBackend::insert`] of an absent key the open gate's
+    /// [`TableBackend::insert`](crate::map::TableBackend::insert) of an absent key the open gate's
     /// [`Self::settled_level_slot`] found no slot for: into the plan's
     /// fallback level, or else the general insert.
     ///
@@ -145,32 +134,23 @@ where
         self.insert_for_vacant_entry_prepared(key, value, prepared, key_fingerprint);
     }
 
-    /// [`Self::place_unique`](crate::raw::rebuild::Rebuildable::place_unique) of a key the cached batch's target has no
-    /// slot for. Kept out of line, and deriving the key's route again, so
-    /// the rebuild's loop holds a single target attempt and nothing for
-    /// this one.
+    /// [`Self::place_unique`](crate::raw::rebuild::Rebuildable::place_unique)
+    /// of a key the cached batch's target has no slot for. Kept out of line,
+    /// and deriving the key's route again, so the rebuild's loop holds a
+    /// single target attempt and nothing for this one.
     #[cold]
     #[inline(never)]
-    pub(super) fn place_unique_off_target(
-        &mut self,
-        entry: SlotEntry<K, V>,
-        key_hash: u64,
-    ) -> bool {
+    pub(super) fn place_unique_off_target(&mut self, entry: SlotEntry<K, V>, key_hash: u64) {
         let prepared = PreparedElasticRoute::new(key_hash);
         let key_fingerprint = control::control_fingerprint_low(key_hash);
         let target = self.scheduler.cached_target();
-        if let Some(placement) = self.choose_slot_on_other_targets(prepared.probe, target) {
-            self.place_new_entry(entry.key, entry.value, prepared, key_fingerprint, placement);
-            false
-        } else {
-            self.place_exceptional_entry(entry.key, entry.value, prepared, key_fingerprint);
-            true
-        }
+        let placement = self.place_on_other_target(prepared, target);
+        self.place_new_entry::<false>(entry.key, entry.value, prepared, key_fingerprint, placement);
     }
 
-    /// Places a key whose active batch target has no slot: another target,
-    /// then [`Self::place_after_recovery`]. Kept out of line
-    /// so the common path inlines as a single target attempt.
+    /// Places a key whose active batch target has no slot on another
+    /// target. Kept out of line so the common path inlines as a single
+    /// target attempt.
     #[cold]
     #[inline(never)]
     fn place_after_target_failure(
@@ -181,46 +161,27 @@ where
         key_fingerprint: u8,
         target: BatchTarget,
     ) -> (usize, usize) {
-        if let Some(placement) = self.choose_slot_on_other_targets(prepared.probe, target) {
-            return self.place_new_entry(key, value, prepared, key_fingerprint, placement);
-        }
-        // An epoch that already placed outside its probe routes failed its
-        // own rebuild; another would cost O(n) per insert without helping.
-        if self.probe_high_water & EXCEPTIONAL_PLACEMENT_FLAG != 0 {
-            self.epoch.note_placement_recovery();
-            return self.place_exceptional_entry(key, value, prepared, key_fingerprint);
-        }
-        self.place_after_recovery(key, value, prepared, key_fingerprint)
+        let placement = self.place_on_other_target(prepared, target);
+        self.place_new_entry::<true>(key, value, prepared, key_fingerprint, placement)
     }
 
-    /// Places a key no target has a slot for: a same-size rebuild, which
-    /// moves the entries, then every target again, then exceptional
-    /// placement. Out of line, so the failure that another target absorbs
-    /// carries none of it.
-    #[cold]
-    #[inline(never)]
-    fn place_after_recovery(
-        &mut self,
-        key: K,
-        value: V,
+    /// [`Self::choose_slot_on_other_targets`] of a key `target` has no slot
+    /// for, below the insertion limit: some level then has a free slot,
+    /// and a search of a level runs through all of its slots.
+    fn place_on_other_target(
+        &self,
         prepared: PreparedElasticRoute,
-        key_fingerprint: u8,
-    ) -> (usize, usize) {
-        self.resize_with_transition(self.total_slots, EpochTransition::PlacementRecovery);
-        let target = self.scheduler.target(self.live());
-        let placement = self
-            .choose_slot::<false>(prepared.probe, target)
-            .or_else(|| self.choose_slot_on_other_targets(prepared.probe, target));
-        if let Some(placement) = placement {
-            self.place_new_entry(key, value, prepared, key_fingerprint, placement)
-        } else {
-            self.place_exceptional_entry(key, value, prepared, key_fingerprint)
-        }
+        target: BatchTarget,
+    ) -> ExactPlacement {
+        self.choose_slot_on_other_targets(prepared.probe, target)
+            .expect("a level with a free slot takes the key on some target")
     }
 
-    /// Write a new entry and update placement and batch metadata.
+    /// Write a new entry and update placement and batch metadata. `EXTEND`
+    /// rebuilds the schedule over a probe past its level's scheduled ones;
+    /// a table rebuild leaves that to its end.
     #[inline]
-    pub(super) fn place_new_entry(
+    pub(super) fn place_new_entry<const EXTEND: bool>(
         &mut self,
         key: K,
         value: V,
@@ -229,7 +190,7 @@ where
         placement: ExactPlacement,
     ) -> (usize, usize) {
         if placement.paper_probe > u64::from(self.levels[placement.level].scheduled_probes) {
-            self.schedule_placement(placement);
+            self.schedule_placement::<EXTEND>(placement);
         }
         self.write_new_entry(
             key,
@@ -239,33 +200,6 @@ where
             placement.level,
             placement.slot,
         )
-    }
-
-    #[cold]
-    pub(super) fn place_exceptional_entry(
-        &mut self,
-        key: K,
-        value: V,
-        prepared: PreparedElasticRoute,
-        key_fingerprint: u8,
-    ) -> (usize, usize) {
-        let (level, slot) = self
-            .first_free_slot()
-            .expect("Elastic insertion limit must leave a free slot");
-        self.probe_high_water |= EXCEPTIONAL_PLACEMENT_FLAG | WALK_UNRESOLVED_FLAG;
-        self.write_new_entry(key, value, prepared, key_fingerprint, level, slot)
-    }
-
-    fn first_free_slot(&self) -> Option<(usize, usize)> {
-        self.levels
-            .iter()
-            .enumerate()
-            .find_map(|(level_index, level)| {
-                (0..level.capacity())
-                    // SAFETY: `slot` ranges over the level's capacity.
-                    .find(|&slot| control::is_free(unsafe { level.control_at(slot) }))
-                    .map(|slot| (level_index, slot))
-            })
     }
 
     /// Writes a new entry into the free slot `slot_idx` of `level_idx`.
@@ -361,94 +295,20 @@ where
         }
     }
 
-    /// Extends the schedule to cover a placement outside the scheduled levels
-    /// or past the probes its own level already holds.
+    /// Extends the schedule over `placement`'s probe: its level's scheduled
+    /// probes double until they reach it, up to the level's capacity.
+    /// `EXTEND` as in [`Self::place_new_entry`].
     #[cold]
     #[inline(never)]
-    fn schedule_placement(&mut self, placement: ExactPlacement) {
-        let levels = u32::try_from(placement.level + 1).expect("Elastic level count fits u32");
-        self.scheduled_levels = self.scheduled_levels.max(levels);
-        self.extend_probe_schedule(placement.phi());
-    }
-
-    /// Brings every level up to `level` into the schedule, with its routes
-    /// up to the high water reached so far.
-    #[cfg(test)]
-    pub(super) fn schedule_levels_through(&mut self, level: usize) {
-        self.scheduled_levels = u32::try_from(level + 1).expect("Elastic level count fits u32");
-        self.extend_probe_schedule(u128::from(self.probe_high_water & !HIGH_WATER_FLAGS));
-    }
-
-    /// Schedules every route of the scheduled levels up to `high_water`,
-    /// or up to the high water reached so far where that is above it.
-    pub(super) fn extend_probe_schedule(&mut self, high_water: u128) {
-        assert!(
-            high_water <= QUERY_POSITION_CAP,
-            "Elastic query-position convention exhausted"
-        );
-        let prior_high_water = u64::from(self.probe_high_water & !HIGH_WATER_FLAGS);
-        let high_water = u64::try_from(high_water)
-            .expect("Elastic query cap fits u64")
-            .max(prior_high_water);
-        // A level's positions grow with its probe, so each level offers its
-        // next unscheduled probe and the lowest position among them is the
-        // next route in position order. A level with no probe left at or
-        // below the high-water mark offers `u64::MAX`, above every position
-        // it could offer: a coordinate the bounded encoder rejects lies past
-        // the cap too.
-        let position = |level: usize, paper_probe: u64| {
-            let paper_level = u32::try_from(level + 1).expect("Elastic level count fits u32");
-            probe::elastic_phi_bounded(paper_level, paper_probe)
-                .filter(|&phi| phi <= high_water)
-                .unwrap_or(u64::MAX)
-        };
-        // Level zero's first probe is the direct slot, which every lookup
-        // reads before it walks the schedule.
-        let is_route =
-            |level: usize, logical_probe_index: u64| level != 0 || logical_probe_index != 0;
-        let levels = &self.levels[..self.scheduled_levels as usize];
-        let mut probes = [0; MAX_LEVELS];
-        let mut next = [u64::MAX; MAX_LEVELS];
-        // The probes of a level new to the schedule lie among the positions
-        // it already holds up to the prior high water.
-        let mut inside = 0;
-        for (level, region) in levels.iter().enumerate() {
-            probes[level] = u64::from(region.scheduled_probes);
-            next[level] = position(level, probes[level] + 1);
-            if next[level] <= prior_high_water {
-                inside += (probes[level]..QUERY_PROBE_LIMIT)
-                    .take_while(|&probe| position(level, probe + 1) <= prior_high_water)
-                    .filter(|&probe| is_route(level, probe))
-                    .count();
-            }
+    fn schedule_placement<const EXTEND: bool>(&mut self, placement: ExactPlacement) {
+        let region = &mut self.levels[placement.level];
+        // The probe is one of the level's, so its power of two fits a `u32`.
+        let probes = placement.paper_probe.next_power_of_two();
+        region.scheduled_probes = u32::try_from(probes)
+            .expect("a level's probes fit u32")
+            .min(region.capacity);
+        if EXTEND {
+            self.probe_schedule.rebuild(&self.levels);
         }
-        let routes = core::iter::from_fn(|| {
-            loop {
-                let (level, &phi) = next[..levels.len()]
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|&(_, &phi)| phi)
-                    .filter(|&(_, &phi)| phi != u64::MAX)?;
-                let logical_probe_index = probes[level];
-                probes[level] += 1;
-                next[level] = position(level, probes[level] + 1);
-                if is_route(level, logical_probe_index) {
-                    assert!(
-                        logical_probe_index < QUERY_PROBE_LIMIT,
-                        "Elastic query-probe convention exhausted"
-                    );
-                    return Some((level, logical_probe_index, phi));
-                }
-            }
-        });
-        self.probe_schedule.extend(levels, inside, routes);
-        for (region, probes) in self.levels[..self.scheduled_levels as usize]
-            .iter_mut()
-            .zip(probes)
-        {
-            region.scheduled_probes = u16::try_from(probes).expect("Elastic probe count fits u16");
-        }
-        self.probe_high_water = (self.probe_high_water & HIGH_WATER_FLAGS)
-            | u32::try_from(high_water).expect("Elastic query cap fits u32");
     }
 }

@@ -828,37 +828,6 @@ pub(crate) const fn elastic_phi(i: u128, j: u128) -> Result<u128, PhiError> {
     Ok((encoded << (1 + i_bits)) | i)
 }
 
-#[inline]
-fn spread_low_16(mut value: u32) -> u32 {
-    value = (value | value << 8) & 0x00ff_00ff;
-    value = (value | value << 4) & 0x0f0f_0f0f;
-    value = (value | value << 2) & 0x3333_3333;
-    (value | value << 1) & 0x5555_5555
-}
-
-/// Constant-time encoder for Elastic's reachable production coordinates.
-#[inline]
-pub(crate) fn elastic_phi_bounded(i: u32, j: u64) -> Option<u64> {
-    if i == 0 || j == 0 {
-        return None;
-    }
-    let j = u16::try_from(j).ok()?;
-    let j_bits = u16::BITS - j.leading_zeros();
-    let i_bits = u32::BITS - i.leading_zeros();
-    let pair_bits = j_bits.checked_mul(2)?;
-    let encoded_bits = pair_bits.checked_add(1)?.checked_add(i_bits)?;
-    if encoded_bits > u64::BITS {
-        return None;
-    }
-    let pair_mask = (1_u64 << pair_bits).wrapping_sub(1);
-    let data = u64::from(spread_low_16(u32::from(j)));
-    let markers = 0xaaaa_aaaa_u64 & pair_mask;
-    let pairs = data | markers;
-    pairs
-        .checked_shl(i_bits.checked_add(1)?)
-        .map(|prefix| prefix | u64::from(i))
-}
-
 /// Inverts the exact self-delimiting image produced by [`elastic_phi`].
 ///
 /// Values outside that image return `None`. A syntactically decoded candidate

@@ -13,10 +13,8 @@ use crate::raw::iter::OccupiedIndices;
 
 use super::live_count::LiveCount;
 use super::metadata::{self, SummaryBin};
-use super::route::QUERY_PROBE_LIMIT;
 use super::schedule::SENTINEL_LEVEL;
 
-const _: () = assert!(QUERY_PROBE_LIMIT <= u16::MAX as u64);
 const _: () = assert!(MAX_LEVELS < SENTINEL_LEVEL as usize);
 
 /// Descriptor for one sub-array `A_i`: metadata and cached pointers into
@@ -33,10 +31,11 @@ pub(crate) struct Level<T> {
     pub(super) capacity: u32,
     /// The words a settled insert's search reads of this level.
     pub(super) search: LevelSearch,
-    /// Leading paper probes of this level the lookup schedule covers: a
-    /// placement within them needs no schedule extension. Zero for a level
-    /// the schedule holds no routes for.
-    pub(super) scheduled_probes: u16,
+    /// Leading probes of this level the lookup schedule covers: the
+    /// smallest power of two that reaches every probe a placement of this
+    /// epoch took in the level, up to its capacity. Zero for a level that
+    /// took none.
+    pub(super) scheduled_probes: u32,
     /// Case 2's threshold: half the reserve of `capacity`
     /// ([`ReserveFraction::floor_half_reserved`]).
     pub(super) half_reserve: u32,

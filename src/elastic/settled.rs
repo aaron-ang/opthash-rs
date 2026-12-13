@@ -15,7 +15,6 @@ use super::ElasticTable;
 use super::level::{self, Level, SETTLED_PROBE};
 use super::metadata::SummaryBin;
 use super::placement::PlacementCase;
-use super::route::LEVEL_PROBE_LIMIT;
 use super::scheduler::BatchTarget;
 
 /// A free slot of a level, with the level's words a write of it reads.
@@ -201,23 +200,27 @@ where
     }
 
     /// The paper's insertion case for `target`, its budget capped at the
-    /// level's scheduled probes, and [`SettledPlan::fallback`]. `None` when
-    /// no probe is left to search.
+    /// level's scheduled probes and at the most a
+    /// [`settled_word`](level::settled_word) counts, and
+    /// [`SettledPlan::fallback`]. `None` when no probe is left to search.
     #[inline]
     pub(super) fn settled_case(
         &self,
         target: BatchTarget,
     ) -> Option<(PlacementCase<'_, K, V>, u16, Option<u16>)> {
         let case = self.placement_case(target)?;
-        let budget = case.region.scheduled_probes;
+        let scheduled = |region: &Level<SlotEntry<K, V>>| {
+            u16::try_from(region.scheduled_probes).unwrap_or(u16::MAX)
+        };
+        let budget = scheduled(case.region);
         let budget = u16::try_from(case.budget).map_or(budget, |own| own.min(budget));
         if budget == 0 {
             return None;
         }
         let fallback = case.fallback.and_then(|next| {
             // What the general search gives the case's level.
-            let own = case.budget.min(*LEVEL_PROBE_LIMIT.get(case.level)?);
-            let scheduled = self.levels.get(next)?.scheduled_probes;
+            let own = case.budget.min(u64::from(case.region.capacity));
+            let scheduled = scheduled(self.levels.get(next)?);
             (u64::from(budget) == own && scheduled != 0).then_some(scheduled)
         });
         Some((case, budget, fallback))

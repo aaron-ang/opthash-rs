@@ -533,7 +533,8 @@ pub(crate) fn assert_hash_panic_during_resize_keeps_every_entry<P>(
 /// candidates. Each exhaustion must end in a rebuild that restores paper
 /// placement, never in a permanent full-scan mode.
 ///
-/// `exceptional` reports whether the backend is in its full-scan fallback.
+/// `exceptional` reports whether the backend is in its full-scan fallback;
+/// a backend without one passes `|_| false`.
 pub(crate) fn assert_pop_first_churn_restores_paper_placement<P>(exceptional: impl Fn(&P) -> bool)
 where
     P: TableBackend<u64, u64, Hasher = FixedHashBuilder, Alloc = Global>,

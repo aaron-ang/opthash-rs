@@ -63,8 +63,6 @@ where
             max_insertions: generation.max_insertions,
             epoch,
             reserve_fraction,
-            probe_high_water: generation.probe_high_water,
-            scheduled_levels: generation.scheduled_levels,
             uncounted: generation.uncounted,
             hash_builder,
             alloc,
@@ -74,12 +72,10 @@ where
     /// Resets placement, lookup, and filter state once every level is empty.
     pub(super) fn reset_after_clear(&mut self) {
         self.scheduler.reset();
-        self.probe_high_water = super::empty_high_water(self.scheduler.settled_limit);
-        self.scheduled_levels = 0;
         for level in &mut self.levels {
             level.scheduled_probes = 0;
         }
-        self.probe_schedule.rewind(0);
+        self.probe_schedule.rebuild(&self.levels);
         self.clear_membership();
     }
 
@@ -126,11 +122,11 @@ where
         transition: EpochTransition,
     ) -> Result<(), TryReserveError> {
         let generation = ElasticGeneration::try_for(geometry, self.reserve_fraction, &self.alloc)?;
-        let used_exceptional_placement = rebuild::rebuild(self, generation);
-        self.epoch.start_epoch(
-            transition,
-            transition == EpochTransition::PlacementRecovery || used_exceptional_placement,
-        );
+        rebuild::rebuild(self, generation);
+        // The placements raised the levels' scheduled probes; the schedule
+        // takes them all at once.
+        self.probe_schedule.rebuild(&self.levels);
+        self.epoch.start(transition);
         Ok(())
     }
 

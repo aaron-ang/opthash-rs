@@ -81,8 +81,6 @@ pub struct ElasticGeneration<K, V> {
     pub(super) max_insertions: usize,
     pub(super) scheduler: BatchScheduler,
     pub(super) arena: Arena,
-    pub(super) probe_high_water: u32,
-    pub(super) scheduled_levels: u32,
     pub(super) probe_schedule: ProbeSchedule,
     pub(super) membership: MembershipRegion,
     pub(super) metadata_scale: u64,
@@ -161,8 +159,6 @@ impl<K, V> ElasticGeneration<K, V> {
             metadata_scale: MetadataPlace::scale(membership.words),
             metadata_words: geometry::metadata_words(&arena, membership),
             arena,
-            probe_high_water: super::empty_high_water(settled_limit),
-            scheduled_levels: 0,
             probe_schedule,
             membership,
         }

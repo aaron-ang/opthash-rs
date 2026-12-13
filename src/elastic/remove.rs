@@ -13,7 +13,6 @@ use crate::raw::hint;
 use super::ElasticTable;
 use super::level;
 use super::live_count::Uncounted;
-use super::lookup::ScheduleSearch;
 use super::route::PreparedElasticRoute;
 
 impl<K, V, S, A> ElasticTable<K, V, S, A>
@@ -40,9 +39,9 @@ where
     }
 
     /// [`map::TableBackend::take`] with the removed pair handed through
-    /// `project`. Both ways off the common path leave before anything is
-    /// written and end in one call that returns the answer itself, so the
-    /// removal keeps nothing across it.
+    /// `project`. The removal that makes delete maintenance due leaves
+    /// before anything is written and ends in one call that returns the
+    /// answer itself, so the removal keeps nothing across it.
     #[allow(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn take_as<Q, R>(
@@ -70,13 +69,10 @@ where
             filter,
             |_, slot, entry, control| (slot, entry, control),
         );
-        let (slot, entry, control) = match walked {
-            ScheduleSearch::Hit(hit) if !self.scheduler.next_removal_is_due() => hit,
-            ScheduleSearch::Absent => return None,
-            ScheduleSearch::Hit(_) | ScheduleSearch::Unresolved => {
-                return self.take_off_schedule(key, hash, key_fingerprint, project);
-            }
-        };
+        let (slot, entry, control) = walked?;
+        if self.scheduler.next_removal_is_due() {
+            return self.take_by_location(key, hash, key_fingerprint, project);
+        }
         self.scheduler.note_removal();
         // SAFETY: the walk hands on an occupied slot of one of this table's
         // levels, which `&mut self` borrows alone. The tombstone below keeps
@@ -102,12 +98,11 @@ where
         Some(project(removed.key, removed.value))
     }
 
-    /// [`Self::take_as`] by location: for a key the walk left unresolved,
-    /// and for the removal that makes delete maintenance due, which walks
-    /// to its key again.
+    /// [`Self::take_as`] by location, for the removal that makes delete
+    /// maintenance due, which walks to its key again.
     #[cold]
     #[inline(never)]
-    fn take_off_schedule<Q, R>(
+    fn take_by_location<Q, R>(
         &mut self,
         key: &Q,
         hash: u64,
@@ -118,16 +113,12 @@ where
         Q: Hash + Equivalent<K> + ?Sized,
     {
         let prepared = PreparedElasticRoute::new(hash);
-        let location = if self.walk_ends_unresolved() {
-            self.find_by_full_scan(key, key_fingerprint, |level, slot, _| (level, slot))?
-        } else {
-            self.find_by_exact_schedule(
-                key,
-                prepared,
-                |_| key_fingerprint,
-                |level, slot, _| (level, slot),
-            )?
-        };
+        let location = self.find_by_exact_schedule(
+            key,
+            prepared,
+            |_| key_fingerprint,
+            |level, slot, _| (level, slot),
+        )?;
         let (key, value) = map::TableBackend::remove(self, location);
         Some(project(key, value))
     }
