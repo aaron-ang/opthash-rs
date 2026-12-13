@@ -224,6 +224,17 @@ impl<T> Level<T> {
         self.capacity - live <= self.half_reserve
     }
 
+    /// Whether the level, holding `live` entries, takes a new key: more than
+    /// half its reserve is free. A trace without deletes never fills a level
+    /// past that, since case 2 leaves the current level there and the next
+    /// level's batch ends below it. Under deletes the level counts as full
+    /// there, so every search of a level runs over a free fraction above
+    /// half its reserve.
+    #[inline]
+    pub(super) fn has_room(&self, live: u32) -> bool {
+        !self.low(live)
+    }
+
     /// Tombstones exceed [`capacity::tombstone_cleanup_threshold`], so the
     /// table owes a same-size cleanup epoch: at its next delete maintenance,
     /// or at the insert after one that reuses a tombstone of this level.

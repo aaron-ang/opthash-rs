@@ -54,8 +54,8 @@ where
     /// Retries placement on every other batch target, shallowest first.
     /// Batches follow the live count, so after deletes the active pair can be
     /// one that earlier batches filled while other levels have room again.
-    /// A trace without deletes gets here only when the bootstrap level is
-    /// full, or when case 2 finds the next level full.
+    /// A trace without deletes gets here only when the bootstrap level has
+    /// no room, or when case 2 finds none in the next level.
     pub(super) fn choose_slot_on_other_targets(
         &self,
         probe: PreparedElasticProbe,
@@ -64,7 +64,7 @@ where
         let has_room = |level: usize| {
             self.levels
                 .get(level)
-                .is_some_and(|l| l.free_slots(self.live_in(l)) > 0)
+                .is_some_and(|l| l.has_room(self.live_in(l)))
         };
         let pairs = self.levels.len().saturating_sub(1);
         core::iter::once(BatchTarget::Bootstrap)
@@ -150,7 +150,7 @@ where
     /// yields the first free slot among `level`'s first `budget` probes and
     /// the one-based probe that reached it. A level's probes are a
     /// permutation of its slots, so a search stops at its capacity, and a
-    /// level with no free slot by its counts is not searched.
+    /// level without [`Level::has_room`] is not searched.
     #[allow(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn choose_slot_with(
@@ -166,7 +166,7 @@ where
         } = self.placement_case(target)?;
         // One search site serves every case, so the search inlines once.
         let (slot, paper_probe) = loop {
-            if region.free_slots(self.live_in(region)) != 0 {
+            if region.has_room(self.live_in(region)) {
                 let probes = budget.min(u64::from(region.capacity));
                 if let Some(found) = first_vacancy(level, probes) {
                     break found;

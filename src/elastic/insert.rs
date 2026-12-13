@@ -166,15 +166,18 @@ where
     }
 
     /// [`Self::choose_slot_on_other_targets`] of a key `target` has no slot
-    /// for, below the insertion limit: some level then has a free slot,
-    /// and a search of a level runs through all of its slots.
+    /// for, below the insertion limit. The levels' halves of their reserves
+    /// add up to no more than the table's reserve, so some level then has
+    /// [`Level::has_room`](super::level::Level::has_room). Bootstrap reaches
+    /// level zero and the pair that ends at a deeper level reaches it or a
+    /// shallower one with room, and a search runs through a level's slots.
     fn place_on_other_target(
         &self,
         prepared: PreparedElasticRoute,
         target: BatchTarget,
     ) -> ExactPlacement {
         self.choose_slot_on_other_targets(prepared.probe, target)
-            .expect("a level with a free slot takes the key on some target")
+            .expect("a level with room takes the key on some target")
     }
 
     /// Write a new entry and update placement and batch metadata. `EXTEND`

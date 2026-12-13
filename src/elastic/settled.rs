@@ -154,7 +154,8 @@ where
     /// where that fill changes either: where the level a budgeted case
     /// searches comes down to half its reserve or to a free fraction with
     /// another budget, where the level it falls back to comes down to a
-    /// quarter free, or where the level another case searches is full.
+    /// quarter free, or where the level another case searches comes down to
+    /// half its reserve.
     /// Counting every insert against both levels ends it no later.
     pub(super) fn settled_plan(&self) -> Option<SettledPlan> {
         let end = self
@@ -180,8 +181,8 @@ where
                     ))
                 }
             }
-            // Until the level is full.
-            _ => free,
+            // Until the level comes down to half its reserve.
+            _ => free.saturating_sub(region.half_reserve),
         };
         let holds_for = if fallback.is_some() {
             let next = &self.levels[case.level + 1];

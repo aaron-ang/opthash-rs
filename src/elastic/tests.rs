@@ -403,7 +403,18 @@ fn settled_limit_is_zero_without_the_bounds_a_settled_insert_assumes() {
 #[cfg_attr(miri, ignore)]
 fn elastic_placement_matches_the_scalar_paper_model() {
     assert_exact_trace(8, 3, [0, 1, 2, 1523, 2540, 2541, 2542]);
-    for &(n, reserve_exponent) in &[(32, 4), (64, 6), (256, 8)] {
+    // The small reserves too, where a level's room ends nearest the fill
+    // its batches give it.
+    let cases = [
+        (32, 4),
+        (64, 6),
+        (256, 8),
+        (1_024, 1),
+        (1_024, 2),
+        (4_096, 1),
+        (4_096, 3),
+    ];
+    for &(n, reserve_exponent) in &cases {
         let target = PaperConfig::new(n, reserve_exponent)
             .unwrap()
             .max_insertions();
@@ -412,6 +423,30 @@ fn elastic_placement_matches_the_scalar_paper_model() {
             reserve_exponent,
             (0..target).map(|identity| identity as u64),
         );
+        assert_exact_trace(n, reserve_exponent, (0..target as u64).map(scattered));
+    }
+}
+
+/// The room every level keeps, past half its reserve, adds up to at least
+/// the table's insertion limit, so a table below the limit has a level
+/// with room.
+#[test]
+fn the_levels_room_covers_the_insertion_limit() {
+    for reserve_exponent in 1..=24 {
+        let reserve = ReserveFraction::from_exponent(reserve_exponent).unwrap();
+        for bits in 1..usize::BITS.min(41) {
+            let n = 1_usize << bits;
+            let config = PaperConfig::new(n, reserve_exponent).unwrap();
+            let room: usize = config
+                .elastic_plan()
+                .level_lengths()
+                .map(|length| length - reserve.floor_half_reserved(length))
+                .sum();
+            assert!(
+                room >= config.max_insertions(),
+                "{n} slots, 2^-{reserve_exponent}"
+            );
+        }
     }
 }
 
@@ -3216,8 +3251,8 @@ fn walked_placement(
 
 /// Removes a key and inserts it again, over and over, in a table at
 /// `live` keys, and checks each insert against [`walked_placement`].
-/// Returns the inserts that found the gate's plan gone for a full level and
-/// those that settled.
+/// Returns the inserts that found the gate's plan gone for a level without
+/// room and those that settled.
 fn assert_churn_places_where_the_walk_does(live: u64, pairs: u64) -> (u64, u64) {
     let mut map: FixedElasticHashMap<u64, u64> = FixedElasticHashMap::with_capacity(896);
     assert_eq!(map.table().max_insertions, 896);
@@ -3233,7 +3268,7 @@ fn assert_churn_places_where_the_walk_does(live: u64, pairs: u64) -> (u64, u64) 
         let hash = table.hash_builder.hash_one(key);
         let probe = PreparedElasticRoute::new(hash).probe;
         let case = table.settled_case(table.scheduler.target_at(table.live()));
-        if case.is_some_and(|(case, ..)| table.live_in(case.region) == case.region.capacity) {
+        if case.is_some_and(|(case, ..)| !case.region.has_room(table.live_in(case.region))) {
             assert_eq!(table.settled_plan(), None);
             full += 1;
         }
@@ -3555,4 +3590,43 @@ fn table_is_usable_while_its_storage_is_detached() {
     test_support::assert_usable_while_storage_detached::<
         ElasticTable<u64, String, test_support::FixedHashBuilder>,
     >();
+}
+
+/// Random deletes and inserts at full load keep every level's searches short:
+/// a level that comes down to half its reserve takes no new key, so no level
+/// fills to the end and no mark grows toward the level size.
+#[test]
+fn churn_at_full_load_keeps_the_schedule_short() {
+    let mut map: FixedElasticHashMap<u64, u64> = FixedElasticHashMap::with_capacity(28_672);
+    let capacity = map.capacity();
+    let mut live: Vec<u64> = (0..capacity as u64).collect();
+    for &key in &live {
+        map.insert(key, key);
+    }
+    let rounds = 4 * capacity;
+    let mut draw = 3_u64;
+    let mut generation = map.epoch().generation;
+    let mut rebuilds = 0;
+    for next_key in (capacity as u64..).take(rounds) {
+        let index = usize::try_from(lcg_next(&mut draw) >> 33).unwrap() % live.len();
+        let key = live.swap_remove(index);
+        assert_eq!(map.remove(&key), Some(key));
+        map.insert(next_key, next_key);
+        live.push(next_key);
+        if map.epoch().generation != generation {
+            rebuilds += 1;
+            generation = map.epoch().generation;
+        }
+        let table = map.table();
+        for level in &table.levels {
+            assert!(
+                level.scheduled_probes <= 1_024,
+                "mark {} in a level of {}",
+                level.scheduled_probes,
+                level.capacity
+            );
+        }
+        assert!(table.probe_schedule.routes().len() <= 2_048);
+    }
+    assert!(rebuilds <= rounds / capacity + 1, "{rebuilds} rebuilds");
 }
