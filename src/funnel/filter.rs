@@ -71,26 +71,29 @@ pub(super) use level_bin::WideLevelBin;
 mod level_bin {
     use core::num::NonZeroU32;
 
-    use super::{FilterUnit, unit_records};
+    use super::{FilterUnit, UNIT_BIN_BITS, unit_records};
 
     /// A filter unit that records a key, as loaded: its level bin in the top
-    /// half, where the leading zeros of the unit are the index of the bin's
-    /// shallowest level, and its membership bits below. The first-match walk
-    /// steps the head by those counts; the head has an entry for every count
-    /// a unit that is not zero can have.
+    /// half, never empty, and its membership bits below. The leading zeros
+    /// of the unit are therefore the index of the bin's shallowest level,
+    /// at most [`OVERFLOW_LEVEL`](super::OVERFLOW_LEVEL). The first-match
+    /// walk steps the head by those counts, and the head has an entry for
+    /// each.
     #[derive(Clone, Copy)]
     pub(in crate::funnel) struct WideLevelBin(NonZeroU32);
 
     impl WideLevelBin {
-        /// `unit` if it holds a membership bit of `bits`. Such a unit is not
-        /// zero, and every insert that sets a membership bit records a level
-        /// with it, so its bin is not empty either.
+        /// `unit` if it holds a membership bit of `bits`. Its bin is not
+        /// empty: a unit is only ever cleared whole, copied from another
+        /// table's, or written by [`recording`](super::recording), which
+        /// sets a level-bin bit with each membership bit.
         #[inline]
         pub(in crate::funnel) const fn of_recording_unit(
             unit: FilterUnit,
             bits: u32,
         ) -> Option<Self> {
             if unit_records(unit, bits) {
+                debug_assert!(unit & UNIT_BIN_BITS != 0);
                 // SAFETY: a unit with a set bit is not zero.
                 Some(Self(unsafe { NonZeroU32::new_unchecked(unit) }))
             } else {
@@ -158,6 +161,17 @@ pub(super) const UNIT_BIN_BITS: FilterUnit = !((1 << MEMBERSHIP_BITS) - 1);
 #[inline]
 pub(super) const fn unit_of(bits: u32, levels: u16) -> FilterUnit {
     bits | (levels as FilterUnit) << MEMBERSHIP_BITS
+}
+
+/// `unit` once it records a key with membership bit `bits` at `level_bit`.
+/// Every record of a key goes through here, so a unit that holds a
+/// membership bit holds a level-bin bit too, as [`WideLevelBin`] requires.
+#[inline]
+pub(super) fn recording(unit: FilterUnit, bits: u32, level_bit: u16) -> FilterUnit {
+    debug_assert!(level_bit.is_power_of_two());
+    let recorded = unit | unit_of(bits, level_bit);
+    debug_assert_ne!(recorded & UNIT_BIN_BITS, 0);
+    recorded
 }
 
 /// A table's filter tail: where it sits in the arena, and its base address.
@@ -272,12 +286,12 @@ where
     /// exceptional recovery places outside their walk.
     #[inline]
     pub(super) fn record_membership(&mut self, membership: MembershipSlot, level_bit: u16) {
-        debug_assert!(level_bit.is_power_of_two());
         if self.membership.region.words != 0 {
             // SAFETY: as in `membership_gate`; `&mut self` makes the borrow
             // exclusive.
             unsafe {
-                *self.membership_ptr().add(membership.index) |= unit_of(membership.bits, level_bit);
+                let unit = self.membership_ptr().add(membership.index);
+                *unit = recording(*unit, membership.bits, level_bit);
             }
         }
     }

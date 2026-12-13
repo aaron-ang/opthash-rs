@@ -17,9 +17,10 @@ use crate::raw::config::GROUP_SIZE;
 use crate::raw::simd;
 
 /// Entries of [`FunnelTable::head`]: one for each count of leading zeros a
-/// [`WideLevelBin`](super::filter::WideLevelBin) can have, which is never zero. A level-bin bit's count is
-/// its level's index.
-pub(super) const HEAD_ENTRIES: usize = u32::BITS as usize;
+/// [`WideLevelBin`](super::filter::WideLevelBin) can have. Its bin is never
+/// empty, so the count is the index of a level-bin bit: its level's for a
+/// level below [`OVERFLOW_LEVEL`], and that index for the overflow bit.
+pub(super) const HEAD_ENTRIES: usize = OVERFLOW_LEVEL + 1;
 
 /// One level as the first-match lookup and the head placement read it: its
 /// draw, and where its buckets start in the control and entry arrays, so
@@ -110,9 +111,8 @@ impl<T> Copy for HeadLevel<T> {}
 
 /// Writes `head` as the head of a table with `shape` over `storage`: an
 /// entry for each level that owns a level-bin bit, addressing the head
-/// groups of its buckets, then one for the overflow bit, and absent ones for
-/// the counts no bin leads with. A shape without slots has no level, so all
-/// its level entries are absent. Every entry that is no level draws bucket
+/// groups of its buckets, then an absent one for the overflow bit. A shape
+/// without slots has no level, so all its level entries are absent. Every entry that is no level draws bucket
 /// zero at the group of [`CTRL_PADDING`](super::bucket::CTRL_PADDING) that ends the control array: a scan
 /// of it finds no entry and no EMPTY lane, so its data address is never read
 /// through.
@@ -329,7 +329,7 @@ where
         debug_assert_eq!(head_left, self.head_left);
         // SAFETY: `recorded` is this key's filter unit, and `&mut self`
         // makes the access exclusive.
-        unsafe { *recorded = unit | filter::unit_of(membership.bits, vacancy.level_bit) };
+        unsafe { *recorded = filter::recording(unit, membership.bits, vacancy.level_bit) };
         self.head_left = head_left - 1;
         // SAFETY: the vacancy is a lane of the storage. Its control is the
         // last store: after the entry it names, and where the per-level

@@ -1857,8 +1857,7 @@ fn smallest_shapes_agree_with_a_model_map_through_every_transition() {
 /// A recorded unit's leading zeros, as the first-match walk reads them, name
 /// the head entry of its bin's shallowest level whatever its membership bits:
 /// the level's own for a level with a bit, and the absent one after them for
-/// the overflow bit. A unit that records no key is not walked, and one whose
-/// bin is empty leads to an absent entry.
+/// the overflow bit. A unit that records no key is not walked.
 #[test]
 fn a_wide_bin_leads_with_the_index_of_its_shallowest_level() {
     let lead = |levels: u16| {
@@ -1883,13 +1882,6 @@ fn a_wide_bin_leads_with_the_index_of_its_shallowest_level() {
     assert_eq!(lead(OVERFLOW_LEVEL_BIT), OVERFLOW_LEVEL);
     assert!(WideLevelBin::of_recording_unit(filter::unit_of(0, u16::MAX), 1).is_none());
     assert!(WideLevelBin::of_recording_unit(filter::unit_of(1, u16::MAX), 2).is_none());
-    for bits in [1, (1 << MEMBERSHIP_BITS) - 1] {
-        let lead = WideLevelBin::of_recording_unit(filter::unit_of(bits, 0), bits)
-            .unwrap()
-            .get()
-            .leading_zeros() as usize;
-        assert!((OVERFLOW_LEVEL..HEAD_ENTRIES).contains(&lead));
-    }
 }
 
 /// The head is the one [`write_head_levels`] derives from the table's own
@@ -3298,23 +3290,23 @@ fn first_match_lookup_agrees_with_the_ordered_walk_whenever_it_answers() {
                     .first_match(&key, probe, recorded)
                     .map(|found| table.slot_of(found.lane));
                 let found = scan.ok();
-                // An empty bin and the overflow bit each end on an absent
-                // entry, whatever the membership bits; neither finds
-                // anything.
-                let ends_on = |levels: u16, bits: u32| {
-                    let unit = WideLevelBin::of_recording_unit(filter::unit_of(bits, levels), bits)
-                        .unwrap();
+                // The overflow bit alone ends on an absent entry, whatever
+                // the membership bits, and finds nothing.
+                let overflow_only = |bits: u32| {
+                    let unit = WideLevelBin::of_recording_unit(
+                        filter::unit_of(bits, OVERFLOW_LEVEL_BIT),
+                        bits,
+                    )
+                    .unwrap();
                     table
                         .first_match(&key, probe, unit)
                         .map(|found| table.slot_of(found.lane))
                 };
                 for bits in [1, 1 << (MEMBERSHIP_BITS - 1)] {
-                    for levels in [0, OVERFLOW_LEVEL_BIT] {
-                        assert!(
-                            ends_on(levels, bits).is_err_and(HeadLevel::is_absent),
-                            "n {n} d {d} index {index}"
-                        );
-                    }
+                    assert!(
+                        overflow_only(bits).is_err_and(HeadLevel::is_absent),
+                        "n {n} d {d} index {index}"
+                    );
                 }
                 if scan.map_or_else(|last| table.unmatched_is_absent(last), |_| true) {
                     assert_eq!(found, walk, "n {n} d {d} index {index}");
@@ -3334,19 +3326,18 @@ fn first_match_lookup_agrees_with_the_ordered_walk_whenever_it_answers() {
     }
 }
 
-/// The first-match walk takes any unit that is not zero: an empty bin, bits
-/// under the bin, every bit. It ends on the head entry of the bin's lowest
-/// set bit, or on the entry of the unit's leading zeros for an empty bin; a
+/// The first-match walk takes any unit whose bin is not empty, whatever its
+/// membership bits. It ends on the head entry of the bin's lowest set bit; a
 /// key it finds is where the ordered walk finds it, and bits added to a
 /// key's own unit do not hide the key. On a shape whose buckets fit a group
 /// and on one whose buckets have tails.
 #[test]
 fn first_match_walks_any_half_word_to_the_entry_of_its_lowest_bit() {
     const HALVES: [u32; 8] = [
-        1,
-        1 << 15,
+        0x0001_0001,
+        0x0001_8000,
         1 << 16,
-        0x0000_FFFF,
+        0x0001_FFFF,
         0x8000_0001,
         0x5555_5555,
         0xDEAD_BEEF,
@@ -3374,10 +3365,7 @@ fn first_match_walks_any_half_word_to_the_entry_of_its_lowest_bit() {
                 recorded.is_some_and(|levels| table.first_match(&key, probe, levels).is_ok());
             found_in_head += usize::from(in_head);
             for half in HALVES.into_iter().chain(HALVES.map(|half| half | own)) {
-                let lowest = match half & UNIT_BIN_BITS {
-                    0 => half.leading_zeros() as usize,
-                    bin => (u32::BITS - 1 - bin.trailing_zeros()) as usize,
-                };
+                let lowest = (u32::BITS - 1 - (half & UNIT_BIN_BITS).trailing_zeros()) as usize;
                 let unit = WideLevelBin::of_recording_unit(half, half).unwrap();
                 match table.first_match(&key, probe, unit) {
                     Ok(found) => {

@@ -208,11 +208,9 @@ where
         debug_assert_ne!(self.shape.n, 0);
         // The leading zeros of the unit are the index of its bin's
         // shallowest level. The overflow bit reaches an absent entry: it
-        // stands where the level past the last recorded one would. A unit
-        // whose bin is empty leads with a membership bit, which reaches an
-        // absent entry too.
-        // None of these is a level, and each scans the group past the slots,
-        // which matches nothing.
+        // stands where the level past the last recorded one would. That
+        // entry is no level, and it scans the group past the slots, which
+        // matches nothing.
         let unit = levels.get();
         // The walk steps a pointer to the table itself and reads the head
         // at its offset from there, so the head's address is never formed.
@@ -225,9 +223,9 @@ where
         macro_rules! take_level {
             () => {{
                 // SAFETY: the distances stepped so far add up to the index
-                // of a set bit of the unit, which is one of the head's
-                // `HEAD_ENTRIES` entries, and they outlive the borrow of
-                // `self`.
+                // of a set bit of the unit's bin, at most `OVERFLOW_LEVEL`,
+                // so they name one of the head's `HEAD_ENTRIES` entries,
+                // which outlive the borrow of `self`.
                 unsafe { &*stepped.wrapping_byte_add(mem::offset_of!(Self, head)) }
             }};
         }
@@ -263,8 +261,8 @@ where
         // the entry the walk stands on, and with the first cleared at the
         // top. The membership half is dropped first, so only levels follow;
         // the first step read through it, as a recorded unit's leading
-        // zeros are its bin's. A unit is not zero, so the distance is below
-        // its width.
+        // zeros are its bin's. The bin is not empty, so the distance is
+        // below its width.
         let mut pending = ((unit & UNIT_BIN_BITS) << distance) & !SHALLOWEST_LEVEL;
         while pending != 0 {
             distance = pending.leading_zeros();
@@ -282,9 +280,8 @@ where
     /// given the head entry it scanned last. Otherwise the walk past the
     /// head decides: the key may sit outside its walk, in a bucket's tail,
     /// or in a level the head does not hold. The scan ends at an absent entry
-    /// exactly when the bin records such a level, or records none: the
-    /// overflow bit is the last it reaches, and the entry an empty bin's
-    /// membership bit leads to is absent.
+    /// exactly when the bin records such a level: the overflow bit is the
+    /// last it reaches.
     #[inline]
     pub(super) fn unmatched_is_absent(&self, last: &HeadLevel<SlotEntry<K, V>>) -> bool {
         !last.is_absent() && !self.walk_unmatched
