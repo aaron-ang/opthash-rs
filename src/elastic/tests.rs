@@ -2207,6 +2207,14 @@ fn inserts_count_through_removals_clears_copies_and_growth() {
             let copy = table.clone_table();
             assert_counters_match_controls(&copy);
             assert_eq!(copy.epoch_snapshot(), table.epoch_snapshot());
+            assert_eq!(copy.live(), model.len());
+            for (&key, &value) in &model {
+                let hash = copy.hash_builder.hash_one(key);
+                assert_eq!(
+                    copy.find_entry(&key, hash).map(|entry| entry.value),
+                    Some(value)
+                );
+            }
         }
         grown += u32::from(table.total_slots > slots);
         assert_eq!(table.live(), model.len());
