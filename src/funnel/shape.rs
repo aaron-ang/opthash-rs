@@ -278,7 +278,7 @@ impl FunnelShape {
             unpadded += bucket_count * plan.beta();
             multiplier = multiplier.wrapping_mul(prf.level_step());
         }
-        // The head placement walks its levels unchecked.
+        // The placement walk reads the head's levels unchecked.
         if levels.len() <= OVERFLOW_LEVEL {
             return Err(ShapeError::Infeasible);
         }

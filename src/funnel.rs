@@ -69,19 +69,15 @@ pub struct FunnelTable<K, V, S = DefaultHashBuilder, A: Allocator + Clone = Glob
     /// layout already holds.
     wide_group: bool,
     /// The lanes of a bucket's last group; see [`FunnelShape::last_lanes`].
-    /// Next to [`Self::head_left`], which the head placement reads with it.
     last_lanes: u64,
-    /// Inserts the head placement may still make: no more than the
-    /// insertion limit less the entry count. Deletes leave it as it is, and
-    /// [`Self::reopen_head`] adds the room they made once it runs out, so
-    /// that placement tests and counts with one word.
-    head_left: usize,
-    /// The levels the first-match lookup and the head placement walk, with
-    /// their addresses in [`Self::storage`]; see [`write_head_levels`](head::write_head_levels).
+    /// The entry count plus [`Self::uncounted_deletes`]; see
+    /// [`Self::entries`]. An insert counts itself here alone.
+    placed: usize,
+    /// The levels the first-match lookup and the placement walk read, with
+    /// their addresses in [`Self::storage`]; see
+    /// [`write_head_levels`](head::write_head_levels).
     /// Rewritten whenever the shape or the storage is replaced.
     head: [HeadLevel<SlotEntry<K, V>>; HEAD_ENTRIES],
-    /// The entry count plus [`Self::head_left`]; see [`Self::entries`].
-    entries_base: usize,
     shape: FunnelShape,
     hash_builder: S,
     reserve_fraction: ReserveFraction,
@@ -268,23 +264,24 @@ where
     fn place_unique(&mut self, entry: SlotEntry<K, V>, key_hash: u64) -> bool {
         let probe = self.prf.prepare(key_hash);
         let membership = self.membership_slot(key_hash);
-        // Until the head placements run out an entry goes where the common
-        // insert puts an absent key.
         let unit = self.membership_gate_at(membership).unit;
-        // SAFETY: the unit was read at the key's slot, with no write since.
-        let placed =
-            unsafe { self.place_through_head(&entry.key, &entry.value, membership, unit, probe) };
-        if placed.is_some() {
-            // The table took both.
-            mem::forget(entry);
-            return false;
-        }
         let key_fingerprint = probe.fingerprint();
-        let (vacancy, exceptional) = match self.search_vacancy(probe) {
-            Some(vacancy) => (vacancy, false),
-            None => (self.vacancy_outside_walk(), true),
+        let (lane, exceptional) = match self.search_vacancy(probe) {
+            Some(lane) => (lane, false),
+            None => (self.lane_of(self.vacancy_outside_walk()), true),
         };
-        self.place_new_entry(vacancy, entry.key, entry.value, membership, key_fingerprint);
+        // SAFETY: the walk or the search just found the lane, and the unit
+        // was read at the key's filter location, with no write since.
+        unsafe {
+            self.place_new_entry(
+                lane,
+                entry.key,
+                entry.value,
+                membership,
+                unit,
+                key_fingerprint,
+            );
+        }
         if exceptional {
             self.exceptional_placement = true;
         }
@@ -407,24 +404,12 @@ where
 
     #[inline]
     fn insert_for_vacant(&mut self, key: K, value: V, vacant: FunnelVacant) -> usize {
-        // An absent key goes where the insert puts one: the first free lane
-        // of the head walk, which is the placement walk's slot, while the
-        // head has placements left.
         let membership = self.membership_slot(vacant.hash);
         let unit = self.membership_gate_at(membership).unit;
-        if self.head_left == 0 {
-            self.reopen_head();
+        match self.try_insert_absent_in_head(key, value, vacant.hash, membership, unit) {
+            Ok(slot) => slot,
+            Err((key, value)) => self.insert_absent(key, value, vacant.hash),
         }
-        let probe = self.prf.prepare(vacant.hash);
-        // SAFETY: slot and unit were read just above, with no write since.
-        let placed = unsafe { self.place_through_head(&key, &value, membership, unit, probe) };
-        if let Some(lane) = placed {
-            // The table took both.
-            mem::forget(key);
-            mem::forget(value);
-            return self.slot_of(lane);
-        }
-        self.insert_for_vacant_by_walk(key, value, vacant.hash)
     }
 
     // Forced inline with the shell's insert: the common insert then runs in
@@ -436,22 +421,19 @@ where
         K: Hash + Eq,
     {
         // A key the filter never recorded is absent, so it needs no duplicate
-        // search. That common insert calls nothing; every other case is the
-        // general insert's.
+        // search. That common insert calls nothing unless it must grow or its
+        // walk leaves the head; every other case is the general insert's.
         let membership = self.membership_slot(hash);
-        let unit = self.membership_gate_at(membership).unit;
-        if !filter::unit_records(unit, membership.bits) {
-            let probe = self.prf.prepare(hash);
-            // SAFETY: slot and unit were read just above, with no write
-            // since.
-            if unsafe { self.place_through_head(&key, &value, membership, unit, probe) }.is_some() {
-                // The table took both.
-                mem::forget(key);
-                mem::forget(value);
-                return None;
+        let gate = self.membership_gate_at(membership);
+        let Some(levels) = gate.recorded() else {
+            if let Err((key, value)) =
+                self.try_insert_absent_in_head(key, value, hash, membership, gate.unit)
+            {
+                self.insert_absent(key, value, hash);
             }
-        }
-        self.insert_general(key, value, hash, membership.index, unit)
+            return None;
+        };
+        self.insert_general(key, value, hash, levels)
     }
 
     // Forced inline with the shell's removal, as the lookups are.

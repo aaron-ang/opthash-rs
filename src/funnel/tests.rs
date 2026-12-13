@@ -10,7 +10,6 @@ use super::filter::{
     MEMBERSHIP_BITS, OVERFLOW_LEVEL, OVERFLOW_LEVEL_BIT, UNIT_BIN_BITS, WideLevelBin,
 };
 use super::lifecycle::{FUNNEL_PROBE_SEED, FUNNEL_RESEED_STEP};
-use super::placement::Vacancy;
 use super::shape::LevelShape;
 use super::storage::FunnelScanMode;
 use super::*;
@@ -33,18 +32,6 @@ std::thread_local! {
     /// Placement walks to report exhausted, whatever they find: each entry
     /// is the walks to let through before the next, the last entry first.
     static FORCED_EXHAUSTIONS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
-    /// Whether the head declines every placement, leaving each to the walk.
-    static HEAD_CLOSED: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Whether the head declines every placement, as [`close_head`] set.
-pub(super) fn head_closed() -> bool {
-    HEAD_CLOSED.with(Cell::get)
-}
-
-/// Closes the head to placements on this thread, so every placement walks.
-fn close_head(closed: bool) {
-    HEAD_CLOSED.with(|head| head.set(closed));
 }
 
 /// Walks to let through before each forced exhaustion, in order.
@@ -52,8 +39,13 @@ fn force_exhaustions(gaps: &[usize]) {
     FORCED_EXHAUSTIONS.with_borrow_mut(|left| *left = gaps.iter().rev().copied().collect());
 }
 
-fn forced_exhaustions_left() -> usize {
+pub(super) fn forced_exhaustions_left() -> usize {
     FORCED_EXHAUSTIONS.with_borrow(Vec::len)
+}
+
+/// Counts a placement walk that no forced exhaustion could take.
+pub(super) fn count_walk() {
+    VACANCY_WALKS.with(|walks| walks.set(walks.get() + 1));
 }
 
 /// Counts a placement walk, and takes a forced exhaustion if one is due.
@@ -206,7 +198,7 @@ enum VacantPath {
 }
 
 #[test]
-fn vacant_paths_place_without_a_walk_unless_the_table_grows() {
+fn vacant_paths_place_with_one_walk_or_grow_first() {
     use VacantPath::{Entry, GetOrInsertKey, TryInsert};
 
     for path in [Entry, TryInsert, GetOrInsertKey] {
@@ -243,14 +235,13 @@ fn vacant_paths_place_without_a_walk_unless_the_table_grows() {
             let walks = VACANCY_WALKS.with(Cell::get);
             let label = format!("{path:?} full={full} tombstone={tombstone}");
             if full {
-                // Rebuild places each old key from the head walk; the new key
-                // needs its own fresh walk.
+                // The rebuild walks for each old key, then the new key walks.
                 assert!(comparisons.load(Ordering::Relaxed) > 0, "{label}");
-                assert_eq!(walks, 1, "{label}");
+                assert_eq!(walks, live + 1, "{label}");
                 assert!(map.capacity() > capacity, "{label}");
             } else {
                 assert_eq!(comparisons.load(Ordering::Relaxed), 1, "{label}");
-                assert_eq!(walks, 0, "{label}: the head takes the key");
+                assert_eq!(walks, 1, "{label}");
                 assert_eq!(map.capacity(), capacity, "{label}");
             }
             assert_eq!(map.len(), live + 1, "{label}");
@@ -267,7 +258,7 @@ fn vacant_paths_place_without_a_walk_unless_the_table_grows() {
 fn fill_walk(table: &mut FunnelTable<u64, u64, IdentityBuildHasher>, hash: u64, first: u64) {
     let mut key = first;
     while let Walked::Vacant(_) = ordered_walk(table, &u64::MAX, hash) {
-        table.insert_for_vacant_by_walk(key, key, hash);
+        table.insert_absent(key, key, hash);
         assert!(table.entries() < table.shape.max_insertions);
         key += 1;
     }
@@ -290,10 +281,9 @@ fn entry_search_checks_exceptional_hits_before_reporting_a_key_absent() {
 }
 
 /// A key the filter rejects reaches its vacant entry unsearched, and the
-/// entry's insert then places it through the head walk: no comparison and
-/// no general placement walk.
+/// entry's insert then places it with one placement walk and no comparison.
 #[test]
-fn vacant_entry_filter_rejection_places_through_the_head_walk() {
+fn vacant_entry_filter_rejection_places_with_one_walk() {
     let comparisons = Arc::new(AtomicUsize::new(0));
     let key = CountingKey {
         id: 1,
@@ -301,11 +291,9 @@ fn vacant_entry_filter_rejection_places_through_the_head_walk() {
     };
     let mut map = FunnelHashMap::with_capacity_and_hasher(64, test_support::fixed_hasher());
     VACANCY_WALKS.with(|walks| walks.set(0));
-    let open = map.table().head_left;
     assert_eq!(*map.entry(key.clone()).or_insert(10), 10);
     assert_eq!(comparisons.load(Ordering::Relaxed), 0);
-    assert_eq!(VACANCY_WALKS.with(Cell::get), 0);
-    assert_eq!(map.table().head_left, open - 1);
+    assert_eq!(VACANCY_WALKS.with(Cell::get), 1);
     assert_eq!(map.get(&key), Some(&10));
 }
 
@@ -328,8 +316,9 @@ fn exhausted_vacant_entry_rebuilds_and_walks_again_before_exceptional_placement(
     // rehashes them, so the walk after it finds a vacancy in the funnel.
     assert_eq!(
         VACANCY_WALKS.with(Cell::get),
-        2,
-        "the walk that finds no vacancy, and the walk after the rebuild"
+        old_len + 2,
+        "the walk that finds no vacancy, one per key the rebuild places, and \
+         the walk after the rebuild"
     );
     assert_eq!(table.entries(), old_len + 1);
     assert_ne!(table.prf, old_seed);
@@ -352,13 +341,13 @@ fn exhausted_walk_redraws_at_the_same_size_then_grows() {
     let mut table = raw_table(512, 3);
     let keys: Vec<u64> = (1..=16).map(spread).collect();
     for &key in &keys {
-        table.insert_for_vacant_by_walk(key, key, key);
+        table.insert_absent(key, key, key);
     }
     let (prf, epoch) = (table.prf, table.epoch_snapshot());
     let absent = spread(99);
     // The first walk, then the walk after the same-size redraw.
     force_exhaustions(&[0, 0]);
-    let inserted = table.insert_for_vacant_by_walk(absent, 0, absent);
+    let inserted = table.insert_absent(absent, 0, absent);
     assert_eq!(forced_exhaustions_left(), 0);
 
     assert!(table.shape.n > 512);
@@ -389,15 +378,13 @@ fn shrink_redraw_grows_no_larger_than_the_table_it_shrank() {
         .map(spread)
         .collect();
     for &key in &keys {
-        table.insert_for_vacant_by_walk(key, key, key);
+        table.insert_absent(key, key, key);
     }
     // Every survivor walks, so the second gap reaches midway through the
     // redraw.
-    close_head(true);
     let half = keys.len() / 2;
     force_exhaustions(&[half, keys.len() - 1]);
     table.shrink_to(0);
-    close_head(false);
     assert_eq!(forced_exhaustions_left(), 0);
     assert!(table.shape.n < before, "the shrink stands");
     assert!(table.exceptional_placement, "the redraw fell through");
@@ -421,19 +408,17 @@ fn rebuild_with_a_displaced_survivor_redraws_then_grows() {
             .map(spread)
             .collect();
         for &key in &keys {
-            table.insert_for_vacant_by_walk(key, key, key);
+            table.insert_absent(key, key, key);
         }
         let (prf, epoch) = (table.prf, table.epoch_snapshot());
         // Midway through each rebuild, where the first free slot, which a
-        // forced exhaustion takes, lies outside the survivor's walk. With the
-        // head closed every survivor walks, so the second gap reaches midway
-        // through the redraw.
-        close_head(true);
+        // forced exhaustion takes, lies outside the survivor's walk. Every
+        // survivor walks, so the second gap reaches midway through the
+        // redraw.
         let half = keys.len() / 2;
         force_exhaustions(&[half, keys.len() - 1][..forced]);
         VACANCY_WALKS.with(|walks| walks.set(0));
         table.resize_with_transition(target, EpochTransition::ExplicitResize);
-        close_head(false);
         assert_eq!(forced_exhaustions_left(), 0, "forced {forced}");
         assert_eq!(
             VACANCY_WALKS.with(Cell::get),
@@ -513,8 +498,8 @@ fn epoch_started_without_a_rebuild_leaves_earlier_deletes_behind() {
     let mut table = raw_table(512, 3);
     let (hash, other) = (42, 7);
     let (absent, gone) = (u64::MAX, u64::MAX - 1);
-    table.insert_for_vacant_by_walk(gone, gone, other);
-    table.insert_for_vacant_by_walk(hash, hash, hash);
+    table.insert_absent(gone, gone, other);
+    table.insert_absent(hash, hash, hash);
     fill_walk(&mut table, hash, 1_000);
     let prf = table.prf;
     assert!(map::TableBackend::take(&mut table, &gone, other).is_some());
@@ -600,13 +585,13 @@ fn budget_shape(budget: usize, d: u32) -> FunnelShape {
 /// would put the key, and records the epoch as having placed a key outside
 /// its funnel.
 fn plant<V>(table: &mut FunnelTable<u64, V, IdentityBuildHasher>, slot: usize, key: u64, value: V) {
-    table.place_new_entry(
-        table.vacancy_at(slot),
-        key,
-        value,
-        table.membership_slot(key),
-        table.prf.prepare(key).fingerprint(),
-    );
+    let membership = table.membership_slot(key);
+    let unit = table.membership_gate_at(membership).unit;
+    let lane = table.lane_of(table.vacancy_at(slot));
+    let key_fingerprint = table.prf.prepare(key).fingerprint();
+    // SAFETY: the callers plant into free slots of the storage, and the unit
+    // was just read at the key's filter location.
+    unsafe { table.place_new_entry(lane, key, value, membership, unit, key_fingerprint) };
     table.exceptional_placement = true;
 }
 
@@ -823,7 +808,6 @@ fn replace_key_leaves_the_table_of_a_present_key_as_it_was() {
                 table.entries(),
                 table.tombstone_bound(),
                 table.stale_membership(),
-                table.head_left,
             ],
             map::TableBackend::epoch_snapshot(table),
         )
@@ -873,7 +857,7 @@ fn frameless_insert_places_and_records_like_the_placement_walk() {
                 map::TableBackend::insert(&mut inline, key, index, key),
                 None
             );
-            let slot = walked.insert_for_vacant_by_walk(key, index, key);
+            let slot = walked.insert_absent(key, index, key);
             assert_eq!(
                 inline.find(&key, key),
                 Some(slot),
@@ -985,10 +969,9 @@ where
 
     let mut walked = raw_table_of::<u64, V>(n, d);
     for &(key, value) in &survivors {
-        walked.insert_for_vacant_by_walk(key, value, key);
+        walked.insert_absent(key, value, key);
     }
     assert_eq!(rebuilt.entries(), survivors.len(), "n {n} d {d}");
-    assert_eq!(rebuilt.head_left, walked.head_left, "n {n} d {d}");
     assert_eq!(tombstone_controls(&rebuilt), 0);
     assert!(
         controls_and_filter(&rebuilt) == controls_and_filter(&walked),
@@ -1025,7 +1008,7 @@ fn churn_places_like_the_placement_walk_and_never_rebuilds() {
         let generation = table.epoch_snapshot().generation;
         let mut fresh = budget;
         let threshold = capacity::tombstone_cleanup_threshold(table.shape.n);
-        let (mut taken_back, mut reopened, mut refreshed, mut past_threshold) = (0, 0, 0, 0);
+        let (mut taken_back, mut at_limit, mut refreshed, mut past_threshold) = (0, 0, 0, 0);
         for turn in 0..3 * table.shape.max_insertions {
             let pairs = if turn % 7 == 6 { 2 } else { 1 };
             let mut removed = Vec::new();
@@ -1051,19 +1034,11 @@ fn churn_places_like_the_placement_walk_and_never_rebuilds() {
                 };
                 let key = spread(index);
                 let probe = table.prf.prepare(key);
-                let walk = table.search_vacancy(probe).unwrap();
-                // A key with no free lane in the head goes by the walk.
-                if let Some(head) = table.first_free_in_head(probe) {
-                    assert_eq!(
-                        walk.slot,
-                        table.slot_of(NonNull::new(head.lane).unwrap()),
-                        "n {n} turn {turn}"
-                    );
-                }
+                let walk = table.vacancy_of(table.search_vacancy(probe).unwrap());
                 // SAFETY: the walk's slot is below the storage capacity.
                 let control = unsafe { table.storage.control_at(walk.slot) };
                 taken_back += usize::from(control == CTRL_TOMBSTONE);
-                reopened += usize::from(table.head_left == 0);
+                at_limit += usize::from(table.placed >= table.shape.max_insertions);
                 past_threshold += usize::from(table.tombstone_bound() > threshold);
                 assert_eq!(
                     map::TableBackend::insert(&mut table, key, index, key),
@@ -1091,7 +1066,7 @@ fn churn_places_like_the_placement_walk_and_never_rebuilds() {
         assert_ne!(taken_back, 0, "n {n} fill {fill}");
         assert_ne!(refreshed, 0, "n {n} fill {fill}");
         assert_ne!(past_threshold, 0, "n {n} fill {fill}");
-        assert_ne!(reopened, 0, "n {n} fill {fill}");
+        assert_ne!(at_limit, 0, "n {n} fill {fill}");
         for (key, value) in &model {
             let slot = table.find(key, *key).unwrap();
             assert_eq!(table.find_entry(key, *key).unwrap().value, *value);
@@ -1128,7 +1103,7 @@ fn insert_at_the_limit_fills_the_room_a_delete_made_and_then_grows() {
             Some((gone, turn * 97))
         );
         let key = spread(budget + turn);
-        let walk = table.search_vacancy(table.prf.prepare(key)).unwrap();
+        let walk = table.vacancy_of(table.search_vacancy(table.prf.prepare(key)).unwrap());
         assert_eq!(map::TableBackend::insert(&mut table, key, turn, key), None);
         assert_eq!(table.find(&key, key), Some(walk.slot));
         assert_eq!(table.shape.slots, slots, "turn {turn}");
@@ -1187,7 +1162,7 @@ fn vacant_entry_insert_places_like_the_placement_walk() {
             let slot = enter(&mut entered, key, index);
             assert_eq!(
                 slot,
-                walked.insert_for_vacant_by_walk(key, index, key),
+                walked.insert_absent(key, index, key),
                 "n {n} d {d} index {index}"
             );
             assert_eq!(entered.find_for_entry(&key, key).ok(), Some(slot));
@@ -1201,16 +1176,13 @@ fn vacant_entry_insert_places_like_the_placement_walk() {
             }
         }
         // Removed keys, which the filter still records, and new ones in turn.
-        let mut without_walk = 0;
         for (turn, index) in (0..budget).step_by(4).enumerate() {
             let index = if turn % 2 == 0 { index } else { budget + index };
             let key = spread(index);
-            VACANCY_WALKS.with(|walks| walks.set(0));
             let slot = enter(&mut entered, key, index);
-            without_walk += usize::from(VACANCY_WALKS.with(Cell::get) == 0);
             assert_eq!(
                 slot,
-                walked.insert_for_vacant_by_walk(key, index, key),
+                walked.insert_absent(key, index, key),
                 "n {n} d {d} index {index}"
             );
             assert_eq!(entered.find_for_entry(&key, key).ok(), Some(slot));
@@ -1221,7 +1193,6 @@ fn vacant_entry_insert_places_like_the_placement_walk() {
                 "n {n} d {d}"
             );
         }
-        assert!(without_walk != 0 || entered.shape.n == 0, "n {n} d {d}");
         assert_eq!(controls_and_filter(&entered), controls_and_filter(&walked));
     }
 }
@@ -1286,13 +1257,13 @@ struct DifferentialCoverage {
     overwrites: usize,
     wide_buckets: bool,
     narrow_buckets: bool,
-    /// Inserts of an absent key that the head walk placed.
-    head_placements: usize,
-    /// Head placements that took a tombstone.
+    /// Inserts of an absent key below the budget.
+    placements: usize,
+    /// Placements that took a tombstone.
     tombstone_placements: usize,
-    /// Inserts of an absent key below the budget into a head that had no
-    /// placement left until the insert counted the deletes before it.
-    reopened_head_inserts: usize,
+    /// Placements that counted the deletes before them to stay below the
+    /// insertion limit.
+    settled_placements: usize,
     /// Checks of a table holding deletes its counters had yet to see.
     uncounted_deletes: usize,
 }
@@ -1340,9 +1311,6 @@ fn assert_matches_model(
 ) {
     assert_eq!(table.entries(), model.len());
     assert!(table.entries() <= table.shape.max_insertions);
-    // The head never has more placements left than the limit less the
-    // entries.
-    assert!(table.head_left <= table.shape.max_insertions.saturating_sub(model.len()));
     // The tombstone bound holds with the uncounted deletes added, and no
     // delete ran past the threshold it had to settle at.
     assert!(table.tombstone_bound() >= tombstone_controls(table));
@@ -1428,11 +1396,9 @@ fn tombstone_controls<K, V, S>(table: &FunnelTable<K, V, S>) -> usize {
 
 /// Inserts `key`, which the model held `previous` for. Where the placement
 /// walk puts an absent key is read off the table before the insert runs,
-/// and an insert that keeps the storage must have stored the key there:
-/// through the head, whose first free lane is that slot whenever the head
-/// has one, or by the walk itself. Returns whether the insert rebuilt the
-/// table.
-fn insert_checking_the_head_walk(
+/// and an insert that keeps the storage must have stored the key there.
+/// Returns whether the insert rebuilt the table.
+fn insert_checking_the_walk(
     table: &mut DifferentialTable,
     key: HashedKey,
     value: u64,
@@ -1443,7 +1409,10 @@ fn insert_checking_the_head_walk(
     let probe = table.prf.prepare(key.hash);
     let storage = table.storage.ctrl_ptr();
     let below_budget = table.entries() < table.shape.max_insertions;
-    let walk = table.search_vacancy(probe);
+    let walk = (table.shape.n != 0)
+        .then(|| table.search_vacancy(probe))
+        .flatten()
+        .map(|lane| table.vacancy_of(lane));
     // The scalar walk decides both: the slot of a present key, and the
     // vacancy of an absent one. It misses only a key outside its funnel.
     match ordered_walk(table, &key, key.hash) {
@@ -1459,25 +1428,15 @@ fn insert_checking_the_head_walk(
             }
         }
     }
-    // The head takes an absent key below the budget.
-    let head = (previous.is_none() && below_budget && table.shape.n != 0)
-        .then(|| table.first_free_in_head(probe))
-        .flatten();
-    if let Some(head) = &head {
-        let slot = table.slot_of(NonNull::new(head.lane).unwrap());
-        assert_eq!(
-            walk,
-            Some(Vacancy {
-                slot,
-                level_bit: head.level_bit
-            }),
-            "{key:?}"
-        );
-        // SAFETY: `slot` is below the storage capacity.
-        let control = unsafe { table.storage.control_at(slot) };
+    if previous.is_none()
+        && below_budget
+        && let Some(vacancy) = walk
+    {
+        // SAFETY: the slot is below the storage capacity.
+        let control = unsafe { table.storage.control_at(vacancy.slot) };
         coverage.tombstone_placements += usize::from(control == CTRL_TOMBSTONE);
-        coverage.reopened_head_inserts += usize::from(table.head_left == 0);
-        coverage.head_placements += 1;
+        coverage.settled_placements += usize::from(table.placed >= table.shape.max_insertions);
+        coverage.placements += 1;
     }
     assert_eq!(table.insert(key, value, key.hash), previous, "{key:?}");
     // A rebuild allocates the new storage before it frees the old.
@@ -1579,8 +1538,7 @@ fn run_differential(
                 && slots != 0
                 && table.shape.slots - table.entries() > threshold
                 && tombstone_controls(&table) > threshold;
-            let rebuilt =
-                insert_checking_the_head_walk(&mut table, key, value, previous, &mut coverage);
+            let rebuilt = insert_checking_the_walk(&mut table, key, value, previous, &mut coverage);
             // Only an absent key's insert rebuilds, and never at the same
             // size under the same seed, which is a cleanup.
             assert!(!(rebuilt && previous.is_some()), "step {step}");
@@ -1660,9 +1618,9 @@ fn operation_streams_agree_with_a_model_map_and_the_ordered_walk() {
             coverage.overwrites > 0,
             coverage.zero_word_keys,
             !coverage.exceptional,
-            coverage.head_placements > 0,
+            coverage.placements > 0,
             coverage.tombstone_placements > 0,
-            coverage.reopened_head_inserts > 0,
+            coverage.settled_placements > 0,
             coverage.uncounted_deletes > 0,
         );
     }
@@ -1926,7 +1884,7 @@ fn inserts_place_like_the_placement_walk_around_every_removal() {
     }
     fn check(map: &Map, model: &BTreeMap<u64, u64>) {
         let table = map.table();
-        assert!(table.head_left <= table.shape.max_insertions - map.len());
+        assert!(table.placed <= table.shape.max_insertions);
         assert!(table.tombstone_bound() >= tombstone_lanes(map));
         assert_eq!(map.len(), model.len());
         for (key, value) in model {
@@ -1943,7 +1901,6 @@ fn inserts_place_like_the_placement_walk_around_every_removal() {
     // placement walk's vacancy from before it.
     struct Stream {
         next: u64,
-        through_head: usize,
         around_tombstones: usize,
     }
     impl Stream {
@@ -1954,9 +1911,10 @@ fn inserts_place_like_the_placement_walk_around_every_removal() {
                 let hash = map.hasher().hash_one(key);
                 let table = map.table();
                 let probe = table.prf.prepare(hash);
-                let (storage, walk) = (table.storage.ctrl_ptr(), table.search_vacancy(probe));
-                let through_head = table.entries() < table.shape.max_insertions
-                    && table.first_free_in_head(probe).is_some();
+                let storage = table.storage.ctrl_ptr();
+                let walk = table
+                    .search_vacancy(probe)
+                    .map(|lane| table.vacancy_of(lane));
                 let tombstones = tombstone_lanes(map);
                 assert_eq!(map.insert(key, self.next), None);
                 model.insert(key, self.next);
@@ -1964,10 +1922,7 @@ fn inserts_place_like_the_placement_walk_around_every_removal() {
                 if table.storage.ctrl_ptr() == storage {
                     let slot = walk.unwrap().slot;
                     assert_eq!(table.find(&key, hash), Some(slot), "key {key}");
-                    self.through_head += usize::from(through_head);
                     self.around_tombstones += usize::from(tombstone_lanes(map) < tombstones);
-                } else {
-                    assert!(!through_head, "key {key}");
                 }
                 check_step(map, model);
             }
@@ -1978,7 +1933,6 @@ fn inserts_place_like_the_placement_walk_around_every_removal() {
     let mut model = BTreeMap::new();
     let mut stream = Stream {
         next: 0,
-        through_head: 0,
         around_tombstones: 0,
     };
     stream.insert(&mut map, &mut model, 150);
@@ -2019,7 +1973,6 @@ fn inserts_place_like_the_placement_walk_around_every_removal() {
     check(&clone, &clone_model);
     let mut clone_stream = Stream {
         next: 1 << 40,
-        through_head: 0,
         around_tombstones: 0,
     };
     clone_stream.insert(&mut clone, &mut clone_model, 20);
@@ -2029,10 +1982,7 @@ fn inserts_place_like_the_placement_walk_around_every_removal() {
     map.shrink_to_fit();
     check(&map, &model);
     assert_eq!(tombstone_lanes(&map), 0);
-    assert_eq!(
-        map.table().head_left,
-        map.table().shape.max_insertions - map.len()
-    );
+    assert_eq!(map.table().placed, map.len());
     stream.insert(&mut map, &mut model, 20);
 
     // A drain run to its end, a clear, and a clear after removals.
@@ -2052,7 +2002,7 @@ fn inserts_place_like_the_placement_walk_around_every_removal() {
     map.clear();
     model.clear();
     check(&map, &model);
-    assert_ne!(map.table().head_left, 0);
+    assert_eq!(map.table().placed, 0);
 
     // Churn through tombstone reuse and growth.
     stream.insert(&mut map, &mut model, 100);
@@ -2065,16 +2015,14 @@ fn inserts_place_like_the_placement_walk_around_every_removal() {
     stream.insert(&mut map, &mut model, 400);
     check(&map, &model);
     check(&clone, &clone_model);
-    assert_ne!(stream.through_head, 0);
     assert_ne!(stream.around_tombstones, 0);
     assert_ne!(clone_stream.around_tombstones, 0);
 }
 
-/// The head placement copies an absent key and its value into the table,
-/// and the insert then gives both up without dropping them: each drops
+/// An insert moves an absent key and its value into the table: each drops
 /// once, with the table.
 #[test]
-fn head_placement_takes_key_and_value_without_dropping_either() {
+fn insert_takes_key_and_value_without_dropping_either() {
     // Counted in a static, not behind a pointer the key or value owns, so
     // a second drop is a wrong count and not a use after free.
     static DROPS: AtomicUsize = AtomicUsize::new(0);
@@ -2101,23 +2049,20 @@ fn head_placement_takes_key_and_value_without_dropping_either() {
     const ENTRIES: usize = 100;
     let tracked = |id| Tracked { id };
     let mut map = FunnelHashMap::with_capacity_and_hasher(128, test_support::fixed_hasher());
-    let open = map.table().head_left;
     for id in 0..ENTRIES as u64 {
         assert!(map.insert(tracked(id), tracked(id)).is_none());
     }
-    // Every insert went through the head.
-    assert_eq!(map.table().head_left, open - ENTRIES);
     assert_eq!(DROPS.load(Ordering::Relaxed), 0);
     drop(map);
     assert_eq!(DROPS.load(Ordering::Relaxed), 2 * ENTRIES);
 }
 
-/// The head placement walks the levels that own a level-bin bit without
-/// asking whether each exists, so every shape must have them all, and each
+/// The placement walk reads the levels that own a level-bin bit through the
+/// head without asking whether each exists, so every shape must have them all, and each
 /// head entry the walk reads must address groups of the storage.
 #[test]
 #[cfg_attr(miri, ignore = "builds a table for each of thousands of shapes")]
-fn every_shape_has_the_levels_the_head_placement_walks() {
+fn every_shape_has_the_levels_the_placement_walk_reads_through_the_head() {
     for d in geometry::MIN_FUNNEL_RESERVE_EXPONENT..=8 {
         let reserve = reserve(d);
         let levels = 4 * d as usize + 10;
@@ -2312,7 +2257,9 @@ fn vacancy_walk_matches_the_ordered_walk_for_absent_keys() {
             let probe = FunnelPrf::new(FUNNEL_PROBE_SEED).prepare(hash);
             let exact = ordered_walk(table, &key, hash);
             assert_eq!(
-                table.search_vacancy(probe),
+                table
+                    .search_vacancy(probe)
+                    .map(|lane| table.vacancy_of(lane)),
                 exact.vacant().map(|slot| table.vacancy_at(slot)),
                 "{label} key={key}"
             );
@@ -2532,7 +2479,7 @@ fn funnel_search_reaches_primary_and_alternating_fallback_in_order() {
             Walked::Vacant(slot)
         );
         let placed = table.search_vacancy(table.prf.prepare(identity));
-        assert_eq!(placed.map(|vacancy| vacancy.slot), Some(slot));
+        assert_eq!(placed.map(|lane| table.slot_of(lane.ctrl)), Some(slot));
     }
     fn occupy(table: &mut Table, slot: usize, key: u64, fingerprint: u8) {
         if control::is_free(table.storage.checked_control(slot)) {
@@ -2638,7 +2585,7 @@ fn level_bits_follow_slot_levels_into_the_special_arrays() {
 fn exact_geometry_sums_to_n() {
     let mut table = raw_table(512, 3);
     for key in 0..128_u64 {
-        table.insert_for_vacant_by_walk(key, key, key);
+        table.insert_absent(key, key, key);
     }
     let ordinary_slots = table
         .shape
@@ -2719,8 +2666,8 @@ fn bulk_delete_cleans_up_a_group_share_of_the_slots_early() {
 #[test]
 fn tombstone_before_a_duplicate_does_not_hide_the_duplicate() {
     let mut table = raw_table(144, 3);
-    let first = table.insert_for_vacant_by_walk(100, 1, 42);
-    let second = table.insert_for_vacant_by_walk(200, 2, 42);
+    let first = table.insert_absent(100, 1, 42);
+    let second = table.insert_absent(200, 2, 42);
     assert_ne!(first, second);
     let _ = map::TableBackend::remove(&mut table, first);
 
@@ -2729,7 +2676,7 @@ fn tombstone_before_a_duplicate_does_not_hide_the_duplicate() {
     assert_eq!(tombstone_controls(&table), 1);
     assert_eq!(table.find(&200, 42), Some(second));
 
-    let reused = table.insert_for_vacant_by_walk(300, 3, 42);
+    let reused = table.insert_absent(300, 3, 42);
     assert_eq!(reused, first);
     assert_eq!(tombstone_controls(&table), 0);
 }
@@ -2833,10 +2780,6 @@ fn panicking_hasher_during_resize_rolls_back_uncounted_deletes() {
     assert_eq!(tombstone_controls(&table) as u64, REMOVED);
     assert_eq!(table.stale_membership() as u64, REMOVED);
     assert_eq!(map::TableBackend::epoch_snapshot(&table), before);
-    assert_eq!(
-        table.head_left,
-        table.shape.max_insertions.saturating_sub(table.entries())
-    );
     for id in 0..INSERTED {
         assert_eq!(
             map::TableBackend::find_entry(&table, &key_of(id), id).map(|entry| entry.value),

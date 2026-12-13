@@ -36,8 +36,7 @@ where
         let (arena, storage, membership) = storage::try_allocate_storage(&shape, &alloc)?;
         let mut table = Self {
             head: [HeadLevel::UNWRITTEN; HEAD_ENTRIES],
-            entries_base: 0,
-            head_left: 0,
+            placed: 0,
             wide_bucket: shape.wide_bucket(),
             wide_group: shape.wide_group(),
             last_lanes: shape.last_lanes(),

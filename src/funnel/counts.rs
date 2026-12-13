@@ -1,4 +1,4 @@
-//! The entry count, the head's placements left, and the delete countdown.
+//! The entry count and the delete countdown.
 
 use core::hash::{BuildHasher, Hash};
 
@@ -15,7 +15,7 @@ where
 {
     #[inline]
     pub(super) fn entries(&self) -> usize {
-        self.entries_base - self.head_left - self.uncounted_deletes()
+        self.placed - self.uncounted_deletes()
     }
 
     /// Deletes since the counts were last settled, which the entry,
@@ -46,10 +46,9 @@ where
         self.settle_left == 0
     }
 
-    /// Sets the entry count, and with it [`Self::head_left`]. Also restores
-    /// that word after a change to the shape, moves the uncounted deletes
-    /// into the counts they belong to, and sets [`Self::settle_left`] to the
-    /// deletes that cannot yet reach the threshold of
+    /// Sets the entry count. Also moves the uncounted deletes into the
+    /// counts they belong to, and sets [`Self::settle_left`] to the deletes
+    /// that cannot yet reach the threshold of
     /// [`Self::refresh_stale_membership`].
     pub(super) fn set_entries(&mut self, entries: usize) {
         let deletes = self.uncounted_deletes();
@@ -57,8 +56,7 @@ where
             self.stale_membership = self.stale_membership.saturating_add(deletes);
             self.epoch.note_deletes(deletes);
         }
-        self.head_left = self.shape.max_insertions.saturating_sub(entries);
-        self.entries_base = entries + self.head_left;
+        self.placed = entries;
         let left = membership::refresh_deletes(self.shape.max_insertions)
             .saturating_sub(self.stale_membership);
         self.settle_left = left + 1;

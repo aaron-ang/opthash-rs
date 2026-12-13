@@ -495,6 +495,7 @@ pub(crate) unsafe trait ArenaSlots<T> {
     ///
     /// `idx < self.capacity()`. The slot should be free (debug-asserted);
     /// overwriting a live value leaks it.
+    #[cfg(test)]
     #[inline]
     unsafe fn write_with_control(&mut self, idx: usize, entry: T, ctrl: u8) {
         // SAFETY: caller keeps `idx` in bounds; the slot is initialized
