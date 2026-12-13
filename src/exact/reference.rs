@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use core::num::{NonZeroU32, NonZeroU64, NonZeroU128, NonZeroUsize};
 
 use super::geometry::{self, FunnelPlan, PaperConfig};
-use super::probe::{self, ProbeDomain, ProbeOracle, RangeReductionError};
+use super::probe::{self, ProbeDomain, ProbeOracle};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ScalarElasticLimits {
@@ -404,7 +404,6 @@ pub(crate) enum ScalarFunnelInsert {
 pub(crate) struct ScalarFunnel<O> {
     plan: FunnelPlan,
     oracle: O,
-    range_word_cap: u32,
     slots: Vec<Option<u64>>,
     levels: Vec<(usize, usize)>,
     primary_offset: usize,
@@ -413,7 +412,7 @@ pub(crate) struct ScalarFunnel<O> {
 }
 
 impl<O: ProbeOracle> ScalarFunnel<O> {
-    pub(crate) fn new(config: PaperConfig, oracle: O, range_word_cap: NonZeroU32) -> Self {
+    pub(crate) fn new(config: PaperConfig, oracle: O) -> Self {
         let plan = config.funnel_plan().unwrap();
         let mut offset = 0;
         let levels = plan
@@ -429,7 +428,6 @@ impl<O: ProbeOracle> ScalarFunnel<O> {
         Self {
             plan,
             oracle,
-            range_word_cap: range_word_cap.get(),
             slots: vec![None; config.n()],
             levels,
             primary_offset,
@@ -438,22 +436,20 @@ impl<O: ProbeOracle> ScalarFunnel<O> {
         }
     }
 
-    fn sample(
-        &self,
-        identity: u64,
-        domain: ProbeDomain,
-        logical_index: u64,
-        upper: usize,
-    ) -> Result<usize, RangeReductionError> {
-        probe::unbiased_probe_index(
-            &self.oracle,
+    /// The index in `[0, upper)` that word `position` of the key's chain
+    /// draws, by multiply-high with no rejection.
+    fn draw(&self, identity: u64, position: usize, upper: usize) -> usize {
+        let word = self.oracle.word(
             identity,
-            domain,
-            logical_index,
-            upper,
-            self.range_word_cap,
-        )
-        .map(|probe| probe.index)
+            ProbeDomain::FunnelChain {
+                position: position as u64,
+            },
+            0,
+            0,
+        );
+        #[allow(clippy::cast_possible_truncation)]
+        let index = ((u128::from(word) * upper as u128) >> u64::BITS) as usize;
+        index
     }
 
     /// The walk's outcome at `location`: a hit, the vacancy it stops at, or
@@ -466,23 +462,14 @@ impl<O: ProbeOracle> ScalarFunnel<O> {
         }
     }
 
-    pub(crate) fn search(
-        &self,
-        identity: u64,
-    ) -> Result<(ScalarFunnelSearch, u128), RangeReductionError> {
+    /// The key's walk: its bucket in each ordinary level, then its primary
+    /// probes, then its two fallback buckets a lane of each in turn. Each
+    /// level, primary probe and fallback choice draws from its own word of
+    /// the key's chain, in that order.
+    pub(crate) fn search(&self, identity: u64) -> (ScalarFunnelSearch, u128) {
         let mut logical_probes = 0_u128;
         for (level, &(offset, bucket_count)) in self.levels.iter().enumerate() {
-            // An ordinary level reduces one word.
-            let word = self.oracle.word(
-                identity,
-                ProbeDomain::FunnelOrdinary {
-                    level: level as u64,
-                },
-                0,
-                0,
-            );
-            #[allow(clippy::cast_possible_truncation)]
-            let bucket = ((u128::from(word) * bucket_count as u128) >> u64::BITS) as usize;
+            let bucket = self.draw(identity, level, bucket_count);
             for slot_in_bucket in 0..self.plan.beta() {
                 logical_probes += 1;
                 let location = ScalarFunnelLocation::Ordinary {
@@ -492,40 +479,31 @@ impl<O: ProbeOracle> ScalarFunnel<O> {
                     global_slot: offset + bucket * self.plan.beta() + slot_in_bucket,
                 };
                 if let Some(found) = self.visit(identity, location) {
-                    return Ok((found, logical_probes));
+                    return (found, logical_probes);
                 }
             }
         }
 
+        let primary_position = self.levels.len();
         for logical_index in 0..self.plan.loglog_ceiling() {
-            let slot = self.sample(
+            let slot = self.draw(
                 identity,
-                ProbeDomain::FunnelSpecialPrimary,
-                logical_index as u64,
+                primary_position + logical_index,
                 self.plan.special_primary_len(),
-            )?;
+            );
             logical_probes += 1;
             let location = ScalarFunnelLocation::SpecialPrimary {
                 slot,
                 global_slot: self.primary_offset + slot,
             };
             if let Some(found) = self.visit(identity, location) {
-                return Ok((found, logical_probes));
+                return (found, logical_probes);
             }
         }
 
-        let bucket_a = self.sample(
-            identity,
-            ProbeDomain::FunnelSpecialFallbackChoiceA,
-            0,
-            self.plan.fallback_bucket_count(),
-        )?;
-        let bucket_b = self.sample(
-            identity,
-            ProbeDomain::FunnelSpecialFallbackChoiceB,
-            0,
-            self.plan.fallback_bucket_count(),
-        )?;
+        let fallback_position = primary_position + self.plan.loglog_ceiling();
+        let [bucket_a, bucket_b] = [fallback_position, fallback_position + 1]
+            .map(|position| self.draw(identity, position, self.plan.fallback_bucket_count()));
         for slot_in_bucket in 0..self.plan.fallback_bucket_width() {
             for bucket in [bucket_a, bucket_b] {
                 logical_probes += 1;
@@ -537,18 +515,15 @@ impl<O: ProbeOracle> ScalarFunnel<O> {
                         + slot_in_bucket,
                 };
                 if let Some(found) = self.visit(identity, location) {
-                    return Ok((found, logical_probes));
+                    return (found, logical_probes);
                 }
             }
         }
-        Ok((ScalarFunnelSearch::Full, logical_probes))
+        (ScalarFunnelSearch::Full, logical_probes)
     }
 
-    pub(crate) fn insert(
-        &mut self,
-        identity: u64,
-    ) -> Result<(ScalarFunnelInsert, u128), RangeReductionError> {
-        let (search, probes) = self.search(identity)?;
+    pub(crate) fn insert(&mut self, identity: u64) -> (ScalarFunnelInsert, u128) {
+        let (search, probes) = self.search(identity);
         let result = match search {
             ScalarFunnelSearch::Hit(location) => ScalarFunnelInsert::Duplicate(location),
             ScalarFunnelSearch::Vacant(_) | ScalarFunnelSearch::Full
@@ -563,7 +538,7 @@ impl<O: ProbeOracle> ScalarFunnel<O> {
             }
             ScalarFunnelSearch::Full => ScalarFunnelInsert::FallbackFull,
         };
-        Ok((result, probes))
+        (result, probes)
     }
 
     pub(crate) const fn len(&self) -> usize {

@@ -41,23 +41,9 @@ impl ProbeOracle for ElasticCycleOracle {
     }
 }
 
+/// Draws index zero from every Funnel chain word.
 #[derive(Debug)]
-struct FunnelFirstBucketOracle {
-    ordinary_bucket_counts: Vec<usize>,
-    primary_len: usize,
-    fallback_bucket_count: usize,
-}
-
-impl FunnelFirstBucketOracle {
-    fn new(config: PaperConfig) -> Self {
-        let plan = config.funnel_plan().unwrap();
-        Self {
-            ordinary_bucket_counts: plan.ordinary_bucket_counts().collect(),
-            primary_len: plan.special_primary_len(),
-            fallback_bucket_count: plan.fallback_bucket_count(),
-        }
-    }
-}
+struct FunnelFirstBucketOracle;
 
 impl ProbeOracle for FunnelFirstBucketOracle {
     fn word(
@@ -67,27 +53,18 @@ impl ProbeOracle for FunnelFirstBucketOracle {
         _logical_probe_index: u64,
         _rejection_index: u32,
     ) -> u64 {
-        let upper = match domain {
-            ProbeDomain::FunnelOrdinary { level } => {
-                let level = usize::try_from(level).expect("test level must fit usize");
-                self.ordinary_bucket_counts[level]
-            }
-            ProbeDomain::FunnelSpecialPrimary => self.primary_len,
-            ProbeDomain::FunnelSpecialFallbackChoiceA
-            | ProbeDomain::FunnelSpecialFallbackChoiceB => self.fallback_bucket_count,
-            ProbeDomain::ElasticOrdinary { .. } => panic!("unexpected Elastic domain"),
+        let ProbeDomain::FunnelChain { .. } = domain else {
+            panic!("unexpected Elastic domain")
         };
-        accepted_word_for_index(0, upper)
+        0
     }
 }
 
 /// A scalar Funnel whose every draw picks bucket or slot zero.
 fn first_bucket_funnel() -> ScalarFunnel<FunnelFirstBucketOracle> {
-    let config = PaperConfig::new(32_768, 3).unwrap();
     ScalarFunnel::new(
-        config,
-        FunnelFirstBucketOracle::new(config),
-        NonZeroU32::new(1).unwrap(),
+        PaperConfig::new(32_768, 3).unwrap(),
+        FunnelFirstBucketOracle,
     )
 }
 
@@ -210,7 +187,7 @@ fn funnel_reference_has_a_hand_checked_level_transition() {
 
     for (identity, slot_in_bucket) in (0_u64..6).zip(0_usize..6) {
         assert_eq!(
-            scalar.insert(identity).unwrap(),
+            scalar.insert(identity),
             (
                 ScalarFunnelInsert::Inserted(ScalarFunnelLocation::Ordinary {
                     level: 0,
@@ -223,7 +200,7 @@ fn funnel_reference_has_a_hand_checked_level_transition() {
         );
     }
     assert_eq!(
-        scalar.insert(6).unwrap(),
+        scalar.insert(6),
         (
             ScalarFunnelInsert::Inserted(ScalarFunnelLocation::Ordinary {
                 level: 1,
@@ -235,7 +212,7 @@ fn funnel_reference_has_a_hand_checked_level_transition() {
         )
     );
     assert_eq!(
-        scalar.insert(6).unwrap(),
+        scalar.insert(6),
         (
             ScalarFunnelInsert::Duplicate(ScalarFunnelLocation::Ordinary {
                 level: 1,
@@ -247,7 +224,7 @@ fn funnel_reference_has_a_hand_checked_level_transition() {
         )
     );
     assert_eq!(
-        scalar.search(99).unwrap(),
+        scalar.search(99),
         (
             ScalarFunnelSearch::Vacant(ScalarFunnelLocation::Ordinary {
                 level: 1,
@@ -264,8 +241,8 @@ fn funnel_reference_has_a_hand_checked_level_transition() {
 fn funnel_reference_reports_len_and_occupied_locations() {
     let mut scalar = first_bucket_funnel();
 
-    scalar.insert(10).unwrap();
-    scalar.insert(20).unwrap();
+    scalar.insert(10);
+    scalar.insert(20);
 
     assert_eq!(scalar.len(), 2);
     assert_eq!(

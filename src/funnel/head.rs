@@ -30,7 +30,7 @@ pub(super) const HEAD_ENTRIES: usize = OVERFLOW_LEVEL + 1;
 // of two on 64-bit targets, so a walk steps between entries by a shift.
 #[repr(C)]
 pub(super) struct HeadLevel<T> {
-    /// See [`FunnelPrf::ordinary_multiplier`](crate::exact::probe::FunnelPrf::ordinary_multiplier); zero for an entry that stands
+    /// See [`FunnelPrf::chain_multiplier`](crate::exact::probe::FunnelPrf::chain_multiplier); zero for an entry that stands
     /// for a level the head does not hold.
     pub(super) multiplier: u64,
     pub(super) buckets: usize,
@@ -172,7 +172,7 @@ where
         &self,
         probe: PreparedFastFunnelProbe,
     ) -> Option<HeadVacancy<SlotEntry<K, V>>> {
-        let mut word = probe.ordinary_first_word(self.prf.level_step());
+        let mut word = probe.chain_word(self.prf.level_step());
         (0..OVERFLOW_LEVEL).find_map(|index| {
             let vacancy = self.first_free_in_head_level(word, index);
             word = word.wrapping_mul(self.prf.level_step());
@@ -192,7 +192,7 @@ where
         index: usize,
     ) -> Option<HeadVacancy<SlotEntry<K, V>>> {
         let level = &self.head[index];
-        let bucket = probe::ordinary_bucket_of_word(word, level.buckets);
+        let bucket = probe::reduce_word(word, level.buckets);
         // Every head entry the walk visits is a level:
         // `FunnelShape::try_from_slots` builds no shape with fewer levels
         // than the walk.
@@ -256,7 +256,7 @@ where
         // its filter has units and `membership.index` is below their count.
         let recorded = unsafe { self.membership_ptr().add(membership.index) };
         let level_step = self.prf.level_step();
-        let mut word = probe.ordinary_first_word(level_step);
+        let mut word = probe.chain_word(level_step);
         // One copy of the step per level, each with a constant index: the
         // walk then keeps no index and checks no bound.
         macro_rules! walk {

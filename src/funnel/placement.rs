@@ -62,9 +62,9 @@ where
         // Each level's word is the level before's times the step, which
         // is what its multiplier makes of the key's folded word.
         let level_step = self.prf.level_step();
-        let mut word = probe.ordinary_first_word(level_step);
+        let mut word = probe.chain_word(level_step);
         for (index, level) in shape.levels.iter().enumerate() {
-            let bucket = probe::ordinary_bucket_of_word(word, level.buckets);
+            let bucket = probe::reduce_word(word, level.buckets);
             word = word.wrapping_mul(level_step);
             // SAFETY: a head group and every group of a tail start before
             // `slots`, and the control array pads a group past `slots`.
@@ -95,7 +95,7 @@ where
     /// returns in registers.
     #[inline(never)]
     fn search_vacancy_special(&self, probe: PreparedFastFunnelProbe) -> Option<usize> {
-        self.shape.find_special_slot(probe, |slot| {
+        self.shape.find_special_slot(self.prf, probe, |slot| {
             // SAFETY: the shape visits only slots inside its special arrays.
             control::is_free(unsafe { self.storage.control_at(slot) }).then_some(true)
         })
@@ -128,7 +128,7 @@ where
             }
         }
         shape
-            .find_special_slot(probe, |slot| visit(slot).then_some(true))
+            .find_special_slot(self.prf, probe, |slot| visit(slot).then_some(true))
             .is_some()
     }
 

@@ -9,17 +9,13 @@ use crate::ReserveFraction;
 use crate::capacity;
 use crate::error::TryReserveError;
 use crate::exact::geometry::{self, PaperConfig};
-use crate::exact::probe::{
-    self, FUNNEL_SPECIAL_FALLBACK_A_BASE, FUNNEL_SPECIAL_FALLBACK_B_BASE,
-    FUNNEL_SPECIAL_PRIMARY_BASE, FunnelPrf, PreparedFastFunnelDomainProbe, PreparedFastFunnelProbe,
-    PreparedProbeRange,
-};
+use crate::exact::probe::{self, FunnelPrf, PreparedFastFunnelProbe};
 use crate::raw::config::GROUP_SIZE;
 use crate::raw::control::CTRL_EMPTY;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct LevelShape {
-    /// See [`FunnelPrf::ordinary_multiplier`].
+    /// See [`FunnelPrf::chain_multiplier`].
     pub(super) multiplier: u64,
     pub(super) buckets: usize,
     pub(super) offset: usize,
@@ -41,10 +37,10 @@ pub(super) struct FunnelShape {
     pub(super) levels: Box<[LevelShape]>,
     pub(super) loglog_ceiling: usize,
     pub(super) primary_offset: usize,
-    pub(super) primary_range: PreparedProbeRange,
+    pub(super) primary_len: usize,
     pub(super) fallback_offset: usize,
     pub(super) fallback_bucket_width: usize,
-    pub(super) fallback_bucket_range: PreparedProbeRange,
+    pub(super) fallback_bucket_count: usize,
     /// Slots of the storage, padding lanes included; `n` counts the rest.
     pub(super) slots: usize,
 }
@@ -91,10 +87,10 @@ impl FunnelShape {
             beta: 0,
             loglog_ceiling: 0,
             primary_offset: 0,
-            primary_range: PreparedProbeRange::empty(),
+            primary_len: 0,
             fallback_offset: 0,
             fallback_bucket_width: 0,
-            fallback_bucket_range: PreparedProbeRange::empty(),
+            fallback_bucket_count: 0,
             slots: 0,
         }
     }
@@ -125,60 +121,33 @@ impl FunnelShape {
         }
     }
 
-    #[inline]
-    pub(super) fn encode_logical_probe(&self, logical_probe: usize) -> u8 {
-        debug_assert!(logical_probe < self.loglog_ceiling);
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "shape construction validates the counter lane"
-        )]
-        {
-            logical_probe as u8
-        }
-    }
-
-    #[inline]
-    pub(super) fn sample(
-        prepared: &PreparedFastFunnelDomainProbe,
-        logical_probe: u8,
-        range: PreparedProbeRange,
-    ) -> Option<usize> {
-        probe::unbiased_prepared_funnel_probe_index_in_range(
-            prepared,
-            logical_probe,
-            range,
-            probe::RANGE_WORD_CAP,
-        )
-        .ok()
-        .map(|probe| probe.index)
-    }
-
     /// Visits primary probes, then alternating fallback bucket slots. The visitor
     /// continues on `None`, accepts on `Some(true)`, and stops on `Some(false)`.
     /// Every visited slot lies inside the primary or fallback array.
+    ///
+    /// The special array's words continue the key's chain under `prf`, the
+    /// oracle the shape's level multipliers come from: one word per primary
+    /// probe after the last level's, then one per fallback choice.
     #[inline]
     pub(super) fn find_special_slot(
         &self,
+        prf: FunnelPrf,
         probe: PreparedFastFunnelProbe,
         mut inspect: impl FnMut(usize) -> Option<bool>,
     ) -> Option<usize> {
-        let primary_probe = probe.prepare_counter_base(FUNNEL_SPECIAL_PRIMARY_BASE);
-        for logical_probe in 0..self.loglog_ceiling {
-            let local = Self::sample(
-                &primary_probe,
-                self.encode_logical_probe(logical_probe),
-                self.primary_range,
-            )?;
-            let slot = self.primary_offset + local;
+        let level_step = prf.level_step();
+        let mut word = probe.chain_word(prf.chain_multiplier(self.levels.len() as u64));
+        for _ in 0..self.loglog_ceiling {
+            let slot = self.primary_offset + probe::reduce_word(word, self.primary_len);
             if let Some(found) = inspect(slot) {
                 return found.then_some(slot);
             }
+            word = word.wrapping_mul(level_step);
         }
 
-        let first_probe = probe.prepare_counter_base(FUNNEL_SPECIAL_FALLBACK_A_BASE);
-        let first_bucket = Self::sample(&first_probe, 0, self.fallback_bucket_range)?;
-        let second_probe = probe.prepare_counter_base(FUNNEL_SPECIAL_FALLBACK_B_BASE);
-        let second_bucket = Self::sample(&second_probe, 0, self.fallback_bucket_range)?;
+        let first_bucket = probe::reduce_word(word, self.fallback_bucket_count);
+        let second_bucket =
+            probe::reduce_word(word.wrapping_mul(level_step), self.fallback_bucket_count);
         for slot_in_bucket in 0..self.fallback_bucket_width {
             for bucket in [first_bucket, second_bucket] {
                 let slot =
@@ -196,9 +165,7 @@ impl FunnelShape {
     /// installs the shape.
     pub(super) fn use_prf(&mut self, prf: FunnelPrf) {
         for (index, level) in self.levels.iter_mut().enumerate() {
-            level.multiplier = prf
-                .ordinary_multiplier(index as u64)
-                .expect("a shape's levels fit every oracle's encoding");
+            level.multiplier = prf.chain_multiplier(index as u64);
         }
     }
 
@@ -241,15 +208,15 @@ impl FunnelShape {
         levels
             .try_reserve_exact(plan.alpha())
             .map_err(|_| ShapeError::Alloc)?;
-        for (level_index, bucket_count) in plan.ordinary_bucket_counts().enumerate() {
+        let prf = FunnelPrf::new(FUNNEL_PROBE_SEED);
+        let mut multiplier = prf.chain_multiplier(0);
+        for bucket_count in plan.ordinary_bucket_counts() {
             // A draw from no buckets would still name bucket zero.
             if bucket_count == 0 {
                 return Err(ShapeError::Infeasible);
             }
             levels.push(LevelShape {
-                multiplier: FunnelPrf::new(FUNNEL_PROBE_SEED)
-                    .ordinary_multiplier(level_index as u64)
-                    .ok_or(ShapeError::Infeasible)?,
+                multiplier,
                 buckets: bucket_count,
                 offset,
             });
@@ -262,6 +229,7 @@ impl FunnelShape {
                 .ok_or(ShapeError::Oversize)?;
             // No overflow: at most the padded count above.
             unpadded += bucket_count * plan.beta();
+            multiplier = multiplier.wrapping_mul(prf.level_step());
         }
         // The head placement walks its levels unchecked.
         if levels.len() <= OVERFLOW_LEVEL {
@@ -269,8 +237,11 @@ impl FunnelShape {
         }
         let primary_offset = offset;
         let primary_len = plan.special_primary_len();
-        let primary_range =
-            PreparedProbeRange::new(primary_len).map_err(|_| ShapeError::Infeasible)?;
+        let fallback_bucket_count = plan.fallback_bucket_count();
+        // A draw from an empty range would still name index zero.
+        if primary_len == 0 || fallback_bucket_count == 0 {
+            return Err(ShapeError::Infeasible);
+        }
         let fallback_offset = primary_offset
             .checked_add(primary_len)
             .ok_or(ShapeError::Oversize)?;
@@ -281,20 +252,17 @@ impl FunnelShape {
         if slots - (offset - unpadded) != n {
             return Err(ShapeError::Infeasible);
         }
-        let loglog_ceiling =
-            u8::try_from(plan.loglog_ceiling()).map_err(|_| ShapeError::Infeasible)?;
         Ok(Self {
             n,
             max_insertions: config.max_insertions(),
             levels: levels.into_boxed_slice(),
             beta: plan.beta(),
-            loglog_ceiling: usize::from(loglog_ceiling),
+            loglog_ceiling: plan.loglog_ceiling(),
             primary_offset,
-            primary_range,
+            primary_len,
             fallback_offset,
             fallback_bucket_width: plan.fallback_bucket_width(),
-            fallback_bucket_range: PreparedProbeRange::new(plan.fallback_bucket_count())
-                .map_err(|_| ShapeError::Infeasible)?,
+            fallback_bucket_count,
             slots,
         })
     }

@@ -14,7 +14,7 @@ use crate::epoch::EpochTransition;
 use crate::exact::probe::PreparedFastFunnelProbe;
 use crate::map;
 use crate::raw::arena::{ArenaSlots, SlotEntry};
-use crate::raw::control;
+use crate::raw::{control, hint};
 
 impl<K, V, S, A> FunnelTable<K, V, S, A>
 where
@@ -88,6 +88,7 @@ where
             bits: filter::membership_bit(hash),
         };
         if self.head_left == 0 {
+            hint::cold_path();
             self.reopen_head();
         }
         // SAFETY: the caller read `unit` at `index`, with no write since.

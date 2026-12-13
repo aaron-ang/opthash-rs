@@ -1,23 +1,16 @@
 //! Reproducible probe randomness and exact discrete formula primitives.
 
 /// A domain in which one exact finite probe word is requested.
-///
-/// Keeping ordinary levels and each special-array choice distinct prevents an
-/// implementation from reusing one counter stream for separate choices.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum ProbeDomain {
     /// An ordinary Elastic level of `slots` slots, by zero-based index;
     /// dev-only scalar oracle.
-    #[cfg(test)]
     ElasticOrdinary { level: u64, slots: usize },
-    /// An ordinary Funnel level, by zero-based index.
-    FunnelOrdinary { level: u64 },
-    /// The primary choice in Funnel's special array.
-    FunnelSpecialPrimary,
-    /// Choice A when selecting a Funnel special-array fallback.
-    FunnelSpecialFallbackChoiceA,
-    /// Choice B when selecting a Funnel special-array fallback.
-    FunnelSpecialFallbackChoiceB,
+    /// Word `position` of a Funnel key's chain: one word for each ordinary
+    /// level in level order, then one for each primary probe of the special
+    /// array, then one for each of its two fallback choices.
+    FunnelChain { position: u64 },
 }
 
 /// Supplies random words to dev-only scalar probe implementations.
@@ -51,21 +44,20 @@ pub(crate) struct CounterPrf {
     seed: u64,
 }
 
-/// A library-only, domain-separated Funnel counter permutation.
-///
-/// The packed counter preserves the paper algorithm's distinct ordinary,
-/// primary, and two fallback choices. The construction is deterministic and
-/// does not establish the paper's random-oracle assumptions.
-///
-/// The first word of an ordinary level is the exception: it comes from
-/// [`Self::ordinary_multiplier`], not from a counter.
+/// A seeded Funnel probe-word family. Each key's words are one chain: the
+/// key's folded word times successive powers of an odd fold multiplier
+/// ([`Self::chain_multiplier`]). The ordinary levels take the chain's first
+/// words in level order, and the special array the words after them: one
+/// for each primary probe, then one for each of the two fallback choices.
+/// The construction is deterministic and does not establish the paper's
+/// random-oracle assumptions.
 ///
 /// Each seed has its own fold multiplier as well as its own offset, so a
 /// [`Self::reseeded`] oracle relates no two keys the way the one before it
 /// did: under an offset alone, a reseed would only translate every hash.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct FunnelPrf {
-    /// The seed plus [`DOMAIN_KIND_LANE`], so preparing a probe is one add
+    /// The seed plus [`FUNNEL_SEED_LANE`], so preparing a probe is one add
     /// ahead of the fold.
     lane_seed: u64,
     /// The odd multiplier of the fold and of the level step: [`KEY_FOLD`]
@@ -81,25 +73,7 @@ pub(crate) struct PreparedElasticProbe {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PreparedFastFunnelProbe {
-    /// The key hash plus the oracle's lane seed; counter words derive their
-    /// input lane from it.
-    keyed: u64,
     key_out: u64,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct PreparedFastFunnelDomainProbe {
-    key_in: u64,
-    key_out: u64,
-    counter_base: u64,
-}
-
-// Declaration order is layout order, for the level records that embed it.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct PreparedProbeRange {
-    upper: usize,
-    rejection_threshold: u64,
 }
 
 // Pinned to wyhash final 4.3's default secrets:
@@ -115,7 +89,7 @@ pub(crate) const WYHASH_DEFAULT_SECRET: [u64; 4] = [
 // they do not instantiate either generator.
 const INITIAL_LANE: u64 = 0x9e37_79b9_7f4a_7c15;
 const KEY_LANE: u64 = WYHASH_DEFAULT_SECRET[0];
-const DOMAIN_KIND_LANE: u64 = WYHASH_DEFAULT_SECRET[1];
+const FUNNEL_SEED_LANE: u64 = WYHASH_DEFAULT_SECRET[1];
 /// Odd multiplier that folds an Elastic signature into its probe origin.
 pub(crate) const ELASTIC_FOLD_MULTIPLIER: u64 = WYHASH_DEFAULT_SECRET[2] | 1;
 const ELASTIC_LEVEL_COUNT: usize = 1 << 5;
@@ -138,10 +112,8 @@ const ELASTIC_LEVEL_SEEDS: [(u64, u64); ELASTIC_LEVEL_COUNT] = {
 };
 /// Random words a rejection-sampled probe spends before the
 /// deterministic fallback.
+#[cfg(test)]
 pub(crate) const RANGE_WORD_CAP: u32 = 8;
-const FUNNEL_LEVEL_LIMIT: u64 = 1 << 46;
-const FUNNEL_LOGICAL_LIMIT: u64 = 1 << 8;
-const FUNNEL_REJECTION_LIMIT: u32 = 1 << 8;
 
 impl CounterPrf {
     /// Creates a deterministic counter mixer with `seed`.
@@ -161,11 +133,11 @@ impl CounterPrf {
 }
 
 impl FunnelPrf {
-    /// Creates the deterministic Funnel counter permutation for `seed`.
+    /// Creates the deterministic Funnel probe-word family for `seed`.
     #[must_use]
     pub(crate) const fn new(seed: u64) -> Self {
         Self {
-            lane_seed: seed.wrapping_add(DOMAIN_KIND_LANE),
+            lane_seed: seed.wrapping_add(FUNNEL_SEED_LANE),
             fold: KEY_FOLD,
         }
     }
@@ -173,7 +145,7 @@ impl FunnelPrf {
     /// The oracle for a seed `step` past this one, with a fold multiplier
     /// drawn from the new seed and the old multiplier. The draw is made
     /// 5 modulo 8, which gives it multiplicative order `2^62`, so no two of
-    /// its powers a shape uses as level multipliers coincide.
+    /// its powers a shape uses as chain multipliers coincide.
     #[must_use]
     pub(crate) const fn reseeded(self, step: u64) -> Self {
         let lane_seed = self.lane_seed.wrapping_add(step);
@@ -183,15 +155,15 @@ impl FunnelPrf {
         }
     }
 
-    /// The key hash whose folded word is zero, which draws bucket zero in
-    /// every ordinary level.
+    /// The key hash whose folded word is zero, which draws index zero from
+    /// every word of its chain.
     #[cfg(test)]
     pub(crate) const fn zero_word_hash(self) -> u64 {
         self.lane_seed.wrapping_neg()
     }
 
-    /// The factor from one ordinary level's multiplier to the next level's,
-    /// which a walk over consecutive levels applies to its running word.
+    /// The factor from one chain multiplier to the next, which a walk over
+    /// consecutive chain words applies to its running word.
     #[inline]
     pub(crate) const fn level_step(self) -> u64 {
         self.fold
@@ -199,25 +171,19 @@ impl FunnelPrf {
 
     #[inline]
     pub(crate) fn prepare(self, key_hash: u64) -> PreparedFastFunnelProbe {
-        let keyed = key_hash.wrapping_add(self.lane_seed);
         PreparedFastFunnelProbe {
-            keyed,
-            key_out: folded_multiply(keyed, self.fold),
+            key_out: folded_multiply(key_hash.wrapping_add(self.lane_seed), self.fold),
         }
     }
 
-    /// Odd multiplier that turns a key's folded word into its first random
-    /// word in ordinary level `level`: the fold multiplier raised to one
-    /// more than the level, so each level's word is the level before's times
-    /// [`Self::level_step`] and the first level's is not the folded word the
-    /// fingerprint is cut from.
-    pub(crate) const fn ordinary_multiplier(self, level: u64) -> Option<u64> {
-        if try_pack_funnel_counter(ProbeDomain::FunnelOrdinary { level }, 0, 0).is_none() {
-            return None;
-        }
+    /// Odd multiplier that turns a key's folded word into word `position` of
+    /// its chain: the fold multiplier raised to one more than the position,
+    /// so each word is the one before times [`Self::level_step`] and the
+    /// first is not the folded word the fingerprint is cut from.
+    pub(crate) const fn chain_multiplier(self, position: u64) -> u64 {
         let mut multiplier = self.fold;
         let mut square = self.fold;
-        let mut exponent = level;
+        let mut exponent = position;
         while exponent != 0 {
             if exponent & 1 == 1 {
                 multiplier = multiplier.wrapping_mul(square);
@@ -225,7 +191,7 @@ impl FunnelPrf {
             square = square.wrapping_mul(square);
             exponent >>= 1;
         }
-        Some(multiplier)
+        multiplier
     }
 }
 
@@ -291,6 +257,8 @@ impl CounterPrf {
     }
 }
 
+/// One word per chain position: a Funnel probe has no logical probes past
+/// its first and no rejection retries.
 #[cfg(test)]
 impl ProbeOracle for FunnelPrf {
     fn word(
@@ -300,20 +268,12 @@ impl ProbeOracle for FunnelPrf {
         logical_probe_index: u64,
         rejection_index: u32,
     ) -> u64 {
-        if let ProbeDomain::FunnelOrdinary { level } = domain
-            && logical_probe_index == 0
-            && rejection_index == 0
-        {
-            let multiplier = self
-                .ordinary_multiplier(level)
-                .expect("Funnel level exceeds its checked library encoding");
-            return self.prepare(key_hash).ordinary_first_word(multiplier);
-        }
-        let counter = try_pack_funnel_counter(domain, logical_probe_index, rejection_index)
-            .expect("Funnel counter tuple exceeds its checked library encoding");
+        let ProbeDomain::FunnelChain { position } = domain else {
+            panic!("Funnel probe-word family used with a different domain");
+        };
+        assert_eq!((logical_probe_index, rejection_index), (0, 0));
         self.prepare(key_hash)
-            .prepare_counter_base(counter)
-            .word_from_indices(0, 0)
+            .chain_word(self.chain_multiplier(position))
     }
 }
 
@@ -435,24 +395,6 @@ impl ElasticProbeSequence {
 }
 
 impl PreparedFastFunnelProbe {
-    #[cfg(test)]
-    pub(crate) fn prepare_domain(
-        self,
-        domain: ProbeDomain,
-    ) -> Option<PreparedFastFunnelDomainProbe> {
-        let counter_base = try_pack_funnel_counter(domain, 0, 0)?;
-        Some(self.prepare_counter_base(counter_base))
-    }
-
-    /// Input lane of the counter words: the key hash plus the seed and
-    /// [`KEY_LANE`].
-    #[inline]
-    const fn key_in(self) -> u64 {
-        self.keyed
-            .wrapping_sub(DOMAIN_KIND_LANE)
-            .wrapping_add(KEY_LANE)
-    }
-
     /// Occupied control byte of the key, from the low bits of its folded
     /// word. A bucket draw reads the top of that word times an odd
     /// multiplier, which leaves these bits uniform among the keys sharing a
@@ -469,46 +411,11 @@ impl PreparedFastFunnelProbe {
         self.key_out
     }
 
+    /// The key's chain word for `multiplier`, one of
+    /// [`FunnelPrf::chain_multiplier`]'s.
     #[inline]
-    pub(crate) const fn ordinary_first_word(self, multiplier: u64) -> u64 {
+    pub(crate) const fn chain_word(self, multiplier: u64) -> u64 {
         self.key_out.wrapping_mul(multiplier)
-    }
-
-    #[inline]
-    pub(crate) const fn prepare_counter_base(
-        self,
-        counter_base: u64,
-    ) -> PreparedFastFunnelDomainProbe {
-        PreparedFastFunnelDomainProbe {
-            key_in: self.key_in(),
-            key_out: self.key_out,
-            counter_base,
-        }
-    }
-}
-
-impl PreparedFastFunnelDomainProbe {
-    #[inline]
-    fn word_from_indices(self, logical_probe_index: u8, rejection_index: u8) -> u64 {
-        let counter =
-            self.counter_base | (u64::from(logical_probe_index) << 8) | u64::from(rejection_index);
-        mix64(counter ^ self.key_in) ^ self.key_out
-    }
-
-    #[cfg(test)]
-    fn word(self, logical_probe_index: u64, rejection_index: u32) -> u64 {
-        assert!(
-            logical_probe_index < FUNNEL_LOGICAL_LIMIT,
-            "Funnel logical probe exceeds its checked counter encoding"
-        );
-        assert!(
-            rejection_index < FUNNEL_REJECTION_LIMIT,
-            "Funnel rejection retry exceeds its checked counter encoding"
-        );
-        self.word_from_indices(
-            u8::try_from(logical_probe_index).expect("checked logical probe must fit"),
-            u8::try_from(rejection_index).expect("checked rejection retry must fit"),
-        )
     }
 }
 
@@ -532,86 +439,9 @@ pub(crate) const fn elastic_run_index((first, step): (u64, u64), logical_probe_i
     first.wrapping_add(logical_probe_index.wrapping_mul(step))
 }
 
-/// Packs one Funnel request into a collision-free library counter.
-///
-/// The encoding reserves two high bits for the four Funnel domains, 46 bits
-/// for an ordinary level, and eight bits each for the logical probe and exact
-/// range-reduction retry. Unsupported domains or out-of-range values fail
-/// instead of truncating.
-const fn try_pack_funnel_counter(
-    domain: ProbeDomain,
-    logical_probe_index: u64,
-    rejection_index: u32,
-) -> Option<u64> {
-    if logical_probe_index >= FUNNEL_LOGICAL_LIMIT || rejection_index >= FUNNEL_REJECTION_LIMIT {
-        return None;
-    }
-    let (tag, level) = match domain {
-        ProbeDomain::FunnelOrdinary { level } if level < FUNNEL_LEVEL_LIMIT => (0_u64, level),
-        ProbeDomain::FunnelSpecialPrimary => (1, 0),
-        ProbeDomain::FunnelSpecialFallbackChoiceA => (2, 0),
-        ProbeDomain::FunnelSpecialFallbackChoiceB => (3, 0),
-        ProbeDomain::FunnelOrdinary { .. } => return None,
-        #[cfg(test)]
-        ProbeDomain::ElasticOrdinary { .. } => return None,
-    };
-    Some((tag << 62) | (level << 16) | (logical_probe_index << 8) | rejection_index as u64)
-}
-
-/// Counter bases of the three Funnel special-array domains: the domain tag
-/// alone, since their level and starting indices are zero. Fixed by the
-/// encoding, so the walks start from them without a fallible pack.
-pub(crate) const FUNNEL_SPECIAL_PRIMARY_BASE: u64 =
-    funnel_special_base(ProbeDomain::FunnelSpecialPrimary);
-pub(crate) const FUNNEL_SPECIAL_FALLBACK_A_BASE: u64 =
-    funnel_special_base(ProbeDomain::FunnelSpecialFallbackChoiceA);
-pub(crate) const FUNNEL_SPECIAL_FALLBACK_B_BASE: u64 =
-    funnel_special_base(ProbeDomain::FunnelSpecialFallbackChoiceB);
-
-const fn funnel_special_base(domain: ProbeDomain) -> u64 {
-    match try_pack_funnel_counter(domain, 0, 0) {
-        Some(base) => base,
-        None => panic!("Funnel special domains fit their counter encoding"),
-    }
-}
-
-impl PreparedProbeRange {
-    pub(crate) const fn empty() -> Self {
-        Self {
-            upper: 0,
-            rejection_threshold: 0,
-        }
-    }
-
-    pub(crate) fn new(upper: usize) -> Result<Self, RangeReductionError> {
-        if upper == 0 {
-            return Err(RangeReductionError::ZeroUpperBound);
-        }
-        let upper_word = upper as u64;
-        Ok(Self {
-            upper,
-            rejection_threshold: upper_word.wrapping_neg() % upper_word,
-        })
-    }
-
-    /// The multiply-high reduction of `word` to `[0, upper)`, or `None` when
-    /// the low half of the product falls in the rejection interval.
-    // The low-half cast deliberately selects the low 64 bits. The high half
-    // is strictly below `upper`, a `usize`, so it fits on 32-bit targets.
-    #[allow(clippy::cast_possible_truncation)]
-    #[inline]
-    const fn reduce(self, word: u64) -> Option<usize> {
-        let product = word as u128 * self.upper as u128;
-        if product as u64 >= self.rejection_threshold {
-            Some((product >> u64::BITS) as usize)
-        } else {
-            None
-        }
-    }
-}
-
 /// One exact range-reduction result: the index in `[0, upper)` and the
 /// oracle words its logical probe consumed.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ProbeIndex {
     pub index: usize,
@@ -619,6 +449,7 @@ pub(crate) struct ProbeIndex {
 }
 
 /// A failure to reduce oracle words to an exact bounded index.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RangeReductionError {
     /// The requested range `[0, upper)` was empty.
@@ -689,92 +520,49 @@ pub(crate) const fn masked_shift_elastic_index(word: u64, index_shift: u32) -> u
     word.wrapping_shr(index_shift) as usize
 }
 
-#[inline]
-pub(crate) fn unbiased_prepared_funnel_probe_index_in_range(
-    probe: &PreparedFastFunnelDomainProbe,
-    logical_probe_index: u8,
-    range: PreparedProbeRange,
-    max_random_words: u32,
-) -> Result<ProbeIndex, RangeReductionError> {
-    let Some(last_rejection_index) = max_random_words
-        .checked_sub(1)
-        .and_then(|last| u8::try_from(last).ok())
-    else {
-        return Err(RangeReductionError::RejectionLimitExceeded {
-            random_word_count: 0,
-        });
-    };
-    if let Some(index) = range.reduce(probe.word_from_indices(logical_probe_index, 0)) {
-        return Ok(ProbeIndex {
-            index,
-            random_word_count: 1,
-        });
-    }
-    reduce_prepared_funnel_retries(probe, logical_probe_index, range, last_rejection_index)
-}
-
 /// The bucket of a key in an ordinary level of `buckets` buckets: the
-/// multiply-high reduction of the level's random word, with no rejection
-/// test. Consecutive runs of words draw each bucket, and two runs differ by
-/// at most one word, so a bucket's share of the words departs from an even
-/// one by less than `buckets` parts in `2^64`. A level with no buckets draws
-/// bucket zero.
-///
-/// The random word is the folded key times the level's
-/// [`FunnelPrf::ordinary_multiplier`], not a counter word: the folded word
-/// already carries every bit of the key, and a distinct odd multiplier per
-/// level decorrelates the levels with one multiply. The key whose folded
-/// word is zero draws bucket zero in every level.
+/// [`reduce_word`] of the key's chain word for the level's
+/// [`FunnelPrf::chain_multiplier`].
 #[inline]
 pub(crate) fn ordinary_funnel_bucket(
     probe: PreparedFastFunnelProbe,
     multiplier: u64,
     buckets: usize,
 ) -> usize {
-    ordinary_bucket_of_word(probe.ordinary_first_word(multiplier), buckets)
+    reduce_word(probe.chain_word(multiplier), buckets)
 }
 
-/// [`ordinary_funnel_bucket`] of a level's random word.
+/// The index in `[0, upper)` a Funnel chain word draws: the multiply-high
+/// reduction, with no rejection test. Consecutive runs of words draw each
+/// index, and two runs differ by at most one word, so an index's share of
+/// the words departs from an even one by less than `upper` parts in `2^64`.
+/// An empty range draws index zero.
 #[allow(clippy::cast_possible_truncation)]
 #[inline]
-pub(crate) const fn ordinary_bucket_of_word(word: u64, buckets: usize) -> usize {
-    ((word as u128 * buckets as u128) >> u64::BITS) as usize
-}
-
-#[cold]
-#[inline(never)]
-fn reduce_prepared_funnel_retries(
-    probe: &PreparedFastFunnelDomainProbe,
-    logical_probe_index: u8,
-    range: PreparedProbeRange,
-    last_rejection_index: u8,
-) -> Result<ProbeIndex, RangeReductionError> {
-    for rejection_index in 1..=last_rejection_index {
-        let word = probe.word_from_indices(logical_probe_index, rejection_index);
-        if let Some(index) = range.reduce(word) {
-            return Ok(ProbeIndex {
-                index,
-                random_word_count: u32::from(rejection_index) + 1,
-            });
-        }
-    }
-    Err(RangeReductionError::RejectionLimitExceeded {
-        random_word_count: u32::from(last_rejection_index) + 1,
-    })
+pub(crate) const fn reduce_word(word: u64, upper: usize) -> usize {
+    ((word as u128 * upper as u128) >> u64::BITS) as usize
 }
 
 #[cfg(test)]
+// The low-half cast deliberately selects the low 64 bits. The high half is
+// strictly below `upper`, a `usize`, so it fits on 32-bit targets.
+#[allow(clippy::cast_possible_truncation)]
 #[inline]
 fn reduce_probe_words(
     upper: usize,
     max_random_words: u32,
     mut word: impl FnMut(u32) -> u64,
 ) -> Result<ProbeIndex, RangeReductionError> {
-    let range = PreparedProbeRange::new(upper)?;
+    if upper == 0 {
+        return Err(RangeReductionError::ZeroUpperBound);
+    }
+    let upper_word = upper as u64;
+    let rejection_threshold = upper_word.wrapping_neg() % upper_word;
     for rejection_index in 0..max_random_words {
-        if let Some(index) = range.reduce(word(rejection_index)) {
+        let product = u128::from(word(rejection_index)) * u128::from(upper_word);
+        if product as u64 >= rejection_threshold {
             return Ok(ProbeIndex {
-                index,
+                index: (product >> u64::BITS) as usize,
                 random_word_count: rejection_index + 1,
             });
         }
@@ -1015,13 +803,6 @@ const fn mix64(mut value: u64) -> u64 {
 const fn folded_multiply(value: u64, multiplier: u64) -> u64 {
     let product = value as u128 * multiplier as u128;
     (product as u64) ^ ((product >> u64::BITS) as u64)
-}
-
-#[cfg(test)]
-impl PreparedProbeRange {
-    pub(crate) const fn upper(self) -> usize {
-        self.upper
-    }
 }
 
 #[cfg(test)]

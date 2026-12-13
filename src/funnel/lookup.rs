@@ -428,7 +428,7 @@ where
             }
         }
 
-        self.shape.find_special_slot(probe, |slot| {
+        self.shape.find_special_slot(self.prf, probe, |slot| {
             // SAFETY: the shape visits only slots inside its special arrays.
             let ctrl = unsafe { self.storage.control_at(slot) };
             if ctrl == CTRL_EMPTY {

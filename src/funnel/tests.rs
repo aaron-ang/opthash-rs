@@ -1,5 +1,4 @@
 use core::cell::{Cell, RefCell};
-use core::num::NonZeroU32;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -17,10 +16,7 @@ use super::storage::FunnelScanMode;
 use super::*;
 use crate::capacity;
 use crate::exact::geometry::{self, PaperConfig};
-use crate::exact::probe::{
-    self, FUNNEL_SPECIAL_FALLBACK_A_BASE, FUNNEL_SPECIAL_FALLBACK_B_BASE,
-    FUNNEL_SPECIAL_PRIMARY_BASE, ProbeDomain,
-};
+use crate::exact::probe::{self, ProbeDomain, ProbeOracle};
 use crate::exact::reference::{ScalarFunnel, ScalarFunnelInsert, ScalarFunnelLocation};
 use crate::map::TableBackend;
 use crate::membership;
@@ -142,23 +138,24 @@ where
     let shape = &table.shape;
     let probe = table.prf.prepare(hash);
     let mut slots = Vec::new();
+    // The special array draws from the chain words past the last level's.
     let special = |slots: &mut Vec<usize>| {
-        let primary = probe.prepare_counter_base(FUNNEL_SPECIAL_PRIMARY_BASE);
+        let draw = |position: usize, upper| {
+            let multiplier = table.prf.chain_multiplier(position as u64);
+            probe::reduce_word(probe.chain_word(multiplier), upper)
+        };
+        let primary = shape.levels.len();
         for logical in 0..shape.loglog_ceiling {
-            let code = shape.encode_logical_probe(logical);
-            let local = FunnelShape::sample(&primary, code, shape.primary_range)?;
-            slots.push(shape.primary_offset + local);
+            slots.push(shape.primary_offset + draw(primary + logical, shape.primary_len));
         }
-        let first = probe.prepare_counter_base(FUNNEL_SPECIAL_FALLBACK_A_BASE);
-        let first = FunnelShape::sample(&first, 0, shape.fallback_bucket_range)?;
-        let second = probe.prepare_counter_base(FUNNEL_SPECIAL_FALLBACK_B_BASE);
-        let second = FunnelShape::sample(&second, 0, shape.fallback_bucket_range)?;
+        let fallback = primary + shape.loglog_ceiling;
+        let [first, second] =
+            [fallback, fallback + 1].map(|position| draw(position, shape.fallback_bucket_count));
         for lane in 0..shape.fallback_bucket_width {
             for bucket in [first, second] {
                 slots.push(shape.fallback_offset + bucket * shape.fallback_bucket_width + lane);
             }
         }
-        Some(())
     };
     if shape.n != 0 {
         for level in &shape.levels {
@@ -2392,7 +2389,7 @@ fn decompose_scalar_location(shape: &FunnelShape, location: ScalarFunnelLocation
                 .unwrap()
         }
         ScalarFunnelLocation::SpecialPrimary { slot, .. } => {
-            assert!(slot < shape.primary_range.upper());
+            assert!(slot < shape.primary_len);
             shape.primary_offset + slot
         }
         ScalarFunnelLocation::SpecialFallback {
@@ -2400,7 +2397,7 @@ fn decompose_scalar_location(shape: &FunnelShape, location: ScalarFunnelLocation
             slot_in_bucket,
             ..
         } => {
-            assert!(bucket < shape.fallback_bucket_range.upper());
+            assert!(bucket < shape.fallback_bucket_count);
             assert!(slot_in_bucket < shape.fallback_bucket_width);
             shape.fallback_offset + bucket * shape.fallback_bucket_width + slot_in_bucket
         }
@@ -2442,15 +2439,11 @@ fn scalar_slot_number(config: PaperConfig, slot: usize) -> usize {
 fn funnel_locations_match_the_independent_scalar_oracle() {
     for &(n, d) in &[(144, 3), (344, 4), (1_372, 6), (5_472, 8), (21_856, 10)] {
         let config = PaperConfig::new(n, d).unwrap();
-        let mut scalar = ScalarFunnel::new(
-            config,
-            FunnelPrf::new(FUNNEL_PROBE_SEED),
-            NonZeroU32::new(probe::RANGE_WORD_CAP).unwrap(),
-        );
+        let mut scalar = ScalarFunnel::new(config, FunnelPrf::new(FUNNEL_PROBE_SEED));
         let mut table = raw_table(n, d);
         let mut locations = Vec::with_capacity(config.max_insertions());
         for identity in 0..config.max_insertions() as u64 {
-            let (result, _) = scalar.insert(identity).unwrap();
+            let (result, _) = scalar.insert(identity);
             let ScalarFunnelInsert::Inserted(expected) = result else {
                 panic!("scalar insertion failed at {identity}");
             };
@@ -2519,17 +2512,13 @@ fn funnel_locations_match_the_independent_scalar_oracle() {
 fn funnel_search_reaches_primary_and_alternating_fallback_in_order() {
     type Table = FunnelTable<u64, u64, IdentityBuildHasher>;
 
-    fn sample(identity: u64, domain: ProbeDomain, logical: u64, upper: usize) -> usize {
-        probe::unbiased_probe_index(
-            &FunnelPrf::new(FUNNEL_PROBE_SEED),
-            identity,
-            domain,
-            logical,
-            upper,
-            probe::RANGE_WORD_CAP,
-        )
-        .unwrap()
-        .index
+    /// The index word `position` of the chain of a key hashing to
+    /// `identity` draws from `[0, upper)`.
+    fn sample(identity: u64, position: usize, upper: usize) -> usize {
+        let position = position as u64;
+        let domain = ProbeDomain::FunnelChain { position };
+        let word = FunnelPrf::new(FUNNEL_PROBE_SEED).word(identity, domain, 0, 0);
+        probe::reduce_word(word, upper)
     }
     /// The ordered walk and the placement walk of a key hashing to
     /// `identity` both end on `slot`.
@@ -2557,13 +2546,12 @@ fn funnel_search_reaches_primary_and_alternating_fallback_in_order() {
     }
 
     let mut table = raw_table(32_768, 3);
-    let fallback_count = table.shape.fallback_bucket_range.upper();
+    let fallback_count = table.shape.fallback_bucket_count;
+    let primary_position = table.shape.levels.len();
+    let fallback_position = primary_position + table.shape.loglog_ceiling;
     let fallback_buckets = |identity| {
-        [
-            ProbeDomain::FunnelSpecialFallbackChoiceA,
-            ProbeDomain::FunnelSpecialFallbackChoiceB,
-        ]
-        .map(|domain| sample(identity, domain, 0, fallback_count))
+        [fallback_position, fallback_position + 1]
+            .map(|position| sample(identity, position, fallback_count))
     };
     let identity = (0..10_000_u64)
         .find(|&identity| {
@@ -2576,10 +2564,7 @@ fn funnel_search_reaches_primary_and_alternating_fallback_in_order() {
 
     for level_index in 0..table.shape.levels.len() {
         let level = table.shape.levels[level_index];
-        let domain = ProbeDomain::FunnelOrdinary {
-            level: level_index as u64,
-        };
-        let bucket = sample(identity, domain, 0, level.buckets);
+        let bucket = sample(identity, level_index, level.buckets);
         for slot in bucket_slots(&table.shape, &level, bucket) {
             occupy(&mut table, slot, u64::MAX - slot as u64, dummy_fingerprint);
         }
@@ -2587,10 +2572,8 @@ fn funnel_search_reaches_primary_and_alternating_fallback_in_order() {
 
     let primary: Vec<usize> = (0..table.shape.loglog_ceiling)
         .map(|logical| {
-            let logical = u64::try_from(logical).unwrap();
-            let upper = table.shape.primary_range.upper();
-            table.shape.primary_offset
-                + sample(identity, ProbeDomain::FunnelSpecialPrimary, logical, upper)
+            let upper = table.shape.primary_len;
+            table.shape.primary_offset + sample(identity, primary_position + logical, upper)
         })
         .collect();
     assert_walks_end_at(&table, identity, primary[0]);
@@ -2661,8 +2644,8 @@ fn exact_geometry_sums_to_n() {
         .sum::<usize>();
     assert_eq!(
         ordinary_slots
-            + table.shape.primary_range.upper()
-            + table.shape.fallback_bucket_range.upper() * table.shape.fallback_bucket_width,
+            + table.shape.primary_len
+            + table.shape.fallback_bucket_count * table.shape.fallback_bucket_width,
         table.shape.n
     );
     let padding = table
