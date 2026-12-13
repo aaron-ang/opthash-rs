@@ -375,8 +375,8 @@ struct ScheduleBook {
 
 /// Where a schedule's runs lie: after the routes in query-position order
 /// and their sentinel, each named level's run. Each run is the slot ahead
-/// of it, its lead, then its routes; the slot after them is the next run's lead, or the
-/// last slot, and holds a sentinel.
+/// of it, its lead, then its routes; the slot after them is the next run's
+/// lead, or the last slot, and holds a sentinel.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Layout {
     /// The lead of each named level's run.
