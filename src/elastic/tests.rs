@@ -24,7 +24,7 @@ use crate::exact::reference::{ScalarElastic, ScalarElasticLimits};
 use crate::map::TableBackend;
 use crate::test_support::{
     self, CountDrop, Deterministic, FixedElasticHashMap, FixedHashBuilder, HashedKey,
-    IdentityBuildHasher, PanicHashKey, PanicOnFirstDrop, ToggleAllocator, fixed_hasher,
+    IdentityBuildHasher, PanicHashKey, PanicOnFirstDrop, ToggleAllocator,
 };
 use alloc::sync::Arc;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -212,7 +212,7 @@ fn fixed_table<K: Eq + Hash, V>(capacity: usize) -> ElasticTable<K, V, FixedHash
     ElasticTable::with_capacity_and_reserve_and_hasher_in(
         capacity,
         ReserveFraction::DEFAULT,
-        fixed_hasher(),
+        test_support::fixed_hasher(),
         Global,
     )
 }
@@ -1381,7 +1381,7 @@ fn a_table_without_metadata_words_rejects_every_lookup() {
 #[test]
 fn reinsert_replaces_the_value() {
     const KEYS: u64 = 600;
-    let mut table = table_with_slots(1_024, fixed_hasher());
+    let mut table = table_with_slots(1_024, test_support::fixed_hasher());
     insert_new(&mut table, 0..KEYS);
     let len = table.live();
     for key in 0..KEYS {
@@ -1407,7 +1407,7 @@ fn schedule_lookup_agrees_with_the_full_scan() {
         (&[32, 128, 1_024, 2_048, 4_096, 8_192], 1_000)
     };
     for &slots in slot_counts {
-        let mut table = table_with_slots(slots, fixed_hasher());
+        let mut table = table_with_slots(slots, test_support::fixed_hasher());
         let budget = table.max_insertions as u64;
         insert_new(&mut table, 0..budget);
         for key in (0..budget).step_by(3) {
@@ -1534,7 +1534,7 @@ fn schedule_addresses_the_levels_of_every_table_it_serves() {
         &[2, 4, 32, 1_024, 2_048, 4_096]
     };
     for &slots in slot_counts {
-        let mut table = table_with_slots(slots, fixed_hasher());
+        let mut table = table_with_slots(slots, test_support::fixed_hasher());
         check(&table);
         // Twice the budget takes the table through a growth.
         let keys = 2 * table.max_insertions as u64;
@@ -1573,7 +1573,7 @@ fn a_table_without_levels_walks_the_shared_schedule() {
             assert_eq!(table.find_value(&key, hash), None);
         }
     }
-    let mut table = table_with_slots(0, fixed_hasher());
+    let mut table = table_with_slots(0, test_support::fixed_hasher());
     let shared = table.probe_schedule.direct();
     assert_levelless(&table);
     map::TableBackend::clear(&mut table);
@@ -1609,7 +1609,7 @@ fn lookup_and_insert_paths_hold_on_every_small_table_shape() {
         }
     }
     for slots in [0, 2, 4, 8, 16, 32, 64] {
-        let mut table = table_with_slots(slots, fixed_hasher());
+        let mut table = table_with_slots(slots, test_support::fixed_hasher());
         assert_holds(&table, |_| false, 0);
         // Twice the budget takes the table through a growth.
         let budget = table.max_insertions;
@@ -1641,7 +1641,7 @@ fn lookup_and_insert_paths_hold_on_every_small_table_shape() {
 #[test]
 fn lookups_resolve_on_the_smallest_tables() {
     for slots in [2, 4, 8] {
-        let mut table = table_with_slots(slots, fixed_hasher());
+        let mut table = table_with_slots(slots, test_support::fixed_hasher());
         let budget = table.max_insertions as u64;
         insert_new(&mut table, 0..budget);
         for key in 0..64 {
@@ -1855,7 +1855,7 @@ fn inserts_match_an_ordered_map_model() {
     const STEPS: u64 = if cfg!(miri) { 1_500 } else { 60_000 };
     let slot_counts: &[usize] = if cfg!(miri) { &[256] } else { &[1_024, 4_096] };
     for &slots in slot_counts {
-        let mut table = table_with_slots(slots, fixed_hasher());
+        let mut table = table_with_slots(slots, test_support::fixed_hasher());
         let key_space = table.max_insertions as u64 * 2;
         let mut model = alloc::collections::BTreeMap::<u64, u64>::new();
         let mut next = test_support::xorshift_stream(0x2545_f491_4f6c_dd1d_u64);
@@ -1963,7 +1963,7 @@ fn inserts_follow_the_live_count_through_a_clear_that_panicked() {
 #[cfg_attr(miri, ignore)]
 fn take_agrees_with_find_then_remove() {
     for slots in [1_024, 2_048] {
-        let build = || table_with_slots(slots, fixed_hasher());
+        let build = || table_with_slots(slots, test_support::fixed_hasher());
         let (mut fused, mut split) = (build(), build());
         let capacity = fused.max_insertions as u64;
         let universe = capacity + capacity / 2;
@@ -2109,7 +2109,7 @@ fn schedule_lookup_agrees_past_the_summary_width() {
     let mut table = table_of(
         1 << 18,
         ReserveFraction::from_exponent(17).unwrap(),
-        fixed_hasher(),
+        test_support::fixed_hasher(),
     );
     assert!(table.levels.len() > ROUTE_SUMMARY_LEVELS);
     let budget = table.max_insertions as u64;
@@ -2175,7 +2175,7 @@ fn schedule_lookup_agrees_past_the_summary_width() {
 #[test]
 fn inserts_count_through_removals_clears_copies_and_growth() {
     const STEPS: u64 = if cfg!(miri) { 1_200 } else { 120_000 };
-    let mut table = table_with_slots(64, fixed_hasher());
+    let mut table = table_with_slots(64, test_support::fixed_hasher());
     let mut model = alloc::collections::BTreeMap::<u64, u64>::new();
     let mut next = test_support::xorshift_stream(0x853c_49e6_748f_ea9b_u64);
     let (mut removed, mut cleared, mut copied, mut grown) = (0_u32, 0_u32, 0_u32, 0_u32);
@@ -2424,7 +2424,8 @@ fn walks_from_their_starts_probe_what_walks_from_the_direct_route_do() {
     };
     let mut cleanups = 0_u64;
     for capacity in [48, 900, 28_672] {
-        let build = || ComparesCountedMap::with_capacity_and_hasher(capacity, fixed_hasher());
+        let build =
+            || ComparesCountedMap::with_capacity_and_hasher(capacity, test_support::fixed_hasher());
         let (mut started, mut direct) = (build(), build());
         let mut model = alloc::collections::BTreeMap::new();
         let universe = started.capacity() as u64;
@@ -2661,7 +2662,7 @@ fn compares_against_other_keys_stay_within_routes_times_fingerprint_collisions()
     let fingerprints = 1_usize << (u8::BITS - 1);
     assert_compares_within_fingerprint_collisions(
         "hashed, consecutive",
-        &fixed_hasher(),
+        &test_support::fixed_hasher(),
         fingerprints,
         |index| index,
     );
