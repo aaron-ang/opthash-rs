@@ -370,6 +370,7 @@ fn exhausted_walk_redraws_at_the_same_size_then_grows() {
 /// A shrink whose redraws keep displacing a survivor stops at the slots the
 /// table had before it, keeping every entry.
 #[test]
+#[cfg_attr(miri, ignore = "fills and rebuilds a table of thousands of keys")]
 fn shrink_redraw_grows_no_larger_than_the_table_it_shrank() {
     let d = 3;
     let mut table = shape_table::<u64, u64>(budget_shape(6_000, d), d);
@@ -398,6 +399,7 @@ fn shrink_redraw_grows_no_larger_than_the_table_it_shrank() {
 /// no entry of that walk, redraws at the same size, and grows when the
 /// redraw fails too.
 #[test]
+#[cfg_attr(miri, ignore = "fills and rebuilds tables of thousands of keys")]
 fn rebuild_with_a_displaced_survivor_redraws_then_grows() {
     let d = 3;
     let shape = budget_shape(4_096, d);
@@ -450,6 +452,7 @@ fn rebuild_with_a_displaced_survivor_redraws_then_grows() {
 /// Keys that all share one hash stay correct through insert, lookup,
 /// remove, iteration, clone, and rebuilds, and never redraw the seed.
 #[test]
+#[cfg_attr(miri, ignore = "scans thousands of keys that share one hash")]
 fn constant_hash_keys_survive_every_operation() {
     const KEYS: u64 = 3_000;
     let key = |id: u64| HashedKey { id, hash: SPREAD };
