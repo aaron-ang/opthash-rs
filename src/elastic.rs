@@ -22,7 +22,6 @@ mod geometry;
 mod insert;
 mod level;
 mod lifecycle;
-mod live_count;
 mod lookup;
 mod metadata;
 mod placement;
@@ -35,7 +34,6 @@ mod storage;
 
 use geometry::{ElasticGeometry, PlanBuffer};
 use level::{Level, LevelCounters, LevelSlice};
-use live_count::Uncounted;
 use metadata::{MetadataPlace, TailWord};
 use route::PreparedElasticRoute;
 use schedule::ProbeSchedule;
@@ -89,8 +87,6 @@ pub struct ElasticTable<K, V, S = DefaultHashBuilder, A: Allocator + Clone = Glo
     max_insertions: usize,
     epoch: EpochState,
     reserve_fraction: ReserveFraction,
-    /// The settled inserts `settled_level`'s stored live count lacks.
-    uncounted: Uncounted,
     hash_builder: S,
     alloc: A,
 }
@@ -377,7 +373,7 @@ where
             // SAFETY: the settled search returns one of this table's levels
             // with its words, and a free slot of it with its control byte.
             unsafe {
-                self.write_new_entry_at::<true>(key, value, key_fingerprint, found, read);
+                self.write_new_entry_at(key, value, key_fingerprint, found, read);
             }
             return None;
         }
@@ -486,7 +482,6 @@ where
             *level.counters_mut() = LevelCounters::default();
         }
         self.placed = self.stale_membership();
-        self.uncounted = Uncounted::none_at(self.placed);
         self.reset_after_clear();
     }
 
@@ -532,11 +527,9 @@ where
     }
 
     fn clear(&mut self) {
-        self.count_settled();
         for level in &mut self.levels {
             level.drain_reset(|entry| {
                 self.placed -= 1;
-                self.uncounted.uncover_one();
                 // Before the drop: one that panics leaves the table live
                 // with this count.
                 self.scheduler.close();
@@ -583,7 +576,6 @@ where
         let generation = ElasticGeneration {
             levels,
             placed: self.placed,
-            uncounted: self.uncounted,
             total_slots: self.total_slots,
             max_insertions: self.max_insertions,
             scheduler,
@@ -600,21 +592,8 @@ where
             hash_builder,
             alloc,
         );
-        // The copied gate is open on the source's settled level, whose
-        // uncounted inserts the copy counts.
+        // The copied gate is open on the source's settled level.
         cloned.scheduler.close();
-        if self.uncounted.pending(self.placed) != 0 {
-            // SAFETY: an uncounted insert went into the settled level, one
-            // of the levels, and the copy has the same levels.
-            let settled = unsafe {
-                self.settled_level
-                    .offset_from_unsigned(self.levels.as_ptr())
-            };
-            cloned.uncounted.count_into(
-                cloned.placed,
-                &mut cloned.levels[settled].counters_mut().len,
-            );
-        }
         // SAFETY: each region was laid out for its own table's arena.
         unsafe {
             cloned.membership.copy_from::<TailWord>(
@@ -638,18 +617,6 @@ where
     fn swap_generation(&mut self, other: &mut ElasticGeneration<K, V>) {
         mem::swap(&mut self.levels, &mut other.levels);
         mem::swap(&mut self.placed, &mut other.placed);
-        // The uncounted inserts go with the levels they went into, and
-        // `settled_level` stays on those: a rebuild places by the general
-        // insert, which sets no settled level, so levels put back find it
-        // where they left it.
-        mem::swap(&mut self.uncounted, &mut other.uncounted);
-        debug_assert!(
-            self.uncounted.pending(self.placed) == 0
-                || self
-                    .levels
-                    .as_ptr_range()
-                    .contains(&self.settled_level.cast_const())
-        );
         mem::swap(&mut self.total_slots, &mut other.total_slots);
         mem::swap(&mut self.max_insertions, &mut other.max_insertions);
         mem::swap(&mut self.scheduler, &mut other.scheduler);
@@ -692,7 +659,7 @@ where
                 let Some(current_level) = self.levels.get(current) else {
                     return;
                 };
-                if current_level.low(self.live_in(current_level)) {
+                if current_level.low(current_level.live()) {
                     current + 1
                 } else {
                     current
@@ -708,9 +675,7 @@ where
     }
 
     /// Skips the existence and capacity checks in `insert`: the new
-    /// generation starts all-EMPTY, so neither can succeed. Never sets
-    /// `settled_level` ([`Self::reopen_settled`]), which
-    /// [`Self::swap_generation`] leaves on the levels a rollback puts back.
+    /// generation starts all-EMPTY, so neither can succeed.
     ///
     /// A key its batch's target has no slot for goes to another target, as
     /// an insert's does. No key is placed off its probes.

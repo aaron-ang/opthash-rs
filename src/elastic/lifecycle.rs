@@ -63,7 +63,6 @@ where
             max_insertions: generation.max_insertions,
             epoch,
             reserve_fraction,
-            uncounted: generation.uncounted,
             hash_builder,
             alloc,
         }

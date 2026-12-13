@@ -12,7 +12,6 @@ use crate::raw::hint;
 
 use super::ElasticTable;
 use super::level;
-use super::live_count::Uncounted;
 use super::route::PreparedElasticRoute;
 
 impl<K, V, S, A> ElasticTable<K, V, S, A>
@@ -24,11 +23,14 @@ where
     /// Starts the delete countdown over at the same live count. The placed
     /// count moves with it, so the settled gate closes.
     pub(super) fn rearm_deletes(&mut self) {
-        self.count_settled();
         self.placed = self.live();
-        self.uncounted = Uncounted::none_at(self.placed);
         self.scheduler
             .rearm(membership::refresh_deletes(self.max_insertions));
+    }
+
+    #[inline]
+    pub(super) fn live(&self) -> usize {
+        self.placed - self.stale_membership()
     }
 
     /// Deletes since the filter was last recorded from the live entries.

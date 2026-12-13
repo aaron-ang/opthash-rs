@@ -50,7 +50,7 @@ where
                 // SAFETY: the settled search returns a free slot of that
                 // level with the level's words.
                 unsafe {
-                    self.write_new_entry_at::<false>(key, value, key_fingerprint, found, read);
+                    self.write_new_entry_at(key, value, key_fingerprint, found, read);
                 }
                 return (level, slot);
             }
@@ -128,7 +128,7 @@ where
             let read = self.route_filter(prepared).recording();
             // SAFETY: the settled search returns one of this table's levels
             // with its words, and a free slot of it with its control byte.
-            unsafe { self.write_new_entry_at::<false>(key, value, key_fingerprint, found, read) };
+            unsafe { self.write_new_entry_at(key, value, key_fingerprint, found, read) };
             return;
         }
         self.insert_for_vacant_entry_prepared(key, value, prepared, key_fingerprint);
@@ -233,7 +233,7 @@ where
             }
         };
         // SAFETY: callers pass a free slot of the level they found it in.
-        unsafe { self.write_new_entry_at::<false>(key, value, key_fingerprint, found, read) };
+        unsafe { self.write_new_entry_at(key, value, key_fingerprint, found, read) };
         // Not a settled insert: it may change the fill or the scheduled
         // probes the settled plan was made for.
         self.scheduler.close();
@@ -249,12 +249,9 @@ where
     /// pointer, with that level's pointers and summary bit, a free slot of
     /// it and the slot's control byte. `read` is the key's, as
     /// [`Self::route_filter`] reads it now.
-    ///
-    /// `SETTLED` leaves the insert out of the level's stored live count,
-    /// for a slot of `settled_level` alone.
     #[allow(clippy::needless_pass_by_value)]
     #[inline]
-    pub(super) unsafe fn write_new_entry_at<const SETTLED: bool>(
+    pub(super) unsafe fn write_new_entry_at(
         &mut self,
         key: K,
         value: V,
@@ -282,10 +279,7 @@ where
             data.add(slot)
                 .write(MaybeUninit::new(SlotEntry { value, key }));
             control_bytes.add(slot).write(key_fingerprint);
-            if !SETTLED {
-                self.uncounted
-                    .count_one(&mut (*level::level_counters(control_bytes)).len);
-            }
+            (*level::level_counters(control_bytes)).len += 1;
         }
         self.placed += 1;
         // A free slot that is not empty is a tombstone, which differs from

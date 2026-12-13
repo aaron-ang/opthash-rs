@@ -13,7 +13,6 @@ use crate::raw::iter::OccupiedIndices;
 
 use super::geometry::{self, ElasticGeometry};
 use super::level::{Level, LevelSlice};
-use super::live_count::Uncounted;
 use super::metadata::{MetadataPlace, TailWord};
 use super::schedule::{ProbeSchedule, ProbeScheduleRoom};
 use super::scheduler::{self, BatchScheduler};
@@ -76,7 +75,6 @@ pub(super) unsafe fn take_next_in_levels<K, V>(
 pub struct ElasticGeneration<K, V> {
     pub(super) levels: LevelSlice<K, V>,
     pub(super) placed: usize,
-    pub(super) uncounted: Uncounted,
     pub(super) total_slots: usize,
     pub(super) max_insertions: usize,
     pub(super) scheduler: BatchScheduler,
@@ -153,7 +151,6 @@ impl<K, V> ElasticGeneration<K, V> {
         Self {
             levels,
             placed: 0,
-            uncounted: Uncounted::default(),
             total_slots: geometry.total_slots,
             max_insertions: geometry.max_insertions,
             scheduler: BatchScheduler::new(

@@ -11,7 +11,6 @@ use crate::exact::probe;
 use crate::raw::arena::{self, ArenaSlots, SlotEntry};
 use crate::raw::iter::OccupiedIndices;
 
-use super::live_count::LiveCount;
 use super::metadata::{self, SummaryBin};
 use super::schedule::SENTINEL_LEVEL;
 
@@ -83,17 +82,27 @@ pub(super) const fn settled_summary_bit(settled: u32) -> SummaryBin {
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 pub(super) struct LevelCounters {
-    // Low half of the value `LiveCount::entomb_one` moves on a
-    // little-endian target; elsewhere only its speed differs.
+    // Low half of the value `remove_one` moves on a little-endian target;
+    // elsewhere only its speed differs.
     pub(super) tombstones: u32,
-    pub(super) len: LiveCount,
+    pub(super) len: u32,
 }
 
 impl LevelCounters {
     /// Counts one live entry turned into a tombstone.
+    ///
+    /// The two counts move as one 64-bit subtraction, tombstones in the low
+    /// half. The entry was live, so `len` is not zero and `tombstones` is
+    /// below the level's slots: neither half carries into the other.
+    /// Callers assert the tombstone bound.
+    #[allow(clippy::cast_possible_truncation)]
     #[inline]
     pub(super) fn remove_one(&mut self) {
-        self.len.entomb_one(&mut self.tombstones);
+        debug_assert_ne!(self.len, 0, "a level removed an entry it does not count");
+        let both = u64::from(self.tombstones) | u64::from(self.len) << 32;
+        let both = both.wrapping_sub(u64::from(u32::MAX));
+        self.tombstones = both as u32;
+        self.len = (both >> 32) as u32;
     }
 }
 
@@ -196,6 +205,14 @@ impl<T> Level<T> {
     #[inline]
     pub(super) fn tombstones(&self) -> u32 {
         self.counters().tombstones
+    }
+
+    /// Live entries of the level.
+    #[inline]
+    pub(super) fn live(&self) -> u32 {
+        let live = self.counters().len;
+        debug_assert!(live <= self.capacity, "a live count fell below zero");
+        live
     }
 
     #[inline]

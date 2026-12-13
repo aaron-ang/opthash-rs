@@ -61,11 +61,7 @@ where
         probe: PreparedElasticProbe,
         target: BatchTarget,
     ) -> Option<ExactPlacement> {
-        let has_room = |level: usize| {
-            self.levels
-                .get(level)
-                .is_some_and(|l| l.has_room(self.live_in(l)))
-        };
+        let has_room = |level: usize| self.levels.get(level).is_some_and(|l| l.has_room(l.live()));
         let pairs = self.levels.len().saturating_sub(1);
         core::iter::once(BatchTarget::Bootstrap)
             .chain((0..pairs).map(BatchTarget::LevelPair))
@@ -109,8 +105,8 @@ where
                 let [current_level, next_level] = self.levels.get(current..=next)? else {
                     return None;
                 };
-                let free_next = next_level.free_slots(self.live_in(next_level));
-                let current_low = current_level.low(self.live_in(current_level));
+                let free_next = next_level.free_slots(next_level.live());
+                let current_low = current_level.low(current_level.live());
                 let next_low = free_next.saturating_mul(4) <= next_level.capacity();
 
                 if current_low {
@@ -130,7 +126,7 @@ where
                 } else {
                     // Not low, so the level has a free slot.
                     let budget = probe::elastic_level_probe_budget(
-                        current_level.capacity - self.live_in(current_level),
+                        current_level.capacity - current_level.live(),
                         current_level.capacity,
                         self.reserve_fraction.exponent(),
                         ELASTIC_PROBE_BUDGET_C,
@@ -166,7 +162,7 @@ where
         } = self.placement_case(target)?;
         // One search site serves every case, so the search inlines once.
         let (slot, paper_probe) = loop {
-            if region.has_room(self.live_in(region)) {
+            if region.has_room(region.live()) {
                 let probes = budget.min(u64::from(region.capacity));
                 if let Some(found) = first_vacancy(level, probes) {
                     break found;

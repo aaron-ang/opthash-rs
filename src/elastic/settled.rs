@@ -164,7 +164,7 @@ where
         let target = self.scheduler.cached_target();
         let (case, budget, fallback) = self.settled_case(target)?;
         let region = case.region;
-        let free = region.capacity - self.live_in(region);
+        let free = region.capacity - region.live();
         let holds_for = match target {
             // The level a case searches without a bound stays the case's
             // while the other level of its pair keeps its fill.
@@ -187,7 +187,7 @@ where
         let holds_for = if fallback.is_some() {
             let next = &self.levels[case.level + 1];
             // Not a quarter free or less, the case's test of this level.
-            holds_for.min(next.capacity - self.live_in(next) - next.capacity / 4)
+            holds_for.min(next.capacity - next.live() - next.capacity / 4)
         } else {
             holds_for
         };
@@ -301,7 +301,6 @@ where
         let Some(plan) = self.settled_plan() else {
             return false;
         };
-        self.count_settled();
         // Both levels by address before either write, so the writes reload
         // nothing of the table.
         let level = self.levels.level_ptr(plan.level);

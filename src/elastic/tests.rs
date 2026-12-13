@@ -177,7 +177,7 @@ impl ExactTrace {
             self.table
                 .levels
                 .iter()
-                .map(|level| self.table.live_in(level) as usize)
+                .map(|level| level.live() as usize)
                 .collect::<Vec<_>>(),
             self.scalar.level_occupancy()
         );
@@ -252,11 +252,7 @@ fn scheduled_levels<K, V, S>(table: &ElasticTable<K, V, S>) -> usize {
 
 /// Whether some level past the first holds an entry.
 fn spilled_past_level_zero<K: Eq + Hash, V, S: BuildHasher>(table: &ElasticTable<K, V, S>) -> bool {
-    table
-        .levels
-        .iter()
-        .skip(1)
-        .any(|level| table.live_in(level) > 0)
+    table.levels.iter().skip(1).any(|level| level.live() > 0)
 }
 
 /// Writes `key` into `slot` of `level` behind the placement's back, counted
@@ -270,8 +266,7 @@ where
     unsafe {
         table.levels[level].write_with_control(slot, SlotEntry { key, value: key }, control);
     }
-    let counters = table.levels[level].counters_mut();
-    table.uncounted.count_one(&mut counters.len);
+    table.levels[level].counters_mut().len += 1;
     table.placed += 1;
 }
 
@@ -303,7 +298,7 @@ fn assert_levels_match<S: BuildHasher>(
 ) {
     assert_eq!(ours.levels.len(), theirs.levels.len());
     for (a, b) in ours.levels.iter().zip(&theirs.levels) {
-        assert_eq!(ours.live_in(a), theirs.live_in(b));
+        assert_eq!(a.live(), b.live());
         assert_eq!(a.tombstones(), b.tombstones());
         assert_eq!(a.scheduled_probes, b.scheduled_probes);
     }
@@ -347,7 +342,7 @@ fn elastic_placement_matches_the_scalar_model_with_the_current_level_low() {
                 identity += 1;
             }
             let level = &trace.table.levels[current];
-            let free = level.capacity() - trace.table.live_in(level) as usize;
+            let free = level.capacity() - level.live() as usize;
             let threshold = level.half_reserve as usize;
             // Only a threshold of two or more tells itself from its half.
             if free != threshold || threshold < 2 {
@@ -648,10 +643,10 @@ fn caught_hash_panic_during_try_resize_keeps_every_entry() {
     >(assert_counters_match_controls);
 }
 
-/// A rebuild that unwinds part way puts back levels whose settled inserts
-/// stood uncounted when it began, and they still count.
+/// A rebuild that unwinds part way puts back levels that hold settled
+/// inserts, and their live counts still match their control bytes.
 #[test]
-fn caught_hash_panic_during_a_rebuild_keeps_uncounted_settled_inserts() {
+fn caught_hash_panic_during_a_rebuild_keeps_settled_inserts_counted() {
     let panic = Arc::new(AtomicBool::new(false));
     let never = Arc::new(AtomicBool::new(false));
     let key_drops = Arc::new(AtomicUsize::new(0));
@@ -669,7 +664,7 @@ fn caught_hash_panic_during_a_rebuild_keeps_uncounted_settled_inserts() {
     for id in 0..16_u64 {
         map.insert(key(id), id);
     }
-    assert_ne!(map.table().uncounted.pending(map.table().placed), 0);
+    assert!(map.table().scheduler.settles(map.table().placed));
     assert_counters_match_controls(map.table());
     // The rebuild copies in scan order, and its first key does not unwind.
     assert!(map.keys().next().unwrap().id.is_multiple_of(2));
@@ -680,7 +675,6 @@ fn caught_hash_panic_during_a_rebuild_keeps_uncounted_settled_inserts() {
     panic.store(false, Ordering::SeqCst);
 
     assert_eq!(map.len(), 16);
-    assert_ne!(map.table().uncounted.pending(map.table().placed), 0);
     assert_counters_match_controls(map.table());
     for id in 16..24_u64 {
         map.insert(key(id), id);
@@ -728,7 +722,7 @@ fn level_counters_sit_ahead_of_their_control_bytes_without_overlap() {
                 // SAFETY: the slot is in bounds.
                 .filter(|&slot| control::is_occupied(unsafe { level.control_at(slot) }))
                 .count();
-            assert_eq!(table.live_in(level) as usize, occupied);
+            assert_eq!(level.live() as usize, occupied);
             assert_eq!(level.tombstones(), 0);
         }
         for key in 0..capacity as u64 {
@@ -1056,7 +1050,7 @@ fn keys_with_one_hash_fill_the_table_on_their_probes() {
     assert_eq!(map.epoch().placement_recoveries, 0);
     // Each level a key took holds a run of its probes from the first.
     for (level, region) in table.levels.iter().enumerate() {
-        let live = table.live_in(region);
+        let live = region.live();
         let deepest = (0..u64::from(region.capacity))
             .filter(|&probe| {
                 let slot = table.route_exact(level, 0, probe).unwrap();
@@ -1383,8 +1377,7 @@ fn case_one_searches_its_whole_budget_and_no_further() {
         for slot in probed.into_iter().chain(0..level_slots) {
             if slot == open_slot
                 || !control::is_free(table.levels[LEVEL].checked_control(slot))
-                || table.levels[LEVEL].free_slots(table.live_in(&table.levels[LEVEL]))
-                    == level_slots / 16
+                || table.levels[LEVEL].free_slots(table.levels[LEVEL].live()) == level_slots / 16
             {
                 continue;
             }
@@ -1934,7 +1927,7 @@ fn the_fold_multiplier_as_a_hash_stays_findable() {
 /// Free slots of the table's level `level`.
 fn free_in<K: Eq + Hash, V, S: BuildHasher>(table: &ElasticTable<K, V, S>, level: usize) -> usize {
     let level = &table.levels[level];
-    level.free_slots(table.live_in(level))
+    level.free_slots(level.live())
 }
 
 /// Each level's counters against its control bytes, the table's live count
@@ -1949,7 +1942,7 @@ fn assert_counters_match_controls<K: Eq + Hash, V>(table: &ElasticTable<K, V, Fi
             occupied += usize::from(!control::is_free(control));
             tombstones += usize::from(control == crate::raw::control::CTRL_TOMBSTONE);
         }
-        assert_eq!(table.live_in(level) as usize, occupied);
+        assert_eq!(level.live() as usize, occupied);
         assert_eq!(level.tombstones() as usize, tombstones);
         live += occupied;
     }
@@ -2240,7 +2233,7 @@ fn reusing_a_tombstone_past_the_threshold_starts_a_cleanup_inside_the_batch() {
     }
     let threshold = {
         let level = &map.table().levels[0];
-        assert_eq!(u64::from(map.table().live_in(level)), live);
+        assert_eq!(u64::from(level.live()), live);
         capacity::tombstone_cleanup_threshold(level.capacity()) as u64
     };
     let departed = threshold + 4;
@@ -2446,23 +2439,22 @@ fn settled_plan_places_every_key_where_the_general_insert_does() {
     }
 }
 
-/// Settled inserts count late into their level; the general insert counts
-/// at once. Twin tables through the same inserts, removals, clears and
-/// growth, one by each insert, read the same at every step: each level's
-/// live count, which is also the count of its occupied control bytes, the
-/// capacity, the epoch and every key's slot. So do copies taken while
-/// inserts stand uncounted.
+/// Twin tables through the same inserts, removals, clears and growth, one
+/// by the settled insert where it applies and one by the general insert
+/// alone, read the same at every step: each level's live count, which is
+/// also the count of its occupied control bytes, the capacity, the epoch
+/// and every key's slot. So do copies taken along the way.
 #[test]
-fn late_counted_settled_inserts_read_as_counted_at_once() {
+fn settled_inserts_count_as_general_inserts_do() {
     const STEPS: u64 = if cfg!(miri) { 1_200 } else { 120_000 };
     type Table = ElasticTable<u64, u64, FixedHashBuilder>;
     let build = || table_with_slots(64, fixed_hasher());
     let (mut late, mut eager) = (build(), build());
     let mut model = alloc::collections::BTreeMap::<u64, u64>::new();
     let mut next = test_support::xorshift_stream(0x853c_49e6_748f_ea9b_u64);
-    let uncounted = |table: &Table| table.uncounted.pending(table.placed);
+    let settles = |table: &Table| table.scheduler.settles(table.placed);
     let (mut removed_under, mut cleared_under, mut copied_under) = (0_u32, 0_u32, 0_u32);
-    let (mut grown, mut most_uncounted) = (0_u32, 0_u32);
+    let mut grown = 0_u32;
     for step in 0..STEPS {
         let roll = next() % 1_000;
         // Past the capacity in the first half, so the tables grow; within
@@ -2480,24 +2472,21 @@ fn late_counted_settled_inserts_read_as_counted_at_once() {
             assert_eq!(late.insert(key, step, hash), previous);
             assert_eq!(general_insert(&mut eager, key, step, hash), previous);
         } else if roll < 990 {
-            removed_under += u32::from(uncounted(&late) != 0 && model.contains_key(&key));
+            removed_under += u32::from(settles(&late) && model.contains_key(&key));
             let removed = model.remove(&key);
             assert_eq!(late.take(&key, hash).map(|(_, value)| value), removed);
             assert_eq!(eager.take(&key, hash).map(|(_, value)| value), removed);
         } else if roll < 992 {
-            cleared_under += u32::from(uncounted(&late) != 0);
+            cleared_under += u32::from(settles(&late));
             model.clear();
             late.clear();
             eager.clear();
         } else {
-            copied_under += u32::from(uncounted(&late) != 0);
+            copied_under += u32::from(settles(&late));
             let copy = late.clone_table();
-            assert_eq!(uncounted(&copy), 0);
             assert_counters_match_controls(&copy);
             assert_eq!(copy.epoch_snapshot(), late.epoch_snapshot());
         }
-        assert_eq!(uncounted(&eager), 0);
-        most_uncounted = most_uncounted.max(uncounted(&late));
         grown += u32::from(late.total_slots > slots);
         assert_eq!(late.live(), model.len());
         assert_eq!(late.total_slots, eager.total_slots);
@@ -2517,10 +2506,6 @@ fn late_counted_settled_inserts_read_as_counted_at_once() {
             }
         }
     }
-    assert!(
-        most_uncounted > 1,
-        "no run of settled inserts stood uncounted"
-    );
     assert!(removed_under > 0 && cleared_under > 0 && copied_under > 0);
     assert!(grown > 1, "the tables grew {grown} times");
 }
@@ -2601,12 +2586,11 @@ fn settled_fallback_ends_where_its_level_comes_down_to_a_quarter_free() {
         });
         assert_ne!(left, 0);
         for _ in 0..left {
-            let before = settled.live_in(&settled.levels[2]);
+            let before = settled.levels[2].live();
             let through_fallback =
                 settled.scheduler.settles(settled.placed) && !settled.settled_fallback.is_null();
             insert(&mut settled, &mut general, next_key);
-            fell_back +=
-                usize::from(through_fallback && settled.live_in(&settled.levels[2]) > before);
+            fell_back += usize::from(through_fallback && settled.levels[2].live() > before);
             live_keys.push(next_key);
             next_key += 1;
         }
@@ -3197,7 +3181,7 @@ fn assert_churn_places_where_the_walk_does(live: u64, pairs: u64) -> (u64, u64) 
         let hash = table.hash_builder.hash_one(key);
         let probe = PreparedElasticRoute::new(hash).probe;
         let case = table.settled_case(table.scheduler.target_at(table.live()));
-        if case.is_some_and(|(case, ..)| !case.region.has_room(table.live_in(case.region))) {
+        if case.is_some_and(|(case, ..)| !case.region.has_room(case.region.live())) {
             assert_eq!(table.settled_plan(), None);
             full += 1;
         }
@@ -3441,7 +3425,7 @@ fn reusing_a_tombstone_under_the_threshold_keeps_the_batch() {
     }
     let (half, threshold) = {
         let level = &map.table().levels[0];
-        assert_eq!(u64::from(map.table().live_in(level)), live);
+        assert_eq!(u64::from(level.live()), live);
         (
             level.capacity() as u64 / 2,
             capacity::tombstone_cleanup_threshold(level.capacity()) as u64,
@@ -3509,7 +3493,7 @@ fn drain_zeroes_the_level_counters_of_the_restored_storage() {
     drop(map.drain());
     let table = map.table();
     for level in &table.levels {
-        assert_eq!(table.live_in(level), 0);
+        assert_eq!(level.live(), 0);
         assert_eq!(level.tombstones(), 0);
     }
 }
@@ -3558,4 +3542,22 @@ fn churn_at_full_load_keeps_the_schedule_short() {
         assert!(table.probe_schedule.routes().len() <= 2_048);
     }
     assert!(rebuilds <= rounds / capacity + 1, "{rebuilds} rebuilds");
+}
+
+#[test]
+fn removing_one_moves_each_count_by_one_at_every_edge() {
+    let edges = [0, 1, 2, u32::MAX / 2, u32::MAX - 1, u32::MAX];
+    for len in edges.into_iter().filter(|&len| len != 0) {
+        for tombstones in edges
+            .into_iter()
+            .filter(|&tombstones| tombstones != u32::MAX)
+        {
+            let mut counters = LevelCounters { tombstones, len };
+            counters.remove_one();
+            assert_eq!(
+                (counters.len, counters.tombstones),
+                (len - 1, tombstones + 1)
+            );
+        }
+    }
 }
