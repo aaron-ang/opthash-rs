@@ -2988,6 +2988,7 @@ fn table_is_usable_while_its_storage_is_detached() {
 /// a level that comes down to half its reserve takes no new key, so no level
 /// fills to the end and no mark grows toward the level size.
 #[test]
+#[cfg_attr(miri, ignore)]
 fn churn_at_full_load_keeps_the_schedule_short() {
     let mut map: FixedElasticHashMap<u64, u64> = FixedElasticHashMap::with_capacity(28_672);
     let capacity = map.capacity();
