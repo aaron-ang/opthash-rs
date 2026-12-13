@@ -15,7 +15,7 @@ use crate::ReserveFraction;
 use crate::exact::probe::{self, CounterPrf, ProbeDomain, ProbeOracle};
 use crate::map::TableBackend;
 use crate::raw::arena::ArenaSlots;
-use crate::test_support::{IdentityBuildHasher, fixed_hasher};
+use crate::test_support::{self, IdentityBuildHasher};
 
 /// A named key family: a hasher choice and the keys it hashes.
 type Family = (&'static str, bool, fn(u64) -> u64);
@@ -35,7 +35,7 @@ const FAMILIES: [Family; 6] = [
 
 fn hash_of(mixing: bool, key: u64) -> u64 {
     if mixing {
-        fixed_hasher().hash_one(key)
+        test_support::fixed_hasher().hash_one(key)
     } else {
         IdentityBuildHasher.hash_one(key)
     }
@@ -153,7 +153,7 @@ fn run_family<R>(
 ) -> R {
     let keys = (0_u64..).map(key);
     if mixing {
-        let (table, placed) = filled(fixed_hasher(), keys, slots, count);
+        let (table, placed) = filled(test_support::fixed_hasher(), keys, slots, count);
         then(&|level| table.levels[level].capacity(), &placed)
     } else {
         let (table, placed) = filled(IdentityBuildHasher, keys, slots, count);
@@ -176,7 +176,7 @@ fn probe_lengths_by_key_family() {
             for (name, mixing, key) in FAMILIES {
                 let keys = (0_u64..).map(key);
                 if mixing {
-                    let (table, placed) = filled(fixed_hasher(), keys, slots, count);
+                    let (table, placed) = filled(test_support::fixed_hasher(), keys, slots, count);
                     report(name, load, &table, &placed);
                 } else {
                     let (table, placed) = filled(IdentityBuildHasher, keys, slots, count);
@@ -243,17 +243,17 @@ const fn odd_inverse(value: u64) -> u64 {
 
 /// Keys of one level that share its slot step walk one cycle of its slots.
 /// Counts the pairs whose starts lie within `WINDOW` probes along that
-/// cycle, against the count independent uniform steps and starts give, and
-/// the placing probes of the keys in such pairs against all keys of the
-/// level.
+/// cycle, against the count independent uniform steps and starts give, the
+/// pairs among them that share every probe of the level, and the placing
+/// probes of the keys in such pairs against all keys of the level.
 #[test]
 #[ignore = "evidence report; run with --ignored --nocapture"]
 fn slot_step_sharing_by_key_family() {
     const WINDOW: u64 = 32;
     std::println!(
-        "\n| slots | family | level (keys/slots) | pairs within {WINDOW} probes | expected | keys in pairs | their mean probe | level mean probe |"
+        "\n| slots | family | level (keys/slots) | pairs within {WINDOW} probes | expected | sharing every probe | keys in pairs | their mean probe | level mean probe |"
     );
-    std::println!("|---|---|---|---|---|---|---|---|");
+    std::println!("|---|---|---|---|---|---|---|---|---|");
     for slots in [1 << 15, 1 << 20] {
         let full = slots - ReserveFraction::DEFAULT.floor_reserved(slots);
         for family in FAMILIES {
@@ -284,6 +284,7 @@ fn slot_step_sharing_by_key_family() {
                     }
                     let keys = probes.len() as u64;
                     let mut pairs = 0_u64;
+                    let mut identical = 0_u64;
                     let mut paired = Vec::new();
                     for (step, starts) in &by_step {
                         let inverse = odd_inverse(*step);
@@ -297,6 +298,7 @@ fn slot_step_sharing_by_key_family() {
                                 if offset.min(level_slots - offset) < WINDOW {
                                     in_pair = true;
                                     pairs += u64::from(other > index);
+                                    identical += u64::from(other > index && offset == 0);
                                 }
                             }
                             if in_pair {
@@ -313,7 +315,7 @@ fn slot_step_sharing_by_key_family() {
                         * (2 * WINDOW - 1) as f64
                         / level_slots as f64;
                     std::println!(
-                        "| {slots} | {} | L{level} ({keys}/{level_slots}) | {pairs} | {expected:.1} | {} | {:.3} | {:.3} |",
+                        "| {slots} | {} | L{level} ({keys}/{level_slots}) | {pairs} | {expected:.1} | {identical} | {} | {:.3} | {:.3} |",
                         family.0,
                         paired.len(),
                         mean(&paired),
