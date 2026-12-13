@@ -4,6 +4,7 @@ use alloc::boxed::Box;
 
 use super::bucket::{self, CTRL_PADDING};
 use super::filter::OVERFLOW_LEVEL;
+use super::lifecycle::FUNNEL_PROBE_SEED;
 use crate::ReserveFraction;
 use crate::capacity;
 use crate::error::TryReserveError;
@@ -190,6 +191,17 @@ impl FunnelShape {
         None
     }
 
+    /// Sets each level's multiplier to `prf`'s. A shape is built with the
+    /// initial oracle's, which a table under another oracle replaces as it
+    /// installs the shape.
+    pub(super) fn use_prf(&mut self, prf: FunnelPrf) {
+        for (index, level) in self.levels.iter_mut().enumerate() {
+            level.multiplier = prf
+                .ordinary_multiplier(index as u64)
+                .expect("a shape's levels fit every oracle's encoding");
+        }
+    }
+
     pub(super) fn from_slots(n: usize, reserve: ReserveFraction) -> Result<Self, TryReserveError> {
         Self::try_from_slots(n, reserve).map_err(TryReserveError::from)
     }
@@ -235,7 +247,8 @@ impl FunnelShape {
                 return Err(ShapeError::Infeasible);
             }
             levels.push(LevelShape {
-                multiplier: FunnelPrf::ordinary_multiplier(level_index as u64)
+                multiplier: FunnelPrf::new(FUNNEL_PROBE_SEED)
+                    .ordinary_multiplier(level_index as u64)
                     .ok_or(ShapeError::Infeasible)?,
                 buckets: bucket_count,
                 offset,

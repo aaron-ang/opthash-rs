@@ -59,13 +59,18 @@ pub(crate) struct CounterPrf {
 ///
 /// The first word of an ordinary level is the exception: it comes from
 /// [`Self::ordinary_multiplier`], not from a counter.
+///
+/// Each seed has its own fold multiplier as well as its own offset, so a
+/// [`Self::reseeded`] oracle relates no two keys the way the one before it
+/// did: under an offset alone, a reseed would only translate every hash.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct FunnelPrf {
     /// The seed plus [`DOMAIN_KIND_LANE`], so preparing a probe is one add
     /// ahead of the fold.
     lane_seed: u64,
-    /// [`KEY_FOLD`], held beside the seed so a probe loads the multiplier
-    /// instead of building it from immediates.
+    /// The odd multiplier of the fold and of the level step: [`KEY_FOLD`]
+    /// for a new oracle, a fresh draw after each reseed. Held beside the
+    /// seed so a probe loads it instead of building it from immediates.
     fold: u64,
 }
 
@@ -165,12 +170,16 @@ impl FunnelPrf {
         }
     }
 
-    /// The oracle for a seed `step` past this one.
+    /// The oracle for a seed `step` past this one, with a fold multiplier
+    /// drawn from the new seed and the old multiplier. The draw is made
+    /// 5 modulo 8, which gives it multiplicative order `2^62`, so no two of
+    /// its powers a shape uses as level multipliers coincide.
     #[must_use]
     pub(crate) const fn reseeded(self, step: u64) -> Self {
+        let lane_seed = self.lane_seed.wrapping_add(step);
         Self {
-            lane_seed: self.lane_seed.wrapping_add(step),
-            fold: self.fold,
+            lane_seed,
+            fold: (mix64(lane_seed ^ self.fold) & !7) | 5,
         }
     }
 
@@ -198,16 +207,16 @@ impl FunnelPrf {
     }
 
     /// Odd multiplier that turns a key's folded word into its first random
-    /// word in ordinary level `level`: [`KEY_FOLD`] raised to one more than
-    /// the level, so each level's word is the level before's times
+    /// word in ordinary level `level`: the fold multiplier raised to one
+    /// more than the level, so each level's word is the level before's times
     /// [`Self::level_step`] and the first level's is not the folded word the
     /// fingerprint is cut from.
-    pub(crate) const fn ordinary_multiplier(level: u64) -> Option<u64> {
+    pub(crate) const fn ordinary_multiplier(self, level: u64) -> Option<u64> {
         if try_pack_funnel_counter(ProbeDomain::FunnelOrdinary { level }, 0, 0).is_none() {
             return None;
         }
-        let mut multiplier = KEY_FOLD;
-        let mut square = KEY_FOLD;
+        let mut multiplier = self.fold;
+        let mut square = self.fold;
         let mut exponent = level;
         while exponent != 0 {
             if exponent & 1 == 1 {
@@ -295,7 +304,8 @@ impl ProbeOracle for FunnelPrf {
             && logical_probe_index == 0
             && rejection_index == 0
         {
-            let multiplier = Self::ordinary_multiplier(level)
+            let multiplier = self
+                .ordinary_multiplier(level)
                 .expect("Funnel level exceeds its checked library encoding");
             return self.prepare(key_hash).ordinary_first_word(multiplier);
         }
@@ -988,7 +998,8 @@ const fn dyadic_log_ceiling(free_slots: u64, level_slots: u64) -> u32 {
     gap.wrapping_add((free_slots.wrapping_shl(gap) < level_slots) as u32)
 }
 
-/// Multiplier of the per-key fold in [`FunnelPrf::prepare`].
+/// Multiplier of the per-key fold in [`FunnelPrf::prepare`] until the first
+/// reseed.
 const KEY_FOLD: u64 = 0xbf58_476d_1ce4_e5b9;
 
 const fn mix64(mut value: u64) -> u64 {

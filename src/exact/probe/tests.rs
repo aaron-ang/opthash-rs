@@ -9,6 +9,14 @@ const SAMPLE_KEYS: [u64; 4] = [0, 1, u64::MAX, SAMPLE_KEY];
 /// Levels whose budgets every free count is checked at.
 const EXHAUSTIVE_LEVELS: u32 = if cfg!(miri) { 70 } else { 600 };
 
+/// The oracle of [`FIXED_SEED`] and the two reseeds after it, each a fresh
+/// draw that the uniformity checks hold to the first one's standard.
+fn redrawn_oracles() -> [FunnelPrf; 3] {
+    let first = FunnelPrf::new(FIXED_SEED);
+    let second = first.reseeded(WYHASH_DEFAULT_SECRET[0]);
+    [first, second, second.reseeded(WYHASH_DEFAULT_SECRET[0])]
+}
+
 /// A named way to turn an index into a key hash.
 type Family = (&'static str, fn(u64) -> u64);
 /// Key families that do not know the seed: a mixing hasher, and keys an
@@ -387,8 +395,7 @@ fn fast_funnel_prepared_words_and_reductions_match_the_generic_oracle() {
                     let word = match first_word_level {
                         Some(level) if retry == 0 => {
                             assert_eq!(generic, scalar_ordinary_first_word(FIXED_SEED, key, level));
-                            prepared
-                                .ordinary_first_word(FunnelPrf::ordinary_multiplier(level).unwrap())
+                            prepared.ordinary_first_word(oracle.ordinary_multiplier(level).unwrap())
                         }
                         _ => prepared_domain.word(u64::from(logical), u32::from(retry)),
                     };
@@ -401,7 +408,7 @@ fn fast_funnel_prepared_words_and_reductions_match_the_generic_oracle() {
                     if let Some(level) = first_word_level {
                         // An ordinary level reduces its word without a
                         // rejection test.
-                        let multiplier = FunnelPrf::ordinary_multiplier(level).unwrap();
+                        let multiplier = oracle.ordinary_multiplier(level).unwrap();
                         let word = scalar_ordinary_first_word(FIXED_SEED, key, level);
                         assert_eq!(
                             ordinary_funnel_bucket(prepared, multiplier, upper) as u128,
@@ -679,7 +686,7 @@ fn stepping_a_level_word_reaches_the_next_level_multiplier() {
         let probe = oracle.prepare(key);
         let mut word = probe.ordinary_first_word(oracle.level_step());
         for level in 0..4_096_u64 {
-            let multiplier = FunnelPrf::ordinary_multiplier(level).unwrap();
+            let multiplier = oracle.ordinary_multiplier(level).unwrap();
             assert_eq!(word, probe.ordinary_first_word(multiplier), "level {level}");
             word = word.wrapping_mul(oracle.level_step());
         }
@@ -691,12 +698,23 @@ fn stepping_a_level_word_reaches_the_next_level_multiplier() {
 #[test]
 fn ordinary_level_multipliers_are_odd_and_distinct() {
     let levels = 0..4_096_u64;
-    let multipliers = levels
-        .clone()
-        .map(|level| FunnelPrf::ordinary_multiplier(level).unwrap())
-        .collect::<alloc::collections::BTreeSet<_>>();
-    assert_eq!(multipliers.len() as u64, levels.end);
-    assert!(multipliers.iter().all(|multiplier| multiplier % 2 == 1));
+    for oracle in redrawn_oracles() {
+        let multipliers = levels
+            .clone()
+            .map(|level| oracle.ordinary_multiplier(level).unwrap())
+            .collect::<alloc::collections::BTreeSet<_>>();
+        assert_eq!(multipliers.len() as u64, levels.end);
+        assert!(multipliers.iter().all(|multiplier| multiplier % 2 == 1));
+    }
+}
+
+/// A reseed draws a new fold multiplier as well as a new offset.
+#[test]
+fn reseeds_draw_distinct_fold_multipliers() {
+    let folds = redrawn_oracles().map(FunnelPrf::level_step);
+    assert_ne!(folds[0], folds[1]);
+    assert_ne!(folds[1], folds[2]);
+    assert_ne!(folds[0], folds[2]);
 }
 
 /// The fingerprint tells apart the keys sharing a bucket, so two keys of one
@@ -709,12 +727,11 @@ fn ordinary_level_multipliers_are_odd_and_distinct() {
 /// words are small multiples of a power of two, lines up with single levels;
 /// it stays within an eighth over the levels of a walk taken together, and
 /// in no level does it lose more than one bit of the fingerprint.
-fn assert_fingerprints_stay_spread_within_a_bucket(buckets: usize) {
+fn assert_fingerprints_stay_spread_within_a_bucket(oracle: FunnelPrf, buckets: usize) {
     const KEYS: u64 = 1 << 17;
     const VALUES: usize = 128;
     // One past the last level of the plan with the largest reserve exponent.
     const LEVELS: u64 = 4 * (u64::BITS as u64 - 1) + 10;
-    let oracle = FunnelPrf::new(FIXED_SEED);
     let zero = oracle.zero_word_hash();
     let stepped: [Family; 2] = [
         ("stepped", |index| index * VALUES as u64),
@@ -745,7 +762,7 @@ fn assert_fingerprints_stay_spread_within_a_bucket(buckets: usize) {
         for (family, centred, probes) in seedless.iter().chain(&seed_centred) {
             let (mut walk_bucket, mut walk_both) = (0, 0);
             for level in 0..LEVELS {
-                let multiplier = FunnelPrf::ordinary_multiplier(level).unwrap();
+                let multiplier = oracle.ordinary_multiplier(level).unwrap();
                 counts.fill([0; VALUES]);
                 for &probe in probes {
                     let bucket = ordinary_funnel_bucket(probe, multiplier, buckets);
@@ -782,7 +799,7 @@ fn assert_fingerprints_stay_spread_within_a_bucket(buckets: usize) {
     ignore = "counts fingerprints over hundreds of thousands of keys"
 )]
 fn fingerprints_stay_spread_within_a_bucket_of_few() {
-    assert_fingerprints_stay_spread_within_a_bucket(8);
+    assert_fingerprints_stay_spread_within_a_bucket(FunnelPrf::new(FIXED_SEED), 8);
 }
 
 #[test]
@@ -791,7 +808,7 @@ fn fingerprints_stay_spread_within_a_bucket_of_few() {
     ignore = "counts fingerprints over hundreds of thousands of keys"
 )]
 fn fingerprints_stay_spread_within_a_bucket_of_a_ragged_count() {
-    assert_fingerprints_stay_spread_within_a_bucket(1_000);
+    assert_fingerprints_stay_spread_within_a_bucket(FunnelPrf::new(FIXED_SEED), 1_000);
 }
 
 #[test]
@@ -800,7 +817,18 @@ fn fingerprints_stay_spread_within_a_bucket_of_a_ragged_count() {
     ignore = "counts fingerprints over hundreds of thousands of keys"
 )]
 fn fingerprints_stay_spread_within_a_bucket_of_a_power_of_two() {
-    assert_fingerprints_stay_spread_within_a_bucket(4_096);
+    assert_fingerprints_stay_spread_within_a_bucket(FunnelPrf::new(FIXED_SEED), 4_096);
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "counts fingerprints over hundreds of thousands of keys"
+)]
+fn fingerprints_stay_spread_within_a_bucket_after_a_reseed() {
+    for oracle in &redrawn_oracles()[1..] {
+        assert_fingerprints_stay_spread_within_a_bucket(*oracle, 1_000);
+    }
 }
 
 /// The ordinary draw gives each bucket one run of consecutive words, the
@@ -819,7 +847,7 @@ fn ordinary_draw_gives_every_bucket_one_even_run_of_words() {
         inverse
     }
     const WORDS: u128 = 1 << u64::BITS;
-    let multiplier = FunnelPrf::ordinary_multiplier(3).unwrap();
+    let multiplier = FunnelPrf::new(FIXED_SEED).ordinary_multiplier(3).unwrap();
     // A probe whose word in the level is `word`.
     let probe_drawing = |word: u64| PreparedFastFunnelProbe {
         keyed: 0,
@@ -876,20 +904,29 @@ fn ordinary_draw_gives_every_bucket_one_even_run_of_words() {
 #[test]
 #[cfg_attr(miri, ignore = "draws hundreds of thousands of buckets")]
 fn ordinary_draws_fill_buckets_evenly_for_every_key_family() {
+    for oracle in redrawn_oracles() {
+        assert_ordinary_draws_fill_buckets_evenly(oracle);
+    }
+}
+
+fn assert_ordinary_draws_fill_buckets_evenly(oracle: FunnelPrf) {
     const KEYS: u64 = 1 << 17;
-    let oracle = FunnelPrf::new(FIXED_SEED);
-    let unusual: [Family; 2] = [
-        ("reversed", u64::reverse_bits),
-        ("around the zero word", |index| {
-            FunnelPrf::new(FIXED_SEED)
-                .zero_word_hash()
-                .wrapping_add(index)
-        }),
-    ];
+    // Each family's keys, translated by an offset: none, or this oracle's
+    // zero-word key.
+    let families = SEEDLESS_FAMILIES
+        .into_iter()
+        .chain([("reversed", u64::reverse_bits as fn(u64) -> u64)])
+        .map(|(family, key_of)| (family, key_of, 0))
+        .chain([(
+            "around the zero word",
+            (|index| index) as fn(u64) -> u64,
+            oracle.zero_word_hash(),
+        )]);
     for buckets in [8_usize, 1_000, 4_096] {
-        for (family, key_of) in SEEDLESS_FAMILIES.into_iter().chain(unusual) {
+        for (family, key_of, offset) in families.clone() {
+            let key_of = |index| key_of(index).wrapping_add(offset);
             for level in [0, 1, 7] {
-                let multiplier = FunnelPrf::ordinary_multiplier(level).unwrap();
+                let multiplier = oracle.ordinary_multiplier(level).unwrap();
                 let mut counts = alloc::vec![0_u64; buckets];
                 for index in 0..KEYS {
                     let probe = oracle.prepare(key_of(index));

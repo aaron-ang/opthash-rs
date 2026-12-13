@@ -321,10 +321,11 @@ unsafe impl<K: Sync, V: Sync> Sync for FunnelGeneration<K, V> {}
 impl<K, V> FunnelGeneration<K, V> {
     /// An empty generation for `shape` under `prf`, in a fresh arena.
     pub(super) fn try_allocate<A: Allocator>(
-        shape: FunnelShape,
+        mut shape: FunnelShape,
         prf: FunnelPrf,
         alloc: &A,
     ) -> Result<Self, TryReserveError> {
+        shape.use_prf(prf);
         let (arena, storage, membership) = try_allocate_storage(&shape, alloc)?;
         Ok(Self {
             shape,
