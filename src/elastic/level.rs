@@ -16,7 +16,6 @@ use super::metadata::{self, SummaryBin};
 use super::route::QUERY_PROBE_LIMIT;
 use super::schedule::SENTINEL_LEVEL;
 
-const _: () = assert!(GENERAL_REDUCTION <= u8::MAX as u32);
 const _: () = assert!(QUERY_PROBE_LIMIT <= u16::MAX as u64);
 const _: () = assert!(MAX_LEVELS < SENTINEL_LEVEL as usize);
 
@@ -52,10 +51,7 @@ pub(crate) struct Level<T> {
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub(super) struct LevelSearch {
-    /// [`probe::elastic_index_shift`] of the level's capacity, or
-    /// [`GENERAL_REDUCTION`] when any level of the table has no such shift.
-    /// A table's levels therefore reduce all by shift or all by the general
-    /// reduction, and level zero answers which for the whole table.
+    /// [`probe::elastic_index_shift`] of the level's capacity.
     pub(super) index_shift: u32,
     /// A [`settled_word`].
     pub(super) settled: u32,
@@ -127,10 +123,6 @@ const fn summary_bit(level: usize) -> SummaryBin {
 pub(super) const fn counter_bytes(levels: usize) -> usize {
     levels * (size_of::<LevelCounters>() + align_of::<LevelCounters>() - 1)
 }
-
-/// [`Level::index_shift`] of every level in a table that has a level whose
-/// probes need the general range reduction.
-pub(super) const GENERAL_REDUCTION: u32 = u64::BITS;
 
 // SAFETY: the raw pointers address slots this descriptor's table owns
 // exclusively, like `Box<[T]>`; no shared interior state outlives the borrow.

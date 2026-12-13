@@ -6,7 +6,6 @@ use core::mem;
 use allocator_api2::alloc::Allocator;
 
 use crate::exact::probe::{self, CounterPrf, PreparedElasticProbe};
-use crate::raw::arena::ArenaSlots;
 
 use super::ElasticTable;
 use super::level::MAX_LEVELS;
@@ -37,9 +36,6 @@ pub(super) const QUERY_PROBE_LIMIT: u64 = {
     }
     limit
 };
-
-/// Counter base of level zero's first probe, the schedule's direct route.
-pub(super) const H11_COUNTER_BASE: u32 = probe::elastic_counter_base(0, 0);
 
 const _: () = assert!(u32::BITS as u64 <= probe::ELASTIC_LEVEL_LIMIT);
 const _: () = assert!(QUERY_PROBE_LIMIT <= probe::ELASTIC_LOGICAL_LIMIT);
@@ -129,28 +125,19 @@ where
     S: BuildHasher,
     A: Allocator + Clone,
 {
+    /// The slot of `level` that the key's logical probe `logical_index`
+    /// draws.
     pub(super) fn route_prepared(
         &self,
         level: usize,
         probe: PreparedElasticProbe,
         logical_index: u64,
     ) -> Option<usize> {
-        let level = u32::try_from(level).ok()?;
-        let counter_base = probe::elastic_counter_base(level, logical_index);
-        self.route_prepared_counter(level as usize, probe, counter_base)
-    }
-
-    #[inline]
-    pub(super) fn route_prepared_counter(
-        &self,
-        level: usize,
-        probe: PreparedElasticProbe,
-        counter_base: u32,
-    ) -> Option<usize> {
-        let upper = self.levels.get(level)?.capacity();
-        probe::unbiased_prepared_elastic_probe_index(probe, counter_base, upper)
-            .ok()
-            .map(|probe| probe.index)
+        let region = self.levels.get(level)?;
+        let sequence_index =
+            probe::elastic_sequence_index(u32::try_from(level).ok()?, logical_index);
+        let word = probe.sequence(self.fold_multiplier).word(sequence_index);
+        Some(probe::shifted_elastic_index(word, region.index_shift()))
     }
 }
 

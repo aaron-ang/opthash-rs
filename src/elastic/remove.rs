@@ -119,10 +119,7 @@ where
     {
         let prepared = PreparedElasticRoute::new(hash);
         let location = if self.walk_ends_unresolved() {
-            let filter = self.route_filter(prepared);
-            self.find_unresolved(key, prepared, key_fingerprint, filter, |level, slot, _| {
-                (level, slot)
-            })?
+            self.find_by_full_scan(key, key_fingerprint, |level, slot, _| (level, slot))?
         } else {
             self.find_by_exact_schedule(
                 key,

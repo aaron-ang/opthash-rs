@@ -359,9 +359,7 @@ where
             ScheduleSearch::Hit(value) => Some(value),
             ScheduleSearch::Absent => None,
             ScheduleSearch::Unresolved => {
-                self.find_unresolved(key, prepared, key_fingerprint, filter, |_, _, entry| {
-                    &entry.value
-                })
+                self.find_by_full_scan(key, key_fingerprint, |_, _, entry| &entry.value)
             }
         }
     }

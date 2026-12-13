@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use core::mem::{ManuallyDrop, MaybeUninit};
 use core::ptr::{self, NonNull};
 
-use super::level::{GENERAL_REDUCTION, Level, MAX_LEVELS};
+use super::level::{Level, MAX_LEVELS};
 use super::metadata::{self, NO_LEVELS_OCCUPIED, SummaryBin};
 use super::route::PROBE_SCHEDULE_CAPACITY;
 use crate::error::TryReserveError;
@@ -45,19 +45,10 @@ const fn reduction(level: u8, index_shift: u8) -> u64 {
 }
 
 impl PhiRoute {
-    /// The route of `level`'s logical probe `logical_probe_index`. A level
-    /// that needs the general range reduction has no shift, so its route
-    /// probes the sentinel's control bytes instead: a walk reads `EMPTY`
-    /// there and matches nothing.
+    /// The route of `level`'s logical probe `logical_probe_index`.
     fn new<T>(level: usize, region: &Level<T>, logical_probe_index: u64) -> Self {
-        let (index_shift, control) = if region.index_shift() == GENERAL_REDUCTION {
-            (SENTINEL_LEVEL, SENTINEL.control)
-        } else {
-            (
-                u8::try_from(region.index_shift()).expect("Elastic index shift fits u8"),
-                region.ctrl_ptr.cast_const(),
-            )
-        };
+        let index_shift = u8::try_from(region.index_shift()).expect("Elastic index shift fits u8");
+        let control = region.ctrl_ptr.cast_const();
         let level = u8::try_from(level).expect("Elastic level count fits u8");
         Self {
             level_bit: 1 << level_bit(level),
@@ -151,13 +142,6 @@ impl PhiRoute {
     fn position(&self) -> u64 {
         let (level, logical) = self.coordinates();
         probe::elastic_phi_bounded(level + 1, logical + 1).expect("a route has a query position")
-    }
-
-    /// Packed retry-zero counter of the route, for the general reduction.
-    #[inline]
-    pub(super) fn counter_base(&self) -> u32 {
-        let (level, logical) = self.coordinates();
-        probe::elastic_counter_base(level, logical)
     }
 }
 

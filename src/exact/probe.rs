@@ -110,8 +110,10 @@ pub(crate) const WYHASH_DEFAULT_SECRET: [u64; 4] = [
 const INITIAL_LANE: u64 = 0x9e37_79b9_7f4a_7c15;
 const KEY_LANE: u64 = WYHASH_DEFAULT_SECRET[0];
 const DOMAIN_KIND_LANE: u64 = WYHASH_DEFAULT_SECRET[1];
+#[cfg(test)]
 const ELASTIC_LEVEL_SHIFT: u32 = 16;
 const ELASTIC_LOGICAL_SHIFT: u32 = 3;
+#[cfg(test)]
 const ELASTIC_REJECTION_MASK: u32 = (1 << ELASTIC_LOGICAL_SHIFT) - 1;
 /// Odd multiplier that folds an Elastic signature into its probe origin.
 pub(crate) const ELASTIC_FOLD_MULTIPLIER: u64 = WYHASH_DEFAULT_SECRET[2] | 1;
@@ -396,6 +398,7 @@ impl PreparedElasticProbe {
 
     /// Word `rejection_index` of the logical probe `counter` packs. Retries
     /// past the first word remix it with their index.
+    #[cfg(test)]
     #[allow(clippy::cast_lossless)]
     #[inline]
     const fn word_from_packed(self, counter: u32) -> u64 {
@@ -411,13 +414,6 @@ impl PreparedElasticProbe {
         } else {
             mix64(first ^ rejection_index as u64)
         }
-    }
-
-    #[inline]
-    const fn word_from_counter_base(self, counter_base: u32, rejection_index: u32) -> u64 {
-        debug_assert!(counter_base & ELASTIC_REJECTION_MASK == 0);
-        debug_assert!(rejection_index < ELASTIC_REJECTION_LIMIT);
-        self.word_from_packed(counter_base | rejection_index)
     }
 }
 
@@ -578,6 +574,7 @@ pub(crate) const fn try_pack_elastic_counter(
     Some(elastic_counter_base(level as u32, logical_probe_index) | rejection_index)
 }
 
+#[cfg(test)]
 #[inline]
 #[allow(clippy::cast_possible_truncation)]
 pub(crate) const fn elastic_counter_base(level: u32, logical_probe_index: u64) -> u32 {
@@ -587,6 +584,7 @@ pub(crate) const fn elastic_counter_base(level: u32, logical_probe_index: u64) -
 }
 
 /// Logical probe index a packed counter holds.
+#[cfg(test)]
 #[inline]
 const fn elastic_counter_logical(counter: u32) -> u64 {
     ((counter & ((1 << ELASTIC_LEVEL_SHIFT) - 1)) >> ELASTIC_LOGICAL_SHIFT) as u64
@@ -618,6 +616,7 @@ pub(crate) const fn elastic_sequence_coordinates(sequence_index: u32) -> (u32, u
     (level, ((sequence_index - first) / step) as u64)
 }
 
+#[cfg(test)]
 #[allow(clippy::cast_possible_truncation)]
 #[inline]
 const fn elastic_counter_level(counter: u32) -> u32 {
@@ -752,33 +751,10 @@ pub(crate) fn unbiased_probe_index<O: ProbeOracle + ?Sized>(
     })
 }
 
-#[allow(clippy::cast_possible_truncation)]
-#[inline]
-pub(crate) fn unbiased_prepared_elastic_probe_index(
-    probe: PreparedElasticProbe,
-    counter_base: u32,
-    upper: usize,
-) -> Result<ProbeIndex, RangeReductionError> {
-    if upper.is_power_of_two() {
-        let word = probe.word_from_counter_base(counter_base, 0);
-        let index = if upper == 1 {
-            0
-        } else {
-            let index_bits = upper.trailing_zeros();
-            (word >> (u64::BITS - index_bits)) as usize
-        };
-        return Ok(ProbeIndex {
-            index,
-            random_word_count: 1,
-        });
-    }
-    reduce_prepared_elastic_non_power(probe, counter_base, upper)
-}
-
 /// Shift that reduces a random word to an index in `[0, upper)` by keeping
-/// its top bits, or `None` when `upper` needs the general reduction. For a
-/// power of two the multiply-high reduction never rejects a word and its high
-/// half is exactly those top bits.
+/// its top bits, or `None` unless `upper` is a power of two of at least two.
+/// For a power of two the multiply-high reduction never rejects a word and
+/// its high half is exactly those top bits.
 pub(crate) const fn elastic_index_shift(upper: usize) -> Option<u32> {
     if upper.is_power_of_two() && upper > 1 {
         Some(u64::BITS - upper.trailing_zeros())
@@ -787,9 +763,8 @@ pub(crate) const fn elastic_index_shift(upper: usize) -> Option<u32> {
     }
 }
 
-/// The index [`unbiased_prepared_elastic_probe_index`] yields from `word`,
-/// a probe's first random word, for a level whose [`elastic_index_shift`] is
-/// `index_shift`.
+/// The index of a level whose [`elastic_index_shift`] is `index_shift`
+/// that `word`, a probe's random word, draws.
 #[allow(clippy::cast_possible_truncation)]
 #[inline]
 pub(crate) const fn shifted_elastic_index(word: u64, index_shift: u32) -> usize {
@@ -879,18 +854,7 @@ fn reduce_prepared_funnel_retries(
     })
 }
 
-#[cold]
-#[inline(never)]
-fn reduce_prepared_elastic_non_power(
-    probe: PreparedElasticProbe,
-    counter_base: u32,
-    upper: usize,
-) -> Result<ProbeIndex, RangeReductionError> {
-    reduce_probe_words(upper, RANGE_WORD_CAP, |rejection_index| {
-        probe.word_from_counter_base(counter_base, rejection_index)
-    })
-}
-
+#[cfg(test)]
 #[inline]
 fn reduce_probe_words(
     upper: usize,

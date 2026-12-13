@@ -9,7 +9,7 @@ use crate::raw::arena::{ArenaSlots, SlotEntry};
 use crate::raw::control;
 
 use super::ElasticTable;
-use super::level::{GENERAL_REDUCTION, Level};
+use super::level::Level;
 use super::route::LEVEL_PROBE_LIMIT;
 use super::scheduler::BatchTarget;
 
@@ -196,48 +196,24 @@ where
 
     /// The first free slot among `level`'s first `budget` probes, in probe
     /// order, with the one-based probe that reached it.
-    fn first_vacancy(
+    pub(super) fn first_vacancy(
         &self,
         probe: PreparedElasticProbe,
         level: usize,
         budget: u64,
     ) -> Option<(usize, u64)> {
         let region = self.levels.get(level)?;
-        if region.index_shift() == GENERAL_REDUCTION {
-            return self.first_vacancy_general(probe, level, budget);
-        }
-        // SAFETY: the level reduces by shift.
-        unsafe { self.first_shifted_vacancy(probe, level, region, budget) }
-    }
-
-    /// [`Self::first_vacancy`] for a level that reduces by shift.
-    ///
-    /// # Safety
-    ///
-    /// `region` must be this table's `level`, and must not be marked
-    /// [`GENERAL_REDUCTION`].
-    #[allow(clippy::inline_always)]
-    #[inline(always)]
-    pub(super) unsafe fn first_shifted_vacancy(
-        &self,
-        probe: PreparedElasticProbe,
-        level: usize,
-        region: &Level<SlotEntry<K, V>>,
-        budget: u64,
-    ) -> Option<(usize, u64)> {
-        debug_assert!(core::ptr::eq(region, &raw const self.levels[level]));
         let index_shift = region.index_shift();
         debug_assert!(index_shift < u64::BITS);
-        // SAFETY: a shift other than `GENERAL_REDUCTION` is
-        // `probe::elastic_index_shift` of the capacity, below the word width.
+        // SAFETY: the shift is `probe::elastic_index_shift` of the
+        // capacity, below the word width.
         unsafe { core::hint::assert_unchecked(index_shift < u64::BITS) };
         let sequence = probe.sequence(self.fold_multiplier);
         let (mut word, word_step) = sequence.run_words(region.sequence_run);
         let mut remaining = budget;
         while remaining != 0 {
             let slot = probe::shifted_elastic_index(word, index_shift);
-            // SAFETY: the caller's shift maps the index into the level's
-            // capacity.
+            // SAFETY: the level's shift maps the index into its capacity.
             let control = unsafe { region.control_at(slot) };
             if control::is_free(control) {
                 return Some((slot, budget - remaining + 1));
@@ -246,31 +222,5 @@ where
             remaining -= 1;
         }
         None
-    }
-
-    /// [`Self::first_vacancy`] for a table whose levels need the general
-    /// range reduction.
-    #[inline(never)]
-    pub(super) fn first_vacancy_general(
-        &self,
-        probe: PreparedElasticProbe,
-        level: usize,
-        budget: u64,
-    ) -> Option<(usize, u64)> {
-        (0..budget).find_map(|logical_index| {
-            self.vacancy(level, probe, logical_index)
-                .map(|slot| (slot, logical_index + 1))
-        })
-    }
-
-    fn vacancy(
-        &self,
-        level: usize,
-        probe: PreparedElasticProbe,
-        logical_index: u64,
-    ) -> Option<usize> {
-        let slot = self.route_prepared(level, probe, logical_index)?;
-        // SAFETY: `route_prepared` maps into the level's capacity.
-        control::is_free(unsafe { self.levels[level].control_at(slot) }).then_some(slot)
     }
 }

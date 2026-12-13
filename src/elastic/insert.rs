@@ -109,14 +109,8 @@ where
     ) -> Option<V> {
         let filter = self.route_filter(prepared);
         if filter.maybe_present && self.walk_ends_unresolved() {
-            let level_mask = filter.expanded_level_mask();
-            let found = self.find_by_general_schedule(
-                &key,
-                prepared,
-                level_mask,
-                key_fingerprint,
-                |level, slot, _| (level, slot),
-            );
+            let found =
+                self.find_by_full_scan(&key, key_fingerprint, |level, slot, _| (level, slot));
             if let Some(location) = found {
                 return Some(map::TableBackend::replace_value(self, location, value));
             }

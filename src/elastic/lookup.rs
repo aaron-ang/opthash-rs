@@ -1,4 +1,4 @@
-//! Lookups along the probe schedule, the general schedule, and the full scan.
+//! Lookups along the probe schedule, and the full scan.
 
 use core::hash::{BuildHasher, Hash};
 
@@ -6,14 +6,14 @@ use allocator_api2::alloc::Allocator;
 use equivalent::Equivalent;
 
 use crate::exact::probe;
-use crate::raw::arena::{self, ArenaSlots, SlotEntry};
+use crate::raw::arena::{self, SlotEntry};
 use crate::raw::control::CTRL_EMPTY;
 use crate::raw::hint;
 
 use super::metadata::ElasticRouteFilter;
-use super::route::{H11_COUNTER_BASE, PreparedElasticRoute};
+use super::route::PreparedElasticRoute;
 use super::schedule::{self, PhiRoute, ProbeSchedule, SENTINEL_BIT};
-use super::{EXCEPTIONAL_PLACEMENT_FLAG, ElasticTable, WALK_UNRESOLVED_FLAG};
+use super::{ElasticTable, WALK_UNRESOLVED_FLAG};
 
 /// The key of the entry a walk found at `entry`, read as an address that is
 /// not zero, so a caller that hands the entry on tests it for nothing.
@@ -37,7 +37,7 @@ pub(super) enum ScheduleSearch<R> {
     Hit(R),
     Absent,
     /// The walk could not decide: the key is where
-    /// [`ElasticTable::find_by_general_schedule`] finds it, or absent.
+    /// [`ElasticTable::find_by_full_scan`] finds it, or absent.
     Unresolved,
 }
 
@@ -72,7 +72,7 @@ where
     }
 
     /// The lookup of a key that passed `filter`: the schedule walk, then the
-    /// general schedule for a walk that ends unresolved.
+    /// full scan for a walk that ends unresolved.
     #[allow(clippy::inline_always)]
     #[inline(always)]
     fn find_after_filter<'a, Q, R>(
@@ -101,40 +101,12 @@ where
                 Some(on_hit(level, slot, unsafe { &*entry }))
             }
             ScheduleSearch::Absent => None,
-            ScheduleSearch::Unresolved => {
-                self.find_unresolved(key, route, key_fingerprint, filter, on_hit)
-            }
+            ScheduleSearch::Unresolved => self.find_by_full_scan(key, key_fingerprint, on_hit),
         }
     }
 
-    /// [`Self::find_by_general_schedule`] for a table whose walk can end
-    /// unresolved ([`Self::walk_ends_unresolved`]). Out of line with the
-    /// filter, so the summary is read here and the walk keeps no copy of it
-    /// for this path.
-    #[inline(never)]
-    pub(super) fn find_unresolved<'a, Q, R>(
-        &'a self,
-        key: &Q,
-        route: PreparedElasticRoute,
-        key_fingerprint: u8,
-        filter: ElasticRouteFilter<'_>,
-        on_hit: impl FnMut(usize, usize, &'a SlotEntry<K, V>) -> R,
-    ) -> Option<R>
-    where
-        Q: Equivalent<K> + ?Sized,
-    {
-        self.find_by_general_schedule(
-            key,
-            route,
-            filter.expanded_level_mask(),
-            key_fingerprint,
-            on_hit,
-        )
-    }
-
     /// Whether a walk that finds no key leaves it unresolved: a table that
-    /// needs the general reduction has routes that probe nothing, and one
-    /// that placed a key exceptionally holds it off the schedule.
+    /// placed a key exceptionally holds it off the schedule.
     #[inline]
     pub(super) fn walk_ends_unresolved(&self) -> bool {
         self.probe_high_water & WALK_UNRESOLVED_FLAG != 0
@@ -254,53 +226,9 @@ where
         }
     }
 
-    /// The schedule walk from the first candidate, for a key that passed the
-    /// filter and that [`Self::walk_schedule`] left unresolved
+    /// Every level's slots in order, for a key a walk left unresolved
     /// ([`Self::walk_ends_unresolved`]).
     #[inline(never)]
-    pub(super) fn find_by_general_schedule<'a, Q, R>(
-        &'a self,
-        key: &Q,
-        prepared: PreparedElasticRoute,
-        level_mask: u64,
-        key_fingerprint: u8,
-        mut on_hit: impl FnMut(usize, usize, &'a SlotEntry<K, V>) -> R,
-    ) -> Option<R>
-    where
-        Q: Equivalent<K> + ?Sized,
-    {
-        let Some(h11_slot) = self.route_prepared_counter(0, prepared.probe, H11_COUNTER_BASE)
-        else {
-            return self.find_by_full_scan(key, key_fingerprint, on_hit);
-        };
-        // SAFETY: the counter route maps into level zero's capacity.
-        if let Some(entry) = unsafe { self.entry_if_match(0, h11_slot, key_fingerprint, key) } {
-            return Some(on_hit(0, h11_slot, entry));
-        }
-
-        for route in self.probe_schedule.routes() {
-            let level = route.level() as usize;
-            if level_mask & (1_u64 << level) == 0 {
-                continue;
-            }
-            let Some(slot) =
-                self.route_prepared_counter(level, prepared.probe, route.counter_base())
-            else {
-                return self.find_by_full_scan(key, key_fingerprint, on_hit);
-            };
-            // SAFETY: schedule routes name real levels and the counter route
-            // maps into that level's capacity.
-            if let Some(entry) = unsafe { self.entry_if_match(level, slot, key_fingerprint, key) } {
-                return Some(on_hit(level, slot, entry));
-            }
-        }
-        if self.probe_high_water & EXCEPTIONAL_PLACEMENT_FLAG != 0 {
-            self.find_by_full_scan(key, key_fingerprint, on_hit)
-        } else {
-            None
-        }
-    }
-
     pub(super) fn find_by_full_scan<'a, Q, R>(
         &'a self,
         key: &Q,
@@ -312,32 +240,5 @@ where
     {
         arena::find_by_fingerprint(&self.levels, key_fingerprint, key)
             .map(|(level, slot, entry)| on_hit(level, slot, entry))
-    }
-
-    /// # Safety
-    ///
-    /// `level < self.levels.len()` and `slot` is within that level's capacity.
-    #[inline]
-    unsafe fn entry_if_match<'a, Q>(
-        &'a self,
-        level: usize,
-        slot: usize,
-        key_fingerprint: u8,
-        key: &Q,
-    ) -> Option<&'a SlotEntry<K, V>>
-    where
-        Q: Equivalent<K> + ?Sized,
-    {
-        debug_assert!(level < self.levels.len());
-        // SAFETY: caller keeps `level` and `slot` in bounds; a fingerprint
-        // match means the slot is occupied.
-        unsafe {
-            let level = self.levels.get_unchecked(level);
-            if level.control_at(slot) != key_fingerprint {
-                return None;
-            }
-            let entry = level.get_ref(slot);
-            key.equivalent(&entry.key).then_some(entry)
-        }
     }
 }

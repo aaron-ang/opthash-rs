@@ -142,11 +142,13 @@ fn prepared_power_of_two_reduction_is_bit_identical_to_generic_reduction() {
         for level in [0, 1, 17, ELASTIC_LEVEL_LIMIT - 1] {
             let domain = ProbeDomain::ElasticOrdinary { level };
             for logical_probe in [0, 1, 383, 4_095] {
-                let counter_base = try_pack_elastic_counter(level, logical_probe, 0).unwrap();
-                for upper in [1, 2, 3, 4, 16, 191, 1_237, 1 << 20] {
+                let word = prepared.word(0, domain, logical_probe, 0);
+                for upper in [2, 4, 16, 1 << 20, 1 << 31] {
+                    let shift = elastic_index_shift(upper).unwrap();
                     assert_eq!(
-                        unbiased_prepared_elastic_probe_index(prepared, counter_base, upper),
-                        unbiased_probe_index(&oracle, key, domain, logical_probe, upper, 8,)
+                        Ok(shifted_elastic_index(word, shift)),
+                        unbiased_probe_index(&oracle, key, domain, logical_probe, upper, 1)
+                            .map(|probe| probe.index)
                     );
                 }
             }
@@ -360,18 +362,6 @@ fn elastic_fixed_seed_distribution_smoke() {
             .contains(&cross_probe_equal_low_bits),
         "{cross_probe_equal_low_bits}"
     );
-}
-
-#[test]
-#[cfg_attr(miri, ignore)]
-fn elastic_awkward_ranges_have_no_large_fixed_seed_skew() {
-    let oracle = CounterPrf::new(FIXED_SEED);
-    let counter_base = try_pack_elastic_counter(7, 3, 0).unwrap();
-    assert_awkward_ranges_have_no_large_skew(|key, upper| {
-        unbiased_prepared_elastic_probe_index(oracle.prepare_elastic(key), counter_base, upper)
-            .unwrap()
-            .index
-    });
 }
 
 #[test]

@@ -1,11 +1,10 @@
 use super::geometry::MAX_ELASTIC_SLOTS;
-use super::level::GENERAL_REDUCTION;
 use super::metadata::{
     FILTER_SLOTS_PER_WORD, MEMBERSHIP_BITS, NO_LEVELS_OCCUPIED, PLACE_FRACTION_BITS,
     ROUTE_SUMMARY_LEVELS, SUMMARY_BINS, SummaryBin,
 };
 use super::placement::ELASTIC_PROBE_BUDGET_C;
-use super::route::{ELASTIC_PROBE_SEED, H11_COUNTER_BASE, LEVEL_PROBE_LIMIT, QUERY_PROBE_LIMIT};
+use super::route::{ELASTIC_PROBE_SEED, LEVEL_PROBE_LIMIT, QUERY_PROBE_LIMIT};
 use super::schedule::{PhiRoute, ProbeScheduleRoom, SENTINEL_BIT, SENTINEL_LEVEL};
 use super::*;
 use crate::capacity;
@@ -373,7 +372,6 @@ fn settled_limit_is_zero_without_the_bounds_a_settled_insert_assumes() {
     let table = |slots| table_with_slots(slots, fixed_hasher());
     let shifted = table(32);
     let levels = &shifted.levels;
-    assert_ne!(levels[0].index_shift(), GENERAL_REDUCTION);
     assert_ne!(shifted.membership.words, 0);
     assert_eq!(
         settled::settled_limit(levels, levels.len(), shifted.membership, 7),
@@ -394,19 +392,13 @@ fn settled_limit_is_zero_without_the_bounds_a_settled_insert_assumes() {
         settled::settled_limit(&levels[..0], 0, shifted.membership, 7),
         0
     );
-    let general = table(3);
-    assert_eq!(general.levels[0].index_shift(), GENERAL_REDUCTION);
-    assert_eq!(
-        settled::settled_limit(&general.levels, general.levels.len(), general.membership, 7),
-        0
-    );
 }
 
 #[test]
 #[cfg_attr(miri, ignore)]
 fn elastic_placement_matches_the_scalar_paper_model() {
     assert_exact_trace(8, 3, [0, 1, 2, 1523, 2540, 2541, 2542]);
-    for &(n, reserve_exponent) in &[(31, 4), (65, 6), (257, 8)] {
+    for &(n, reserve_exponent) in &[(32, 4), (64, 6), (256, 8)] {
         let target = PaperConfig::new(n, reserve_exponent)
             .unwrap()
             .max_insertions();
@@ -449,21 +441,6 @@ fn compact_query_counters_cover_every_supported_geometry() {
             assert!(u64::try_from(paper_probe - 1).unwrap() < QUERY_PROBE_LIMIT);
         });
     }
-
-    let mut table: ElasticTable<u64, u64, _> = table_of(
-        31,
-        ReserveFraction::from_exponent(4).unwrap(),
-        IdentityBuildHasher,
-    );
-    table.schedule_levels_through(table.levels.len() - 1);
-    table.extend_probe_schedule(QUERY_POSITION_CAP);
-    assert!(
-        table
-            .probe_schedule
-            .routes()
-            .iter()
-            .all(|route| route.counter_base() != H11_COUNTER_BASE)
-    );
 }
 
 /// Walks `level`'s probes in paper order from `from_probe`, visiting each
@@ -570,7 +547,7 @@ fn query_schedule_never_reallocates_within_an_epoch() {
 
 #[test]
 fn query_schedule_holds_every_route_once_in_position_order() {
-    let mut table = table_with_slots(8_193, IdentityBuildHasher);
+    let mut table = table_with_slots(8_192, IdentityBuildHasher);
 
     table.schedule_levels_through(table.levels.len() - 1);
     table.extend_probe_schedule(QUERY_POSITION_CAP);
@@ -590,10 +567,7 @@ fn query_schedule_holds_every_route_once_in_position_order() {
             assert_eq!(step.close(0), bit);
             assert_eq!(step.sequence_index(), route.sequence_index());
             let region = &table.levels[level as usize];
-            assert_eq!(
-                route.control() == region.ctrl_ptr.cast_const(),
-                region.index_shift() != GENERAL_REDUCTION
-            );
+            assert_eq!(route.control(), region.ctrl_ptr.cast_const());
             (level as usize, u128::from(logical))
         })
         .collect::<Vec<_>>();
@@ -1445,13 +1419,12 @@ fn a_table_without_metadata_words_rejects_every_lookup() {
 }
 
 /// Reinserting each key of a filled table replaces its value in place, on a
-/// table that reduces generally and on a shifted one flagged exceptional.
+/// plain table and on one flagged exceptional.
 #[test]
 fn reinsert_replaces_the_value() {
     const KEYS: u64 = 600;
-    for (slots, flagged) in [(1_000, false), (1_024, true)] {
-        let mut table = table_with_slots(slots, fixed_hasher());
-        assert_eq!(table.levels[0].index_shift() != GENERAL_REDUCTION, flagged);
+    for flagged in [false, true] {
+        let mut table = table_with_slots(1_024, fixed_hasher());
         insert_new(&mut table, 0..KEYS);
         if flagged {
             // The flag only widens a lookup, so raising it by hand is a valid
@@ -1473,24 +1446,17 @@ fn reinsert_replaces_the_value() {
 }
 
 #[test]
-fn schedule_lookup_agrees_with_the_general_walk_and_the_full_scan() {
+fn schedule_lookup_agrees_with_the_full_scan() {
     let mut hits = 0;
     let mut filtered_misses = 0;
     let mut walked_misses = 0;
-    let mut shifted_tables = 0;
-    let mut general_tables = 0;
     let (slot_counts, floor): (&[usize], _) = if cfg!(miri) {
-        (&[32, 100, 256, 300], 100)
+        (&[32, 128, 256], 100)
     } else {
-        (&[32, 128, 1_000, 2_048, 3_000, 8_192], 1_000)
+        (&[32, 128, 1_024, 2_048, 4_096, 8_192], 1_000)
     };
     for &slots in slot_counts {
         let mut table = table_with_slots(slots, fixed_hasher());
-        if table.levels[0].index_shift() == GENERAL_REDUCTION {
-            general_tables += 1;
-        } else {
-            shifted_tables += 1;
-        }
         let budget = table.max_insertions as u64;
         insert_new(&mut table, 0..budget);
         for key in (0..budget).step_by(3) {
@@ -1510,16 +1476,6 @@ fn schedule_lookup_agrees_with_the_general_walk_and_the_full_scan() {
             assert_eq!(scheduled, scanned);
             assert_eq!(scheduled.is_some(), key < budget && key % 6 != 3);
             let filter = table.route_filter(prepared);
-            if filter.maybe_present {
-                let walked = table.find_by_general_schedule(
-                    &key,
-                    prepared,
-                    filter.expanded_level_mask(),
-                    fingerprint,
-                    |level, slot, _| (level, slot),
-                );
-                assert_eq!(scheduled, walked);
-            }
             match (scheduled, filter.maybe_present) {
                 (Some(_), _) => hits += 1,
                 (None, true) => walked_misses += 1,
@@ -1528,7 +1484,6 @@ fn schedule_lookup_agrees_with_the_general_walk_and_the_full_scan() {
         }
     }
     assert!(hits > floor && filtered_misses > floor && walked_misses > 0);
-    assert!(shifted_tables > 0 && general_tables > 0);
 }
 
 #[test]
@@ -1569,27 +1524,31 @@ fn settled_insert_slot_agrees_with_the_general_placement() {
 }
 
 #[test]
-fn shifted_vacancy_search_agrees_with_the_general_one() {
+fn vacancy_search_agrees_with_the_routed_probes() {
     let mut map: FixedElasticHashMap<u64, u64> = FixedElasticHashMap::with_capacity(1_024);
     for key in 0..900 {
         map.insert(key, key);
     }
     let table = map.table();
-    assert_ne!(table.levels[0].index_shift(), GENERAL_REDUCTION);
     let mut found = 0;
     let mut missed = 0;
     let keys = if cfg!(miri) { 300_u64 } else { 2_000 };
     for key in 0..keys {
-        let probe = PreparedElasticRoute::new(table.hash_builder.hash_one(key)).probe;
+        let hash = table.hash_builder.hash_one(key);
+        let probe = PreparedElasticRoute::new(hash).probe;
         for level in 0..table.levels.len() {
             for budget in [0, 1, 2, 7, 64] {
                 let region = &table.levels[level];
-                // SAFETY: `region` is `level`, and level zero reduces by
-                // shift, so every level does.
-                let shifted = unsafe { table.first_shifted_vacancy(probe, level, region, budget) };
-                assert_eq!(shifted, table.first_vacancy_general(probe, level, budget));
+                let shifted = table.first_vacancy(probe, level, budget);
+                let routed = (0..budget).find_map(|logical| {
+                    let slot = table.route_exact(level, hash, logical)?;
+                    // SAFETY: a route is a slot of its level.
+                    let free = control::is_free(unsafe { region.control_at(slot) });
+                    free.then_some((slot, logical + 1))
+                });
+                assert_eq!(shifted, routed);
                 if let Ok(budget @ 1..) = u16::try_from(budget) {
-                    // SAFETY: as above, and the budget is not zero.
+                    // SAFETY: `region` is `level`, and the budget is not zero.
                     let settled = unsafe {
                         settled::first_settled_vacancy(
                             probe.sequence(table.fold_multiplier),
@@ -1629,15 +1588,8 @@ fn assert_cached_state_matches<S>(table: &ElasticTable<u64, u64, S>) {
             table.reserve_fraction.floor_half_reserved(level.capacity())
         );
     }
-    let shifted = table
-        .levels
-        .first()
-        .is_some_and(|level| level.index_shift() != GENERAL_REDUCTION);
     let settled_limit = table.scheduler.settled_limit;
-    assert_eq!(
-        settled_limit,
-        if shifted { table.max_insertions } else { 0 }
-    );
+    assert_eq!(settled_limit, table.max_insertions);
     if settled_limit != 0 {
         assert!(table.scheduler.batch_ends.len() <= table.levels.len());
         assert_ne!(table.membership.words, 0);
@@ -1652,7 +1604,7 @@ fn assert_cached_state_matches<S>(table: &ElasticTable<u64, u64, S>) {
 #[test]
 fn schedule_addresses_the_levels_of_every_table_it_serves() {
     type Table = ElasticTable<u64, u64, FixedHashBuilder>;
-    fn check(table: &Table) -> bool {
+    fn check(table: &Table) {
         assert!(table.probe_schedule.addresses(&table.levels));
         assert_cached_state_matches(table);
         for level in &table.levels {
@@ -1683,27 +1635,23 @@ fn schedule_addresses_the_levels_of_every_table_it_serves() {
                 unsafe { first.slot_ptr(slot) },
             );
         }
-        table.levels[0].index_shift() == GENERAL_REDUCTION
     }
-    let mut general_tables = 0;
-    let mut shifted_tables = 0;
     let slot_counts: &[usize] = if cfg!(miri) {
-        &[1, 3, 32, 48]
+        &[2, 4, 32, 64]
     } else {
-        &[1, 3, 32, 1_000, 2_048, 3_000]
+        &[2, 4, 32, 1_024, 2_048, 4_096]
     };
     for &slots in slot_counts {
         let mut table = table_with_slots(slots, fixed_hasher());
-        let mut seen = vec![check(&table)];
+        check(&table);
         // Twice the budget takes the table through a growth.
         let keys = 2 * table.max_insertions as u64;
         for key in 0..keys {
             insert_new(&mut table, [key]);
-            seen.push(check(&table));
+            check(&table);
         }
         let cloned = map::TableBackend::clone_table(&table);
-        let general = check(&cloned);
-        seen.push(general);
+        check(&cloned);
         // A clone's schedule addresses its own levels, not its source's.
         assert!(!cloned.probe_schedule.addresses(&table.levels));
         for key in 0..keys + 64 {
@@ -1711,11 +1659,8 @@ fn schedule_addresses_the_levels_of_every_table_it_serves() {
             assert_eq!(cloned.find(&key, hash).is_some(), key < keys);
         }
         map::TableBackend::clear(&mut table);
-        seen.push(check(&table));
-        general_tables += seen.iter().filter(|&&general| general).count();
-        shifted_tables += seen.iter().filter(|&&general| !general).count();
+        check(&table);
     }
-    assert!(general_tables > 0 && shifted_tables > 0);
 }
 
 /// A table without levels walks the schedule every such table shares:
@@ -1772,20 +1717,13 @@ fn lookup_and_insert_paths_hold_on_every_small_table_shape() {
         }
     }
     let mut settled = 0;
-    let mut general_tables = 0;
-    let mut shifted_tables = 0;
-    for slots in [0, 1, 2, 3, 5, 16, 24, 64] {
+    for slots in [0, 2, 4, 8, 16, 32, 64] {
         let mut table = table_with_slots(slots, fixed_hasher());
         assert_holds(&table, |_| false, 0);
         // Twice the budget takes the table through a growth.
         let budget = table.max_insertions;
         let keys = 2 * budget.max(8) as u64;
         for key in 0..keys {
-            match table.levels.first().map(Level::index_shift) {
-                Some(GENERAL_REDUCTION) => general_tables += 1,
-                Some(_) => shifted_tables += 1,
-                None => {}
-            }
             let hash = table.hash_builder.hash_one(key);
             let probe = PreparedElasticRoute::new(hash).probe;
             settled += usize::from(table.settled_slot(probe).is_some());
@@ -1809,15 +1747,13 @@ fn lookup_and_insert_paths_hold_on_every_small_table_shape() {
         insert_new(&mut table, 0..4);
         assert_holds(&table, |key| key < 4, keys);
     }
-    assert!(settled > 0 && general_tables > 0 && shifted_tables > 0);
+    assert!(settled > 0);
 }
 
 #[test]
 fn lookups_resolve_on_the_smallest_tables() {
-    let mut single_slot_first_levels = 0;
-    for slots in 1..=5 {
+    for slots in [2, 4, 8] {
         let mut table = table_with_slots(slots, fixed_hasher());
-        single_slot_first_levels += usize::from(table.levels[0].capacity() == 1);
         let budget = table.max_insertions as u64;
         insert_new(&mut table, 0..budget);
         for key in 0..64 {
@@ -1825,7 +1761,6 @@ fn lookups_resolve_on_the_smallest_tables() {
             assert_eq!(table.find(&key, hash).is_some(), key < budget);
         }
     }
-    assert!(single_slot_first_levels > 0);
 }
 
 #[test]
@@ -2054,7 +1989,6 @@ fn settled_inserts_match_an_ordered_map_model() {
     let slot_counts: &[usize] = if cfg!(miri) { &[256] } else { &[1_024, 4_096] };
     for &slots in slot_counts {
         let mut table = table_with_slots(slots, fixed_hasher());
-        assert_ne!(table.levels[0].index_shift(), GENERAL_REDUCTION);
         let key_space = table.max_insertions as u64 * 2;
         let mut model = alloc::collections::BTreeMap::<u64, u64>::new();
         let mut next = test_support::xorshift_stream(0x2545_f491_4f6c_dd1d_u64);
@@ -2180,9 +2114,8 @@ fn settled_gate_follows_the_live_count_through_a_clear_that_panicked() {
 
 /// An insert settles exactly for a live count inside the cached batch and
 /// under the insertion limit, and the gate is never open for another count.
-fn assert_settled_gate(table: &ElasticTable<u64, u64, FixedHashBuilder>, shifted: bool) {
-    let in_batch =
-        shifted && table.live() < table.max_insertions && table.scheduler.covers(table.live());
+fn assert_settled_gate(table: &ElasticTable<u64, u64, FixedHashBuilder>) {
+    let in_batch = table.live() < table.max_insertions && table.scheduler.covers(table.live());
     assert_eq!(
         table
             .scheduler
@@ -2220,19 +2153,17 @@ fn assert_gate_past_an_insert(table: &ElasticTable<u64, u64, FixedHashBuilder>) 
 
 #[test]
 fn settled_gate_is_the_batch_window_under_the_insertion_limit() {
-    for (slots, shifted) in [(1_024, true), (1_000, false), (4_096, true)] {
+    for slots in [1_024, 4_096] {
         let mut table = table_with_slots(slots, fixed_hasher());
-        assert_eq!(table.levels[0].index_shift() != GENERAL_REDUCTION, shifted);
         let mut settled_inserts = 0;
         for key in 0..table.max_insertions as u64 {
-            assert_settled_gate(&table, shifted);
+            assert_settled_gate(&table);
             settled_inserts += usize::from(table.scheduler.settles(table.placed));
             let hash = table.hash_builder.hash_one(key);
             assert_eq!(table.insert(key, key, hash), None);
         }
         assert!(!table.scheduler.settles(table.placed));
-        assert_eq!(settled_inserts > table.max_insertions / 2, shifted);
-        assert_eq!(settled_inserts == 0, !shifted);
+        assert!(settled_inserts > table.max_insertions / 2);
 
         // Every removal shuts the gate. The insert after it reopens the gate
         // inside the cached batch and re-syncs the batch outside it.
@@ -2243,31 +2174,29 @@ fn settled_gate_is_the_batch_window_under_the_insertion_limit() {
             let location = table.find_for_entry(&key, hash).ok().unwrap();
             assert_eq!(table.remove(location), (key, key));
             assert!(!table.scheduler.settles(table.placed));
-            assert_settled_gate(&table, shifted);
+            assert_settled_gate(&table);
             if key % 7 == 0 {
                 let fresh = full + key;
                 let hash = table.hash_builder.hash_one(fresh);
                 assert_eq!(table.insert(fresh, fresh, hash), None);
-                assert_settled_gate(&table, shifted);
+                assert_settled_gate(&table);
                 assert_gate_past_an_insert(&table);
                 reopened += usize::from(table.scheduler.settles(table.placed));
             }
         }
-        assert_eq!(reopened != 0, shifted);
+        assert_ne!(reopened, 0);
     }
 }
 
 /// `take` against the search and the removal it fuses, on twin tables
-/// through the same operations: present, absent and departed keys, on a
-/// shape the walk resolves and on one it leaves to the general schedule,
-/// past the removals that start maintenance.
+/// through the same operations: present, absent and departed keys, past
+/// the removals that start maintenance.
 #[test]
 #[cfg_attr(miri, ignore)]
 fn take_agrees_with_find_then_remove() {
-    for (slots, shifted) in [(1_024, true), (1_000, false)] {
+    for slots in [1_024, 2_048] {
         let build = || table_with_slots(slots, fixed_hasher());
         let (mut fused, mut split) = (build(), build());
-        assert_eq!(fused.levels[0].index_shift() != GENERAL_REDUCTION, shifted);
         let capacity = fused.max_insertions as u64;
         let universe = capacity + capacity / 2;
 
@@ -2476,16 +2405,6 @@ fn schedule_lookup_agrees_past_the_summary_width() {
         let filter = table.route_filter(prepared);
         let mask = filter.expanded_level_mask();
         let deep_open = filter.maybe_present && mask >> saturated != 0;
-        if filter.maybe_present {
-            let walked = table.find_by_general_schedule(
-                &key,
-                prepared,
-                mask,
-                fingerprint,
-                |level, slot, _| (level, slot),
-            );
-            assert_eq!(scheduled, walked, "key {key}");
-        }
         let deep_hit = scheduled.is_some_and(|(level, _)| level >= saturated);
         if let Some((level, _)) = scheduled {
             assert_ne!(mask & (1 << level), 0, "key {key} level {level}");
@@ -2527,7 +2446,6 @@ fn settled_plan_places_every_key_where_the_general_insert_does() {
     for slots in [1_024, 1 << 15] {
         let build = || table_with_slots(slots, fixed_hasher());
         let (mut settled, mut general) = (build(), build());
-        assert_ne!(settled.levels[0].index_shift(), GENERAL_REDUCTION);
         let mut model = BTreeMap::new();
         let capacity = settled.max_insertions as u64;
         let universe = capacity + capacity / 2;
@@ -3118,7 +3036,7 @@ fn group_runs_stay_whole_through_every_route_the_schedule_takes() {
 
 #[test]
 fn run_walk_steps_over_its_level_routes_and_stops_at_a_sentinel() {
-    let mut table = table_with_slots(8_193, IdentityBuildHasher);
+    let mut table = table_with_slots(8_192, IdentityBuildHasher);
     let level_count = table.levels.len();
     table.schedule_levels_through(level_count - 1);
     table.extend_probe_schedule(1_024);
@@ -3570,7 +3488,6 @@ fn assert_lookup_off_the_schedule_returns_the_stored_value<K, V>(
     K: Eq + Hash + Copy,
 {
     let mut table = table_of::<K, V, _>(1_024, ReserveFraction::DEFAULT, fixed_hasher());
-    assert_ne!(table.levels[0].index_shift(), GENERAL_REDUCTION);
     let mut placed = Vec::new();
     for key in keys {
         let hash = table.hash_builder.hash_one(key);
@@ -3628,10 +3545,7 @@ fn walked_placement(
     table: &ElasticTable<u64, u64, FixedHashBuilder>,
     probe: PreparedElasticProbe,
 ) -> Option<(usize, usize)> {
-    let search = |level: usize, budget: u64| {
-        // SAFETY: the level is the table's, which reduces by shift.
-        unsafe { table.first_shifted_vacancy(probe, level, &table.levels[level], budget) }
-    };
+    let search = |level: usize, budget: u64| table.first_vacancy(probe, level, budget);
     let target = table.scheduler.target_at(table.live());
     let pairs = table.levels.len().saturating_sub(1);
     let others = core::iter::once(BatchTarget::Bootstrap)
@@ -3650,7 +3564,6 @@ fn walked_placement(
 fn assert_churn_places_where_the_walk_does(live: u64, pairs: u64) -> (u64, u64) {
     let mut map: FixedElasticHashMap<u64, u64> = FixedElasticHashMap::with_capacity(896);
     assert_eq!(map.table().max_insertions, 896);
-    assert_ne!(map.table().levels[0].index_shift(), GENERAL_REDUCTION);
     for key in 0..live {
         map.insert(key, key);
     }
@@ -3704,7 +3617,6 @@ fn churn_below_the_insertion_limit_places_where_the_walk_does() {
 #[test]
 fn rebuild_places_a_key_its_target_fails_on_another_target() {
     let mut table = table_with_slots(4_096, ConstHashBuilder);
-    assert_ne!(table.levels[0].index_shift(), GENERAL_REDUCTION);
     let keys = LEVEL_PROBE_LIMIT[0] + 40;
     assert!(keys < table.scheduler.batch_ends[0] as u64);
     for key in 0..keys {

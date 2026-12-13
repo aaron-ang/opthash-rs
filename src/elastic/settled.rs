@@ -12,7 +12,7 @@ use crate::raw::arena::SlotEntry;
 use crate::raw::control;
 
 use super::ElasticTable;
-use super::level::{self, GENERAL_REDUCTION, Level, SETTLED_PROBE};
+use super::level::{self, Level, SETTLED_PROBE};
 use super::metadata::SummaryBin;
 use super::placement::PlacementCase;
 use super::route::LEVEL_PROBE_LIMIT;
@@ -31,23 +31,18 @@ pub(super) struct SettledSlot<K, V> {
 }
 
 /// [`BatchScheduler`](super::scheduler::BatchScheduler)'s settled limit:
-/// `max_insertions`, or zero unless level zero reduces by shift, every
-/// batch's level pair lies inside `levels`, and `membership` has a word.
+/// `max_insertions`, or zero unless there is a level, every batch's level
+/// pair lies inside `levels`, and `membership` has a word.
 pub(super) fn settled_limit<T>(
     levels: &[Level<T>],
     batches: usize,
     membership: MembershipRegion,
     max_insertions: usize,
 ) -> usize {
-    match levels.first() {
-        Some(level)
-            if level.index_shift() != GENERAL_REDUCTION
-                && batches <= levels.len()
-                && membership.words != 0 =>
-        {
-            max_insertions
-        }
-        _ => 0,
+    if !levels.is_empty() && batches <= levels.len() && membership.words != 0 {
+        max_insertions
+    } else {
+        0
     }
 }
 
@@ -73,8 +68,8 @@ pub(super) struct SettledPlan {
 ///
 /// # Safety
 ///
-/// `level` is a level of a table that is not marked
-/// [`GENERAL_REDUCTION`], and `settled` is a [`settled_word`](level::settled_word) of it.
+/// `level` is a level of a table, and `settled` is a
+/// [`settled_word`](level::settled_word) of it.
 #[allow(clippy::inline_always)]
 #[inline(always)]
 pub(super) unsafe fn first_settled_vacancy<K, V>(
@@ -92,8 +87,8 @@ pub(super) unsafe fn first_settled_vacancy<K, V>(
         )
     };
     debug_assert!(index_shift < u64::BITS);
-    // SAFETY: a shift other than `GENERAL_REDUCTION` is
-    // `probe::elastic_index_shift` of the capacity, below the word width.
+    // SAFETY: the shift is `probe::elastic_index_shift` of the capacity,
+    // below the word width.
     unsafe { core::hint::assert_unchecked(index_shift < u64::BITS) };
     let (mut word, word_step) = sequence.run_words(run);
     let mut countdown = settled;
@@ -138,8 +133,7 @@ where
         ];
         searches.into_iter().flatten().find_map(|(index, budget)| {
             let level = &self.levels[index];
-            // SAFETY: a plan's levels are those of a table that settles,
-            // whose levels reduce by shift.
+            // SAFETY: a plan's levels are the table's.
             let found = unsafe {
                 first_settled_vacancy(
                     probe.sequence(self.fold_multiplier),
@@ -208,16 +202,13 @@ where
 
     /// The paper's insertion case for `target`, its budget capped at the
     /// level's scheduled probes, and [`SettledPlan::fallback`]. `None` when
-    /// the levels do not reduce by shift or no probe is left to search.
+    /// no probe is left to search.
     #[inline]
     pub(super) fn settled_case(
         &self,
         target: BatchTarget,
     ) -> Option<(PlacementCase<'_, K, V>, u16, Option<u16>)> {
         let case = self.placement_case(target)?;
-        if case.region.index_shift() == GENERAL_REDUCTION {
-            return None;
-        }
         let budget = case.region.scheduled_probes;
         let budget = u16::try_from(case.budget).map_or(budget, |own| own.min(budget));
         if budget == 0 {
@@ -368,8 +359,7 @@ where
         // `settled_fallback` that is not null are the levels of the plan it
         // opened on, with that plan's countdowns: every path that replaces
         // the levels, changes a level's fill other than by a settled
-        // insert, or changes a level's scheduled probes closes the gate. A
-        // plan's levels reduce by shift.
+        // insert, or changes a level's scheduled probes closes the gate.
         unsafe { first_settled_vacancy(sequence, level, (*level).search.settled) }
     }
 

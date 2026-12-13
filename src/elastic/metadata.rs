@@ -175,7 +175,7 @@ impl ElasticRouteFilter<'_> {
     /// Summary bits of the levels the key's bin has occupied, one per
     /// [`summary_level`]. Read apart from the membership answer, so a lookup
     /// that ends at the filter does not load them.
-    #[inline]
+    #[cfg(test)]
     pub(super) fn level_mask(self) -> SummaryBin {
         !self.word.level_bins[self.read.place.summary_bin()] >> 1
     }
@@ -190,7 +190,7 @@ impl ElasticRouteFilter<'_> {
     }
 
     /// [`Self::level_mask`] widened by [`expand_level_mask`].
-    #[inline]
+    #[cfg(test)]
     pub(super) fn expanded_level_mask(self) -> u64 {
         expand_level_mask(self.level_mask())
     }
@@ -199,7 +199,7 @@ impl ElasticRouteFilter<'_> {
 /// Widens the saturating last summary bit over every level index it stands
 /// for, so a lookup tests `1 << level` directly instead of clamping the
 /// level on each schedule step.
-#[inline]
+#[cfg(test)]
 const fn expand_level_mask(level_mask: SummaryBin) -> u64 {
     // The last bit moves to the sign, extends, and moves back.
     (((level_mask << 1).cast_signed() as i64) >> 1).cast_unsigned()
