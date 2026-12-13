@@ -134,13 +134,14 @@ impl ExactTrace {
             .unwrap()
         );
 
+        let read = table.route_filter(prepared).recording();
         assert_eq!(
             table.place_new_entry::<true>(
                 identity,
                 identity,
-                prepared,
                 control::control_fingerprint_low(identity),
                 placement,
+                read,
             ),
             (placement.level, placement.slot)
         );
@@ -267,27 +268,7 @@ where
         table.levels[level].write_with_control(slot, SlotEntry { key, value: key }, control);
     }
     table.levels[level].counters_mut().len += 1;
-    table.placed += 1;
-}
-
-/// Inserts `key` by the general insert alone and returns the value it
-/// replaced.
-fn general_insert(
-    table: &mut ElasticTable<u64, u64, FixedHashBuilder>,
-    key: u64,
-    value: u64,
-    hash: u64,
-) -> Option<u64> {
-    if let Some(location) = table.find(&key, hash) {
-        return Some(table.replace_value(location, value));
-    }
-    table.insert_for_vacant_entry_prepared(
-        key,
-        value,
-        PreparedElasticRoute::new(hash),
-        control::control_fingerprint_low(hash),
-    );
-    None
+    table.len += 1;
 }
 
 /// Twin tables agree on each level's live count, tombstones and scheduled
@@ -365,33 +346,6 @@ fn elastic_placement_matches_the_scalar_model_with_the_current_level_low() {
         }
     }
     assert!(low_placements > 0);
-}
-
-#[test]
-fn settled_limit_is_zero_without_the_bounds_a_settled_insert_assumes() {
-    let table = |slots| table_with_slots(slots, fixed_hasher());
-    let shifted = table(32);
-    let levels = &shifted.levels;
-    assert_ne!(shifted.membership.words, 0);
-    assert_eq!(
-        settled::settled_limit(levels, levels.len(), shifted.membership, 7),
-        7
-    );
-    // A batch past the last level pair.
-    assert_eq!(
-        settled::settled_limit(levels, levels.len() + 1, shifted.membership, 7),
-        0
-    );
-    // No filter word to record in.
-    assert_eq!(
-        settled::settled_limit(levels, levels.len(), MembershipRegion::EMPTY, 7),
-        0
-    );
-    // No level zero.
-    assert_eq!(
-        settled::settled_limit(&levels[..0], 0, shifted.membership, 7),
-        0
-    );
 }
 
 #[test]
@@ -643,10 +597,10 @@ fn caught_hash_panic_during_try_resize_keeps_every_entry() {
     >(assert_counters_match_controls);
 }
 
-/// A rebuild that unwinds part way puts back levels that hold settled
-/// inserts, and their live counts still match their control bytes.
+/// A rebuild that unwinds part way puts back levels whose live counts still
+/// match their control bytes.
 #[test]
-fn caught_hash_panic_during_a_rebuild_keeps_settled_inserts_counted() {
+fn caught_hash_panic_during_a_rebuild_keeps_inserts_counted() {
     let panic = Arc::new(AtomicBool::new(false));
     let never = Arc::new(AtomicBool::new(false));
     let key_drops = Arc::new(AtomicUsize::new(0));
@@ -664,7 +618,6 @@ fn caught_hash_panic_during_a_rebuild_keeps_settled_inserts_counted() {
     for id in 0..16_u64 {
         map.insert(key(id), id);
     }
-    assert!(map.table().scheduler.settles(map.table().placed));
     assert_counters_match_controls(map.table());
     // The rebuild copies in scan order, and its first key does not unwind.
     assert!(map.keys().next().unwrap().id.is_multiple_of(2));
@@ -1174,9 +1127,11 @@ fn vacant_insert_uses_the_table_insertion_limit() {
     }
     let live = table.live();
     table.max_insertions = live;
-    table.placed = live;
     table.scheduler.rearm(membership::refresh_deletes(live));
-    table.scheduler.settled_limit = live;
+    // The batches end at or below the insertion limit.
+    for end in &mut table.scheduler.batch_ends {
+        *end = (*end).min(live);
+    }
     table.scheduler.sync(live);
     let previous_slots = table.total_slots;
 
@@ -1480,43 +1435,6 @@ fn schedule_lookup_agrees_with_the_full_scan() {
 }
 
 #[test]
-fn settled_insert_slot_agrees_with_the_general_placement() {
-    const KEYS: u64 = if cfg!(miri) { 600 } else { 6_000 };
-    let mut map: FixedElasticHashMap<u64, u64> = FixedElasticHashMap::with_capacity(0);
-    let mut settled = 0;
-    let mut unsettled = 0;
-    for key in 0..KEYS {
-        // Removing an earlier key now and then leaves tombstones for the
-        // searches to reuse and moves the live count back across batches.
-        if key % 7 == 3 {
-            map.remove(&(key / 2));
-        }
-        let table = map.table();
-        let probe = PreparedElasticRoute::new(table.hash_builder.hash_one(key)).probe;
-        if let Some((level, slot, control)) = table.settled_slot(probe) {
-            // SAFETY: the settled search returns a slot of `level`.
-            assert_eq!(control, unsafe { table.levels[level].control_at(slot) });
-            let target = table.scheduler.target_at(table.live());
-            let general = table
-                .choose_slot(probe, target)
-                .expect("the settled search found a slot");
-            assert_eq!((level, slot), (general.level, general.slot));
-            assert!(general.paper_probe <= u64::from(table.levels[level].scheduled_probes));
-            settled += 1;
-        } else {
-            unsettled += 1;
-        }
-        map.insert(key, key);
-    }
-    assert!(settled > unsettled);
-    assert!(unsettled > 16);
-    for key in 0..KEYS {
-        let removed = (0..KEYS).any(|later| later % 7 == 3 && later / 2 == key && later > key);
-        assert_eq!(map.get(&key).is_some(), !removed, "{key}");
-    }
-}
-
-#[test]
 fn vacancy_search_agrees_with_the_routed_probes() {
     let mut map: FixedElasticHashMap<u64, u64> = FixedElasticHashMap::with_capacity(1_024);
     for key in 0..900 {
@@ -1540,24 +1458,6 @@ fn vacancy_search_agrees_with_the_routed_probes() {
                     free.then_some((slot, logical + 1))
                 });
                 assert_eq!(shifted, routed);
-                if let Ok(budget @ 1..) = u16::try_from(budget) {
-                    // SAFETY: `region` is `level`, and the budget is not zero.
-                    let settled = unsafe {
-                        settled::first_settled_vacancy(
-                            probe.sequence(table.fold_multiplier),
-                            ptr::from_ref(region).cast_mut(),
-                            level::settled_word(region.summary_bit(), budget),
-                        )
-                    }
-                    .map(|found| {
-                        assert!(ptr::eq(found.level, region));
-                        assert_eq!(found.summary_bit, region.summary_bit());
-                        // SAFETY: the search returns a slot of `region`.
-                        assert_eq!(found.control, unsafe { region.control_at(found.slot) });
-                        found.slot
-                    });
-                    assert_eq!(settled, shifted.map(|(slot, _)| slot));
-                }
                 if shifted.is_some() {
                     found += 1;
                 } else {
@@ -1569,8 +1469,8 @@ fn vacancy_search_agrees_with_the_routed_probes() {
     assert!(found > 1_000 && missed > 1_000);
 }
 
-/// What the settled insert reads from a table instead of deriving: each
-/// level's constants and the bounds the settled limit stands for.
+/// What an insert reads from a table instead of deriving: each level's
+/// constants, and batches that end at or below the insertion limit.
 fn assert_cached_state_matches<S>(table: &ElasticTable<u64, u64, S>) {
     for (index, level) in table.levels.iter().enumerate() {
         assert_eq!(level.summary_bit(), 2 << metadata::summary_level(index));
@@ -1583,11 +1483,10 @@ fn assert_cached_state_matches<S>(table: &ElasticTable<u64, u64, S>) {
             table.reserve_fraction.floor_half_reserved(level.capacity())
         );
     }
-    let settled_limit = table.scheduler.settled_limit;
-    assert_eq!(settled_limit, table.max_insertions);
-    if settled_limit != 0 {
-        assert!(table.scheduler.batch_ends.len() <= table.levels.len());
-        assert_ne!(table.membership.words, 0);
+    let ends = &table.scheduler.batch_ends;
+    assert!(ends.iter().all(|&end| end <= table.max_insertions));
+    if ends.is_empty() {
+        assert!(!table.scheduler.covers(0));
     }
 }
 
@@ -1695,7 +1594,7 @@ fn a_table_without_levels_walks_the_shared_schedule() {
 
 /// Small enough to run under Miri, and reaches the lookup's direct route,
 /// the sentinel's control bytes, the static empty filter word and the
-/// settled insert on every table shape.
+/// insert on every table shape.
 #[test]
 fn lookup_and_insert_paths_hold_on_every_small_table_shape() {
     type Table = ElasticTable<u64, u64, FixedHashBuilder>;
@@ -1706,7 +1605,6 @@ fn lookup_and_insert_paths_hold_on_every_small_table_shape() {
             assert_eq!(table.find_value(&key, hash), present(key).then_some(&key));
         }
     }
-    let mut settled = 0;
     for slots in [0, 2, 4, 8, 16, 32, 64] {
         let mut table = table_with_slots(slots, fixed_hasher());
         assert_holds(&table, |_| false, 0);
@@ -1715,8 +1613,6 @@ fn lookup_and_insert_paths_hold_on_every_small_table_shape() {
         let keys = 2 * budget.max(8) as u64;
         for key in 0..keys {
             let hash = table.hash_builder.hash_one(key);
-            let probe = PreparedElasticRoute::new(hash).probe;
-            settled += usize::from(table.settled_slot(probe).is_some());
             assert_eq!(table.insert(key, key, hash), None);
             assert_eq!(table.insert(key, key, hash), Some(key));
         }
@@ -1737,7 +1633,6 @@ fn lookup_and_insert_paths_hold_on_every_small_table_shape() {
         insert_new(&mut table, 0..4);
         assert_holds(&table, |key| key < 4, keys);
     }
-    assert!(settled > 0);
 }
 
 #[test]
@@ -1924,12 +1819,6 @@ fn the_fold_multiplier_as_a_hash_stays_findable() {
     }
 }
 
-/// Free slots of the table's level `level`.
-fn free_in<K: Eq + Hash, V, S: BuildHasher>(table: &ElasticTable<K, V, S>, level: usize) -> usize {
-    let level = &table.levels[level];
-    level.free_slots(level.live())
-}
-
 /// Each level's counters against its control bytes, the table's live count
 /// against the levels', and every stored route summary's sentinel bit.
 fn assert_counters_match_controls<K: Eq + Hash, V>(table: &ElasticTable<K, V, FixedHashBuilder>) {
@@ -1959,7 +1848,7 @@ fn assert_counters_match_controls<K: Eq + Hash, V>(table: &ElasticTable<K, V, Fi
 }
 
 #[test]
-fn settled_inserts_match_an_ordered_map_model() {
+fn inserts_match_an_ordered_map_model() {
     const STEPS: u64 = if cfg!(miri) { 1_500 } else { 60_000 };
     let slot_counts: &[usize] = if cfg!(miri) { &[256] } else { &[1_024, 4_096] };
     for &slots in slot_counts {
@@ -1967,7 +1856,7 @@ fn settled_inserts_match_an_ordered_map_model() {
         let key_space = table.max_insertions as u64 * 2;
         let mut model = alloc::collections::BTreeMap::<u64, u64>::new();
         let mut next = test_support::xorshift_stream(0x2545_f491_4f6c_dd1d_u64);
-        let (mut settled, mut reused) = (0, 0);
+        let mut reused = 0;
         for step in 0..STEPS {
             let roll = next() % 100;
             let key = next() % key_space;
@@ -1977,17 +1866,12 @@ fn settled_inserts_match_an_ordered_map_model() {
                     continue;
                 }
                 let fresh = !model.contains_key(&key);
-                let settles = fresh
-                    && table
-                        .scheduler
-                        .would_settle(table.placed, table.stale_membership());
                 let tombstones = |table: &ElasticTable<u64, u64, FixedHashBuilder>| {
                     table.levels.iter().map(Level::tombstones).sum::<u32>()
                 };
                 let before = tombstones(&table);
                 assert_eq!(table.insert(key, step, hash), model.insert(key, step));
-                if settles {
-                    settled += 1;
+                if fresh {
                     reused += usize::from(tombstones(&table) < before);
                     assert!(filter_passes(&table, hash));
                 }
@@ -2009,18 +1893,17 @@ fn settled_inserts_match_an_ordered_map_model() {
             }
         }
         assert_counters_match_controls(&table);
-        assert!(settled > 0);
         assert!(reused > 0);
     }
 }
 
 #[test]
-fn settled_gate_follows_the_live_count_through_a_clear_that_panicked() {
+fn inserts_follow_the_live_count_through_a_clear_that_panicked() {
     const CAPACITY: usize = if cfg!(miri) { 120 } else { 900 };
     let full = FixedElasticHashMap::<u64, u64>::with_capacity(CAPACITY)
         .table()
         .max_insertions;
-    let mut settled = 0;
+    let mut on_case = 0;
     // The drain stops with the live count in an earlier batch than the one
     // the table filled to.
     for panic_at in [full / 2, full - full / 8, full - 2] {
@@ -2041,41 +1924,24 @@ fn settled_gate_follows_the_live_count_through_a_clear_that_panicked() {
         assert!(result.is_err());
         let table = map.table();
         assert_eq!(table.live(), full - 1 - panic_at - 1);
-        // Every entry the clear took closed the gate behind it.
-        assert!(!table.scheduler.settles(table.placed));
-        assert_eq!(
-            table
-                .scheduler
-                .would_settle(table.placed, table.stale_membership()),
-            table.scheduler.covers(table.live())
-        );
 
         let follow_ups = full as u64..full as u64 + if cfg!(miri) { 20 } else { 100 };
         for key in follow_ups {
             let table = map.table();
-            assert!(!table.scheduler.settles(table.placed) || table.scheduler.covers(table.live()));
-            assert_eq!(
-                table
-                    .scheduler
-                    .would_settle(table.placed, table.stale_membership()),
-                table.scheduler.covers(table.live())
-            );
             let probe = PreparedElasticRoute::new(table.hash_builder.hash_one(key)).probe;
             let general = table
                 .choose_slot(probe, table.scheduler.target_at(table.live()))
                 .map(|placement| (placement.level, placement.slot));
-            let settles = table
-                .scheduler
-                .would_settle(table.placed, table.stale_membership());
+            // An insert into the cached batch moves no entry first.
+            let covered = table.scheduler.covers(table.live()) && general.is_some();
             map.insert(key, value());
             assert!(map.get(&key).is_some());
-            if settles {
-                // The insert itself took the slot the general placement
-                // names.
+            if covered {
+                // The insert took the slot the batch's case names.
                 let table = map.table();
                 let took = table.find(&key, table.hash_builder.hash_one(key));
                 assert_eq!(took, general);
-                settled += 1;
+                on_case += 1;
             }
         }
 
@@ -2084,83 +1950,7 @@ fn settled_gate_follows_the_live_count_through_a_clear_that_panicked() {
         // SAFETY: the map is not used again.
         unsafe { ManuallyDrop::drop(&mut map) };
     }
-    assert!(settled > 0);
-}
-
-/// An insert settles exactly for a live count inside the cached batch and
-/// under the insertion limit, and the gate is never open for another count.
-fn assert_settled_gate(table: &ElasticTable<u64, u64, FixedHashBuilder>) {
-    let in_batch = table.live() < table.max_insertions && table.scheduler.covers(table.live());
-    assert_eq!(
-        table
-            .scheduler
-            .would_settle(table.placed, table.stale_membership()),
-        in_batch
-    );
-    assert!(in_batch || !table.scheduler.settles(table.placed));
-}
-
-/// An open gate stands on the plan the table gives now, and ends no later
-/// than that plan does.
-fn assert_open_gate_is_the_plan(table: &ElasticTable<u64, u64, FixedHashBuilder>) {
-    if !table.scheduler.settles(table.placed) {
-        return;
-    }
-    let plan = table.settled_plan().expect("an open gate has a plan");
-    assert_eq!(
-        table.plan_words(plan.level, plan.budget, plan.fallback),
-        // SAFETY: the gate is open.
-        unsafe { table.open_words() }
-    );
-    assert!(table.scheduler.settled_end <= plan.end);
-}
-
-/// Past an insert the gate is open wherever the table has a plan, on that
-/// plan, except where the insert was the last its plan held for.
-fn assert_gate_past_an_insert(table: &ElasticTable<u64, u64, FixedHashBuilder>) {
-    assert_open_gate_is_the_plan(table);
-    assert!(
-        table.scheduler.settles(table.placed)
-            || table.scheduler.settled_end == table.placed
-            || table.settled_plan().is_none()
-    );
-}
-
-#[test]
-fn settled_gate_is_the_batch_window_under_the_insertion_limit() {
-    for slots in [1_024, 4_096] {
-        let mut table = table_with_slots(slots, fixed_hasher());
-        let mut settled_inserts = 0;
-        for key in 0..table.max_insertions as u64 {
-            assert_settled_gate(&table);
-            settled_inserts += usize::from(table.scheduler.settles(table.placed));
-            let hash = table.hash_builder.hash_one(key);
-            assert_eq!(table.insert(key, key, hash), None);
-        }
-        assert!(!table.scheduler.settles(table.placed));
-        assert!(settled_inserts > table.max_insertions / 2);
-
-        // Every removal shuts the gate. The insert after it reopens the gate
-        // inside the cached batch and re-syncs the batch outside it.
-        let full = table.max_insertions as u64;
-        let mut reopened = 0;
-        for key in 0..full {
-            let hash = table.hash_builder.hash_one(key);
-            let location = table.find_for_entry(&key, hash).ok().unwrap();
-            assert_eq!(table.remove(location), (key, key));
-            assert!(!table.scheduler.settles(table.placed));
-            assert_settled_gate(&table);
-            if key % 7 == 0 {
-                let fresh = full + key;
-                let hash = table.hash_builder.hash_one(fresh);
-                assert_eq!(table.insert(fresh, fresh, hash), None);
-                assert_settled_gate(&table);
-                assert_gate_past_an_insert(&table);
-                reopened += usize::from(table.scheduler.settles(table.placed));
-            }
-        }
-        assert_ne!(reopened, 0);
-    }
+    assert!(on_case > 0);
 }
 
 /// `take` against the search and the removal it fuses, on twin tables
@@ -2376,322 +2166,78 @@ fn schedule_lookup_agrees_past_the_summary_width() {
     );
 }
 
-/// A settled insert against the general one, on twin tables through the
-/// same inserts and removals, with an ordered map as the model: the plan
-/// the gate opens on, through every case and budget the fill of a batch's
-/// levels walks it through and every removal that closes it, puts each key
-/// in the slot the paper's insertion case chooses afresh.
+/// A table through inserts, removals, clears and growth reads like an
+/// ordered map at every step, and each level's live count is the count of
+/// its occupied control bytes. So do copies taken along the way.
 #[test]
-#[cfg_attr(miri, ignore)]
-fn settled_plan_places_every_key_where_the_general_insert_does() {
-    use alloc::collections::BTreeMap;
-
-    for slots in [1_024, 1 << 15] {
-        let build = || table_with_slots(slots, fixed_hasher());
-        let (mut settled, mut general) = (build(), build());
-        let mut model = BTreeMap::new();
-        let capacity = settled.max_insertions as u64;
-        let universe = capacity + capacity / 2;
-
-        let (mut through_gate, mut inserts) = (0_u64, 0_u64);
-        for (step, key, insert) in churn(universe, capacity * 2) {
-            let hash = settled.hash_builder.hash_one(key);
-            if insert {
-                if settled.live() == settled.max_insertions && !model.contains_key(&key) {
-                    continue;
-                }
-                let absent = !model.contains_key(&key);
-                through_gate += u64::from(absent && settled.scheduler.settles(settled.placed));
-                inserts += u64::from(absent);
-                let previous = model.insert(key, step);
-                assert_eq!(settled.insert(key, step, hash), previous);
-                assert_eq!(general_insert(&mut general, key, step, hash), previous);
-                assert_open_gate_is_the_plan(&settled);
-                assert_open_gate_is_the_plan(&general);
-                if absent {
-                    assert_gate_past_an_insert(&settled);
-                    assert_gate_past_an_insert(&general);
-                }
-            } else {
-                let removed = model.remove(&key);
-                assert_eq!(settled.take(&key, hash).map(|(_, value)| value), removed);
-                assert_eq!(general.take(&key, hash).map(|(_, value)| value), removed);
-                assert!(!settled.scheduler.settles(settled.placed) || removed.is_none());
-            }
-            assert_eq!(settled.find(&key, hash), general.find(&key, hash));
-            assert_eq!(settled.live(), model.len());
-        }
-        assert!(
-            through_gate > inserts / 2,
-            "{through_gate} of {inserts} inserts found the gate open"
-        );
-
-        assert_eq!(settled.epoch_snapshot(), general.epoch_snapshot());
-        assert_levels_match(&settled, &general);
-        for key in 0..universe {
-            let hash = settled.hash_builder.hash_one(key);
-            assert_eq!(settled.find(&key, hash), general.find(&key, hash));
-            assert_eq!(
-                settled.find_entry(&key, hash).map(|entry| entry.value),
-                model.get(&key).copied()
-            );
-        }
-    }
-}
-
-/// Twin tables through the same inserts, removals, clears and growth, one
-/// by the settled insert where it applies and one by the general insert
-/// alone, read the same at every step: each level's live count, which is
-/// also the count of its occupied control bytes, the capacity, the epoch
-/// and every key's slot. So do copies taken along the way.
-#[test]
-fn settled_inserts_count_as_general_inserts_do() {
+fn inserts_count_through_removals_clears_copies_and_growth() {
     const STEPS: u64 = if cfg!(miri) { 1_200 } else { 120_000 };
-    type Table = ElasticTable<u64, u64, FixedHashBuilder>;
-    let build = || table_with_slots(64, fixed_hasher());
-    let (mut late, mut eager) = (build(), build());
+    let mut table = table_with_slots(64, fixed_hasher());
     let mut model = alloc::collections::BTreeMap::<u64, u64>::new();
     let mut next = test_support::xorshift_stream(0x853c_49e6_748f_ea9b_u64);
-    let settles = |table: &Table| table.scheduler.settles(table.placed);
-    let (mut removed_under, mut cleared_under, mut copied_under) = (0_u32, 0_u32, 0_u32);
-    let mut grown = 0_u32;
+    let (mut removed, mut cleared, mut copied, mut grown) = (0_u32, 0_u32, 0_u32, 0_u32);
     for step in 0..STEPS {
         let roll = next() % 1_000;
-        // Past the capacity in the first half, so the tables grow; within
+        // Past the capacity in the first half, so the table grows; within
         // it in the second, so removals and reuse meet a full table.
         let key_space = if step < STEPS / 2 {
-            late.max_insertions as u64 * 2
+            table.max_insertions as u64 * 2
         } else {
-            late.max_insertions as u64
+            table.max_insertions as u64
         };
         let key = next() % key_space;
-        let hash = late.hash_builder.hash_one(key);
-        let slots = late.total_slots;
+        let hash = table.hash_builder.hash_one(key);
+        let slots = table.total_slots;
         if roll < 600 {
             let previous = model.insert(key, step);
-            assert_eq!(late.insert(key, step, hash), previous);
-            assert_eq!(general_insert(&mut eager, key, step, hash), previous);
+            assert_eq!(table.insert(key, step, hash), previous);
         } else if roll < 990 {
-            removed_under += u32::from(settles(&late) && model.contains_key(&key));
-            let removed = model.remove(&key);
-            assert_eq!(late.take(&key, hash).map(|(_, value)| value), removed);
-            assert_eq!(eager.take(&key, hash).map(|(_, value)| value), removed);
+            let expected = model.remove(&key);
+            removed += u32::from(expected.is_some());
+            assert_eq!(table.take(&key, hash).map(|(_, value)| value), expected);
         } else if roll < 992 {
-            cleared_under += u32::from(settles(&late));
+            cleared += 1;
             model.clear();
-            late.clear();
-            eager.clear();
+            table.clear();
         } else {
-            copied_under += u32::from(settles(&late));
-            let copy = late.clone_table();
+            copied += 1;
+            let copy = table.clone_table();
             assert_counters_match_controls(&copy);
-            assert_eq!(copy.epoch_snapshot(), late.epoch_snapshot());
+            assert_eq!(copy.epoch_snapshot(), table.epoch_snapshot());
         }
-        grown += u32::from(late.total_slots > slots);
-        assert_eq!(late.live(), model.len());
-        assert_eq!(late.total_slots, eager.total_slots);
-        assert_eq!(late.epoch_snapshot(), eager.epoch_snapshot());
-        assert_eq!(late.find(&key, hash), eager.find(&key, hash));
-        assert_levels_match(&late, &eager);
+        grown += u32::from(table.total_slots > slots);
+        assert_eq!(table.live(), model.len());
+        assert_eq!(
+            table.find_entry(&key, hash).map(|entry| entry.value),
+            model.get(&key).copied()
+        );
         if step % 64 == 0 || step + 1 == STEPS {
-            assert_counters_match_controls(&late);
+            assert_counters_match_controls(&table);
             for (&key, &value) in &model {
-                let hash = late.hash_builder.hash_one(key);
-                let found = late.find(&key, hash);
-                assert_eq!(found, eager.find(&key, hash));
+                let hash = table.hash_builder.hash_one(key);
                 assert_eq!(
-                    late.find_entry(&key, hash).map(|entry| entry.value),
+                    table.find_entry(&key, hash).map(|entry| entry.value),
                     Some(value)
                 );
             }
         }
     }
-    assert!(removed_under > 0 && cleared_under > 0 && copied_under > 0);
-    assert!(grown > 1, "the tables grew {grown} times");
-}
-
-type FallbackTable = ElasticTable<u64, u64, FixedHashBuilder>;
-
-/// Inserts `key` into the table that inserts settled and into the one that
-/// takes the general insert alone, and checks both place it alike.
-fn insert_settled_and_general(settled: &mut FallbackTable, general: &mut FallbackTable, key: u64) {
-    let hash = fixed_hasher().hash_one(key);
-    assert_eq!(settled.insert(key, key, hash), None);
-    assert_eq!(general_insert(general, key, key, hash), None);
-    assert_eq!(
-        settled.find(&key, hash),
-        general.find(&key, hash),
-        "key {key}"
-    );
-    assert_gate_past_an_insert(settled);
-    assert_gate_past_an_insert(general);
-}
-
-/// What the second pair's current level has free above half its reserve.
-fn fallback_room(table: &FallbackTable) -> usize {
-    free_in(table, 1) - table.levels[1].half_reserve as usize
-}
-
-/// A settled and a general table filled alike far enough into the second
-/// pair of levels that its current level's budget turns keys away, with
-/// the next key to insert.
-fn tables_at_the_fallback() -> (FallbackTable, FallbackTable, u64) {
-    let build = || table_with_slots(1 << 12, fixed_hasher());
-    let (mut settled, mut general) = (build(), build());
-    let mut next_key = 0_u64;
-    while settled.scheduler.target_at(settled.live()) != BatchTarget::LevelPair(1)
-        || fallback_room(&settled) > 8
-    {
-        insert_settled_and_general(&mut settled, &mut general, next_key);
-        next_key += 1;
-    }
-    (settled, general, next_key)
-}
-
-#[test]
-#[cfg_attr(miri, ignore)]
-fn settled_fallback_ends_where_its_level_comes_down_to_a_quarter_free() {
-    const BLOCK: usize = 64;
-    let insert = insert_settled_and_general;
-    let hash_of = |key: u64| fixed_hasher().hash_one(key);
-    let room = fallback_room;
-    let fallback_low = |table: &FallbackTable| free_in(table, 2) * 4 <= table.levels[2].capacity();
-
-    let (mut settled, mut general, mut next_key) = tables_at_the_fallback();
-    assert!(!fallback_low(&settled));
-
-    // Blocks of keys leave and as many arrive, so the batch never ends, and
-    // they leave the current level only while it is near half its reserve,
-    // so it stays as full while the keys it turns away fill the level after
-    // it. The gate stays open through a block's arrivals.
-    let mut live_keys: Vec<u64> = (0..next_key).collect();
-    let mut fell_back = 0;
-    let mut blocks_past_low = 0;
-    while blocks_past_low < 8 {
-        assert!(live_keys.len() < 1 << 16, "the fallback level never filled");
-        blocks_past_low += usize::from(fallback_low(&settled));
-        let mut left = 0;
-        live_keys.retain(|&key| {
-            let hash = hash_of(key);
-            let from = usize::from(room(&settled) < 8 + BLOCK);
-            let leaves = left < BLOCK
-                && settled
-                    .find(&key, hash)
-                    .is_some_and(|(level, _)| level == from);
-            if leaves {
-                assert_eq!(settled.take(&key, hash), general.take(&key, hash));
-                left += 1;
-            }
-            !leaves
-        });
-        assert_ne!(left, 0);
-        for _ in 0..left {
-            let before = settled.levels[2].live();
-            let through_fallback =
-                settled.scheduler.settles(settled.placed) && !settled.settled_fallback.is_null();
-            insert(&mut settled, &mut general, next_key);
-            fell_back += usize::from(through_fallback && settled.levels[2].live() > before);
-            live_keys.push(next_key);
-            next_key += 1;
-        }
-        assert_eq!(
-            settled.scheduler.target_at(settled.live()),
-            BatchTarget::LevelPair(1)
-        );
-    }
-    assert!(fell_back > 16, "{fell_back} keys fell back");
-
-    for key in 0..next_key {
-        let hash = hash_of(key);
-        assert_eq!(settled.find(&key, hash), general.find(&key, hash));
-    }
-}
-
-#[test]
-#[cfg_attr(miri, ignore)]
-fn settled_fallback_bound_holds_where_its_level_recrosses_a_quarter_free() {
-    let insert = insert_settled_and_general;
-    let hash_of = |key: u64| fixed_hasher().hash_one(key);
-    let room = fallback_room;
-    // What the level after the current one has free above a quarter of its
-    // slots.
-    let margin =
-        |table: &FallbackTable| free_in(table, 2).saturating_sub(table.levels[2].capacity() / 4);
-
-    let (mut settled, mut general, mut next_key) = tables_at_the_fallback();
-
-    // Keys leave the current level to keep it near half its reserve, the
-    // level after it to keep it near a quarter free, and the first level to
-    // keep the batch from ending, so the level after the current one comes
-    // down to a quarter free again and again, under an open gate.
-    let mut live_keys: Vec<u64> = (0..next_key).collect();
-    let base_live = settled.live();
-    let mut crossed_open = 0;
-    for _ in 0..4_000 {
-        let mut removed = 0_usize;
-        live_keys.retain(|&key| {
-            let hash = hash_of(key);
-            let level = settled.find(&key, hash).unwrap().0;
-            let leaves = (level == 1 && room(&settled) < 40)
-                || (level == 2 && margin(&settled) < 2)
-                || (level == 0 && settled.live() > base_live);
-            if leaves {
-                assert_eq!(settled.take(&key, hash), general.take(&key, hash));
-                removed += 1;
-            }
-            !leaves
-        });
-        let was_above = margin(&settled) > 0;
-        let mut open_through = true;
-        for _ in 0..removed.max(8) {
-            if room(&settled) <= 1 {
-                break;
-            }
-            let open = settled.scheduler.settles(settled.placed);
-            insert(&mut settled, &mut general, next_key);
-            open_through &= open || settled.scheduler.settles(settled.placed);
-            live_keys.push(next_key);
-            next_key += 1;
-        }
-        crossed_open += usize::from(was_above && margin(&settled) == 0 && open_through);
-        assert_eq!(
-            settled.scheduler.target_at(settled.live()),
-            BatchTarget::LevelPair(1)
-        );
-    }
-    assert!(crossed_open > 4, "{crossed_open} crossings");
-}
-
-#[test]
-fn settled_plan_stays_readable_past_a_replaced_value() {
-    let mut table = table_with_slots(1 << 8, fixed_hasher());
-    insert_new(&mut table, 0..20);
-    assert!(table.scheduler.settles(table.placed));
-    let hash = table.hash_builder.hash_one(3_u64);
-    let location = table.find(&3, hash).unwrap();
-    assert_eq!(map::TableBackend::replace_value(&mut table, location, 9), 3);
-    // Replacing a value borrows the levels and leaves the gate open on the
-    // plan the next inserts read.
-    assert!(table.scheduler.settles(table.placed));
-    insert_new(&mut table, 100..110);
-    assert_eq!(table.find(&3, hash).map(|_| ()), Some(()));
+    assert!(removed > 0 && cleared > 0 && copied > 0);
+    assert!(grown > 1, "the table grew {grown} times");
 }
 
 #[test]
 #[cfg_attr(miri, ignore = "leaks the drained levels by design")]
-fn settled_plan_is_not_read_past_a_leaked_drain() {
+fn inserts_follow_a_leaked_drain() {
     let mut map: FixedElasticHashMap<u64, u64> = FixedElasticHashMap::with_capacity(256);
     for key in 0..20 {
         map.insert(key, key);
     }
-    assert!(map.table().scheduler.settles(map.table().placed));
-    // A drain takes the levels the settled plan addresses, and the table it
-    // leaves behind closes the gate on them, so leaking the drain leaves no
-    // plan to read.
+    // A drain takes the levels, so leaking it leaves the table on fresh
+    // ones.
     let mut drain = map.drain();
     drain.next().unwrap();
     mem::forget(drain);
-    assert!(!map.table().scheduler.settles(map.table().placed));
     for key in 100..110 {
         assert_eq!(map.insert(key, key), None);
     }
@@ -3164,15 +2710,14 @@ fn walked_placement(
 
 /// Removes a key and inserts it again, over and over, in a table at
 /// `live` keys, and checks each insert against [`walked_placement`].
-/// Returns the inserts that found the gate's plan gone for a level without
-/// room and those that settled.
-fn assert_churn_places_where_the_walk_does(live: u64, pairs: u64) -> (u64, u64) {
+/// Returns the inserts whose case named a level without room.
+fn assert_churn_places_where_the_walk_does(live: u64, pairs: u64) -> u64 {
     let mut map: FixedElasticHashMap<u64, u64> = FixedElasticHashMap::with_capacity(896);
     assert_eq!(map.table().max_insertions, 896);
     for key in 0..live {
         map.insert(key, key);
     }
-    let (mut full, mut settled, mut rebuilt) = (0, 0, 0);
+    let (mut full, mut rebuilt) = (0, 0);
     let mut draw = 1_u64;
     for _ in 0..pairs {
         let key = (lcg_next(&mut draw) >> 33) % live;
@@ -3180,14 +2725,10 @@ fn assert_churn_places_where_the_walk_does(live: u64, pairs: u64) -> (u64, u64) 
         let table = map.table();
         let hash = table.hash_builder.hash_one(key);
         let probe = PreparedElasticRoute::new(hash).probe;
-        let case = table.settled_case(table.scheduler.target_at(table.live()));
-        if case.is_some_and(|(case, ..)| !case.region.has_room(case.region.live())) {
-            assert_eq!(table.settled_plan(), None);
-            full += 1;
-        }
+        let case = table.placement_case(table.scheduler.target_at(table.live()));
+        full += u64::from(case.is_some_and(|case| !case.region.has_room(case.region.live())));
         let expected = walked_placement(table, probe);
         let generation = table.epoch.snapshot(table.live()).generation;
-        settled += u64::from(table.settled_slot(probe).is_some());
         assert_eq!(map.insert(key, key), None);
         let table = map.table();
         if table.epoch.snapshot(table.live()).generation == generation {
@@ -3198,22 +2739,19 @@ fn assert_churn_places_where_the_walk_does(live: u64, pairs: u64) -> (u64, u64) 
         assert_eq!(map.get(&key), Some(&key));
     }
     assert!(rebuilt * 100 < pairs);
-    (full, settled)
+    full
 }
 
 #[test]
 fn churn_at_the_insertion_limit_places_where_the_walk_does() {
     let pairs = if cfg!(miri) { 400 } else { 8_000 };
-    let (full, settled) = assert_churn_places_where_the_walk_does(896, pairs);
-    assert_ne!(full, 0);
-    assert_ne!(settled, 0);
+    assert_ne!(assert_churn_places_where_the_walk_does(896, pairs), 0);
 }
 
 #[test]
 fn churn_below_the_insertion_limit_places_where_the_walk_does() {
     let pairs = if cfg!(miri) { 400 } else { 8_000 };
-    let (_, settled) = assert_churn_places_where_the_walk_does(600, pairs);
-    assert!(settled * 10 > pairs * 9);
+    assert_churn_places_where_the_walk_does(600, pairs);
 }
 
 #[test]
@@ -3345,69 +2883,6 @@ fn a_removal_forgets_only_a_bit_no_live_key_holds() {
     assert!(kept > 0, "no removal met a bit it had to keep");
 }
 
-/// A general insert the batch's own case places leaves the gate ending
-/// where it stood, while the table stays on the plan the gate opened on:
-/// with removals outstanding the bound is one on the placed count, which
-/// still holds them.
-#[test]
-fn a_general_insert_on_the_open_plan_keeps_the_gate_end_past_removals() {
-    const SLOTS: usize = if cfg!(miri) { 256 } else { 1_024 };
-    let mut table = table_with_slots(SLOTS, fixed_hasher());
-    let capacity = table.max_insertions as u64;
-    let universe = capacity + capacity / 2;
-    let mut model = alloc::collections::BTreeMap::<u64, u64>::new();
-    let mut kept_past_removals = 0;
-    for (step, key, insert) in churn(universe, capacity * 2) {
-        let hash = table.hash_builder.hash_one(key);
-        if !insert {
-            let removed = table.take(&key, hash).map(|(_, value)| value);
-            assert_eq!(removed, model.remove(&key));
-            continue;
-        }
-        if model.contains_key(&key) || model.len() == table.max_insertions {
-            continue;
-        }
-        let prepared = PreparedElasticRoute::new(hash);
-        let end = table.scheduler.settled_end;
-        let open = table
-            .scheduler
-            .settles(table.placed)
-            // SAFETY: the gate is open.
-            .then(|| unsafe { table.open_words() });
-        let on_case = table
-            .choose_slot(prepared.probe, table.scheduler.cached_target())
-            .is_some();
-
-        table.insert_for_vacant_entry_prepared(
-            key,
-            step,
-            prepared,
-            control::control_fingerprint_low(hash),
-        );
-        model.insert(key, step);
-        assert_eq!(table.find_value(&key, hash), Some(&step));
-        assert_eq!(table.live(), model.len());
-        assert_open_gate_is_the_plan(&table);
-
-        let same_plan = table
-            .settled_case(table.scheduler.cached_target())
-            .is_some_and(|(case, budget, fallback)| {
-                Some(table.plan_words(case.level, budget, fallback)) == open
-            });
-        if on_case && same_plan && table.placed < end && table.scheduler.covers(table.live()) {
-            assert_eq!(table.scheduler.settled_end, end, "step {step}");
-            // The placed count alone is past the batch the live count is in.
-            kept_past_removals += usize::from(!table.scheduler.covers(table.placed));
-        }
-    }
-    for (key, value) in &model {
-        let hash = table.hash_builder.hash_one(key);
-        assert_eq!(table.find_value(key, hash), Some(value));
-    }
-    assert_counters_match_controls(&table);
-    assert!(kept_past_removals > 0);
-}
-
 /// A level holding more tombstones than half its slots, and no more than
 /// its cleanup threshold, takes an insert into one of them as any other:
 /// the cached batch still covers the live count and no cleanup follows.
@@ -3463,7 +2938,7 @@ fn reusing_a_tombstone_under_the_threshold_keeps_the_batch() {
 /// Past the last batch's end the last batch stays the active one.
 #[test]
 fn a_live_count_at_or_past_the_last_batch_end_stays_in_the_last_batch() {
-    let mut scheduler = BatchScheduler::new(scheduler::try_batch_ends(&[4, 6, 2]).unwrap(), 0, 0);
+    let mut scheduler = BatchScheduler::new(scheduler::try_batch_ends(&[4, 6, 2]).unwrap(), 0);
     assert_eq!(scheduler.target(3), BatchTarget::Bootstrap);
     assert_eq!(scheduler.target(11), BatchTarget::LevelPair(1));
     for len in [12, 13, usize::MAX] {

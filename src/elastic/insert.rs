@@ -1,4 +1,4 @@
-//! Inserts of absent keys: the general path and the entry write.
+//! Inserts of absent keys: the paper's insertion case and the entry write.
 
 use core::hash::{BuildHasher, Hash};
 use core::mem::MaybeUninit;
@@ -16,7 +16,6 @@ use super::metadata::LaneRead;
 use super::placement::ExactPlacement;
 use super::route::PreparedElasticRoute;
 use super::scheduler::BatchTarget;
-use super::settled::SettledSlot;
 
 impl<K, V, S, A> ElasticTable<K, V, S, A>
 where
@@ -24,47 +23,39 @@ where
     S: BuildHasher,
     A: Allocator + Clone,
 {
-    /// [`TableBackend::insert_for_vacant`](crate::map::TableBackend::insert_for_vacant) of a prepared key: a settled
-    /// insert, reopening the gate for it where it may open, or else the
-    /// general one. Returns the chosen slot so the caller can borrow into it
-    /// without re-probing.
+    /// Inserts an absent key, whose filter read is `read`, where the paper's
+    /// insertion case for the batch of the live count places it. Returns the
+    /// chosen slot so the caller can borrow into it without re-probing.
     #[inline]
-    pub(super) fn insert_absent(
+    pub(super) fn insert_new(
         &mut self,
         key: K,
         value: V,
         prepared: PreparedElasticRoute,
         key_fingerprint: u8,
+        read: LaneRead,
     ) -> (usize, usize) {
-        if self.scheduler.settles(self.placed) || self.reopen_settled() {
-            // SAFETY: the gate is open.
-            let found = unsafe {
-                self.settled_level_slot(prepared.probe)
-                    .or_else(|| self.settled_fallback_slot(prepared.probe))
-            };
-            if let Some(found) = found {
-                // SAFETY: the settled search returns one of this table's levels.
-                let level = unsafe { found.level.offset_from_unsigned(self.levels.as_ptr()) };
-                let slot = found.slot;
-                let read = self.route_filter(prepared).recording();
-                // SAFETY: the settled search returns a free slot of that
-                // level with the level's words.
-                unsafe {
-                    self.write_new_entry_at(key, value, key_fingerprint, found, read);
-                }
-                return (level, slot);
-            }
+        let mut read = read;
+        // The batches end at or below the insertion limit, so a live count
+        // the cached batch covers is below it.
+        if !self.scheduler.covers(self.live()) {
+            read = self.enter_insert_batch(prepared);
         }
-        self.insert_for_vacant_entry_prepared(key, value, prepared, key_fingerprint)
+        debug_assert!(self.live() < self.max_insertions);
+        let target = self.scheduler.cached_target();
+        let placement = match self.choose_slot(prepared.probe, target) {
+            Some(placement) => placement,
+            None => self.place_on_other_target(prepared, target),
+        };
+        self.place_new_entry::<true>(key, value, key_fingerprint, placement, read)
     }
 
-    pub(super) fn insert_for_vacant_entry_prepared(
-        &mut self,
-        key: K,
-        value: V,
-        prepared: PreparedElasticRoute,
-        key_fingerprint: u8,
-    ) -> (usize, usize) {
+    /// Grows a table at its insertion limit, then moves the scheduler to the
+    /// batch of the live count. Returns the key's filter read again, since
+    /// either may rebuild the filter.
+    #[cold]
+    #[inline(never)]
+    fn enter_insert_batch(&mut self, prepared: PreparedElasticRoute) -> LaneRead {
         if self.live() >= self.max_insertions {
             let new_cap = if self.total_slots == 0 {
                 INITIAL_CAPACITY
@@ -73,65 +64,10 @@ where
             };
             self.resize_with_transition(new_cap, EpochTransition::Growth);
         }
-
         if !self.scheduler.covers(self.live()) {
             self.enter_batch();
         }
-        let target = self.scheduler.cached_target();
-        // The write closes the gate; the next insert finds it open again
-        // where it may be.
-        if let Some(placement) = self.choose_slot(prepared.probe, target) {
-            let open_to = self.scheduler.settled_end;
-            let location =
-                self.place_new_entry::<true>(key, value, prepared, key_fingerprint, placement);
-            self.keep_settled(open_to);
-            location
-        } else {
-            let location =
-                self.place_after_target_failure(key, value, prepared, key_fingerprint, target);
-            self.reopen_settled();
-            location
-        }
-    }
-
-    /// [`TableBackend::insert`](crate::map::TableBackend::insert) of an
-    /// absent key without a settled slot, kept out of line.
-    #[inline(never)]
-    pub(super) fn insert_slow(
-        &mut self,
-        key: K,
-        value: V,
-        prepared: PreparedElasticRoute,
-        key_fingerprint: u8,
-    ) -> Option<V> {
-        self.insert_absent(key, value, prepared, key_fingerprint);
-        None
-    }
-
-    /// [`TableBackend::insert`](crate::map::TableBackend::insert) of an absent key the open gate's
-    /// [`Self::settled_level_slot`] found no slot for: into the plan's
-    /// fallback level, or else the general insert.
-    ///
-    /// # Safety
-    ///
-    /// As for [`Self::settled_level_slot`].
-    #[inline(never)]
-    pub(super) unsafe fn insert_unsettled(
-        &mut self,
-        key: K,
-        value: V,
-        prepared: PreparedElasticRoute,
-        key_fingerprint: u8,
-    ) {
-        // SAFETY: the caller's contract.
-        if let Some(found) = unsafe { self.settled_fallback_slot(prepared.probe) } {
-            let read = self.route_filter(prepared).recording();
-            // SAFETY: the settled search returns one of this table's levels
-            // with its words, and a free slot of it with its control byte.
-            unsafe { self.write_new_entry_at(key, value, key_fingerprint, found, read) };
-            return;
-        }
-        self.insert_for_vacant_entry_prepared(key, value, prepared, key_fingerprint);
+        self.route_filter(prepared).recording()
     }
 
     /// [`Self::place_unique`](crate::raw::rebuild::Rebuildable::place_unique)
@@ -145,24 +81,8 @@ where
         let key_fingerprint = control::control_fingerprint_low(key_hash);
         let target = self.scheduler.cached_target();
         let placement = self.place_on_other_target(prepared, target);
-        self.place_new_entry::<false>(entry.key, entry.value, prepared, key_fingerprint, placement);
-    }
-
-    /// Places a key whose active batch target has no slot on another
-    /// target. Kept out of line so the common path inlines as a single
-    /// target attempt.
-    #[cold]
-    #[inline(never)]
-    fn place_after_target_failure(
-        &mut self,
-        key: K,
-        value: V,
-        prepared: PreparedElasticRoute,
-        key_fingerprint: u8,
-        target: BatchTarget,
-    ) -> (usize, usize) {
-        let placement = self.place_on_other_target(prepared, target);
-        self.place_new_entry::<true>(key, value, prepared, key_fingerprint, placement)
+        let read = self.route_filter(prepared).recording();
+        self.place_new_entry::<false>(entry.key, entry.value, key_fingerprint, placement, read);
     }
 
     /// [`Self::choose_slot_on_other_targets`] of a key `target` has no slot
@@ -171,6 +91,9 @@ where
     /// [`Level::has_room`](super::level::Level::has_room). Bootstrap reaches
     /// level zero and the pair that ends at a deeper level reaches it or a
     /// shallower one with room, and a search runs through a level's slots.
+    /// Kept out of line so an insert inlines a single target attempt.
+    #[cold]
+    #[inline(never)]
     fn place_on_other_target(
         &self,
         prepared: PreparedElasticRoute,
@@ -180,116 +103,54 @@ where
             .expect("a level with room takes the key on some target")
     }
 
-    /// Write a new entry and update placement and batch metadata. `EXTEND`
-    /// rebuilds the schedule over a probe past its level's scheduled ones;
-    /// a table rebuild leaves that to its end.
+    /// Writes a new entry where `placement` puts it and records it over the
+    /// key's filter read `read`. `EXTEND` rebuilds the schedule over a probe
+    /// past its level's scheduled ones; a table rebuild leaves that to its
+    /// end.
     #[inline]
     pub(super) fn place_new_entry<const EXTEND: bool>(
         &mut self,
         key: K,
         value: V,
-        prepared: PreparedElasticRoute,
         key_fingerprint: u8,
         placement: ExactPlacement,
+        read: LaneRead,
     ) -> (usize, usize) {
-        if placement.paper_probe > u64::from(self.levels[placement.level].scheduled_probes) {
+        let ExactPlacement {
+            level: level_idx,
+            slot,
+            paper_probe,
+        } = placement;
+        if paper_probe > u64::from(self.levels[level_idx].scheduled_probes) {
             self.schedule_placement::<EXTEND>(placement);
         }
-        self.write_new_entry(
-            key,
-            value,
-            prepared,
-            key_fingerprint,
-            placement.level,
-            placement.slot,
-        )
-    }
-
-    /// Writes a new entry into the free slot `slot_idx` of `level_idx`.
-    #[inline]
-    fn write_new_entry(
-        &mut self,
-        key: K,
-        value: V,
-        prepared: PreparedElasticRoute,
-        key_fingerprint: u8,
-        level_idx: usize,
-        slot_idx: usize,
-    ) -> (usize, usize) {
-        debug_assert!(level_idx < self.levels.len());
-        let level = self.levels.level_ptr(level_idx);
-        // SAFETY: callers pass a slot of the level.
-        let control = unsafe { self.levels[level_idx].control_at(slot_idx) };
-        let read = self.route_filter(prepared).recording();
-        // SAFETY: `level_ptr` checked the index, so the pointer is to a level.
-        let found = unsafe {
-            SettledSlot {
-                level,
-                control_bytes: (*level).ctrl_ptr,
-                data: (*level).data_ptr,
-                summary_bit: (*level).summary_bit(),
-                slot: slot_idx,
-                control,
-            }
-        };
-        // SAFETY: callers pass a free slot of the level they found it in.
-        unsafe { self.write_new_entry_at(key, value, key_fingerprint, found, read) };
-        // Not a settled insert: it may change the fill or the scheduled
-        // probes the settled plan was made for.
-        self.scheduler.close();
-        (level_idx, slot_idx)
-    }
-
-    /// [`Self::write_new_entry`] for a level by address, which leaves the
-    /// settled gate as it is.
-    ///
-    /// # Safety
-    ///
-    /// `found` names one of this table's levels, derived from their
-    /// pointer, with that level's pointers and summary bit, a free slot of
-    /// it and the slot's control byte. `read` is the key's, as
-    /// [`Self::route_filter`] reads it now.
-    #[allow(clippy::needless_pass_by_value)]
-    #[inline]
-    pub(super) unsafe fn write_new_entry_at(
-        &mut self,
-        key: K,
-        value: V,
-        key_fingerprint: u8,
-        found: SettledSlot<K, V>,
-        read: LaneRead,
-    ) {
-        let SettledSlot {
-            level,
-            control_bytes,
-            data,
-            summary_bit,
-            slot,
-            control,
-        } = found;
-        // SAFETY: the caller's contract.
-        unsafe { self.record_membership_over(summary_bit, read) };
+        let level = &self.levels[level_idx];
+        let (control_bytes, data, summary_bit) =
+            (level.ctrl_ptr, level.data_ptr, level.summary_bit());
+        // SAFETY: the placement is a slot of the level.
+        let control = unsafe { level.control_at(slot) };
         debug_assert!(control::is_free(control));
-        // SAFETY: the caller's contract: the slot is a free one of the
-        // level these pointers are of, whose counters sit ahead of its
-        // control bytes, and `&mut self` borrows the arena alone.
-        // `key_fingerprint` is an occupied control byte.
+        // SAFETY: `read` is the key's, as the filter reads it now.
+        unsafe { self.record_membership_over(summary_bit, read) };
+        // SAFETY: the placement is a free slot of the level these pointers
+        // are of, whose counters sit ahead of its control bytes, and
+        // `&mut self` borrows the arena alone. `key_fingerprint` is an
+        // occupied control byte.
         unsafe {
-            debug_assert_eq!(control, *control_bytes.add(slot));
             data.add(slot)
                 .write(MaybeUninit::new(SlotEntry { value, key }));
             control_bytes.add(slot).write(key_fingerprint);
             (*level::level_counters(control_bytes)).len += 1;
         }
-        self.placed += 1;
+        self.len += 1;
         // A free slot that is not empty is a tombstone, which differs from
         // an empty one in this bit. Last, so the call sits after every
         // store of the common path.
         const { assert!(CTRL_EMPTY & CTRL_TOMBSTONE == 0) };
         if control & CTRL_TOMBSTONE != 0 {
-            // SAFETY: the caller's contract.
-            self.scheduler.reuse_tombstone(unsafe { &mut *level });
+            self.scheduler.reuse_tombstone(&mut self.levels[level_idx]);
         }
+        (level_idx, slot)
     }
 
     /// Extends the schedule over `placement`'s probe: its level's scheduled

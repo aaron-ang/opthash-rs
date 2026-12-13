@@ -12,11 +12,10 @@ use crate::raw::arena::{Arena, ArenaSlots, SlotEntry};
 use crate::raw::iter::OccupiedIndices;
 
 use super::geometry::{self, ElasticGeometry};
-use super::level::{Level, LevelSlice};
+use super::level::LevelSlice;
 use super::metadata::{MetadataPlace, TailWord};
 use super::schedule::{ProbeSchedule, ProbeScheduleRoom};
 use super::scheduler::{self, BatchScheduler};
-use super::settled;
 
 /// `(slot pointer, location)` yielded by the scan cursor: the pointer is read
 /// by iterators, the `(level, slot)` location backs removal.
@@ -74,7 +73,7 @@ pub(super) unsafe fn take_next_in_levels<K, V>(
 /// holds one hands the arena back to a table or frees it.
 pub struct ElasticGeneration<K, V> {
     pub(super) levels: LevelSlice<K, V>,
-    pub(super) placed: usize,
+    pub(super) len: usize,
     pub(super) total_slots: usize,
     pub(super) max_insertions: usize,
     pub(super) scheduler: BatchScheduler,
@@ -103,7 +102,7 @@ impl<K, V> ElasticGeneration<K, V> {
     pub(super) fn empty() -> Self {
         Self::assemble(
             Arena::empty(),
-            LevelSlice::from(Box::<[Level<SlotEntry<K, V>>]>::default()),
+            LevelSlice::default(),
             MembershipRegion::EMPTY,
             ProbeScheduleRoom::for_levels(0),
             Box::default(),
@@ -141,21 +140,14 @@ impl<K, V> ElasticGeneration<K, V> {
         batch_ends: Box<[usize]>,
         geometry: &ElasticGeometry,
     ) -> Self {
-        let settled_limit = settled::settled_limit(
-            &levels,
-            geometry.batch_plan.len(),
-            membership,
-            geometry.max_insertions,
-        );
         let probe_schedule = schedule_room.schedule(&levels);
         Self {
             levels,
-            placed: 0,
+            len: 0,
             total_slots: geometry.total_slots,
             max_insertions: geometry.max_insertions,
             scheduler: BatchScheduler::new(
                 batch_ends,
-                settled_limit,
                 membership::refresh_deletes(geometry.max_insertions),
             ),
             metadata_scale: MetadataPlace::scale(membership.words),

@@ -20,17 +20,22 @@ where
     S: BuildHasher,
     A: Allocator + Clone,
 {
-    /// Starts the delete countdown over at the same live count. The placed
-    /// count moves with it, so the settled gate closes.
+    /// Starts the delete countdown over.
     pub(super) fn rearm_deletes(&mut self) {
-        self.placed = self.live();
         self.scheduler
             .rearm(membership::refresh_deletes(self.max_insertions));
     }
 
     #[inline]
     pub(super) fn live(&self) -> usize {
-        self.placed - self.stale_membership()
+        self.len
+    }
+
+    /// Counts a removal in the live count and the delete countdown.
+    #[inline]
+    pub(super) fn note_removal(&mut self) {
+        self.len -= 1;
+        self.scheduler.note_removal();
     }
 
     /// Deletes since the filter was last recorded from the live entries.
@@ -75,7 +80,7 @@ where
         if self.scheduler.next_removal_is_due() {
             return self.take_by_location(key, hash, key_fingerprint, project);
         }
-        self.scheduler.note_removal();
+        self.note_removal();
         // SAFETY: the walk hands on an occupied slot of one of this table's
         // levels, which `&mut self` borrows alone. The tombstone below keeps
         // the entry from being read again.

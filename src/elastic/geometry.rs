@@ -171,7 +171,7 @@ fn build_elastic_levels<K, V>(
             data_ptr,
         ));
     }
-    Ok(levels.into_boxed_slice().into())
+    Ok(levels.into_boxed_slice())
 }
 
 fn total_ctrl(level_capacities: &[usize]) -> Option<usize> {

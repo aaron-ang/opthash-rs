@@ -1,7 +1,6 @@
 //! Construction, resize, batch entry, and the reset after a clear.
 
 use core::hash::{BuildHasher, Hash};
-use core::ptr;
 
 use allocator_api2::alloc::Allocator;
 
@@ -39,7 +38,7 @@ where
         ))
     }
 
-    /// The table that holds `generation`, with the settled gate closed.
+    /// The table that holds `generation`.
     pub(super) fn from_generation(
         generation: ElasticGeneration<K, V>,
         reserve_fraction: ReserveFraction,
@@ -49,14 +48,12 @@ where
     ) -> Self {
         Self {
             arena: generation.arena,
-            settled_level: ptr::null_mut(),
             fold_multiplier: probe::ELASTIC_FOLD_MULTIPLIER,
             probe_schedule: generation.probe_schedule,
-            settled_fallback: ptr::null_mut(),
             membership: generation.membership,
             metadata_scale: generation.metadata_scale,
             metadata_words: generation.metadata_words,
-            placed: generation.placed,
+            len: generation.len,
             scheduler: generation.scheduler,
             levels: generation.levels,
             total_slots: generation.total_slots,
