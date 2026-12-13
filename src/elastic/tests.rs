@@ -1014,7 +1014,12 @@ fn keys_with_one_hash_fill_the_table_on_their_probes() {
             .max()
             .map_or(0, |probe| probe + 1);
         assert_eq!(deepest, u64::from(live), "level {level}");
-        assert!(u64::from(region.scheduled_probes) >= deepest);
+        let mark = if deepest == 0 {
+            0
+        } else {
+            deepest.next_power_of_two()
+        };
+        assert_eq!(u64::from(region.scheduled_probes), mark, "level {level}");
     }
     for key in 0..capacity {
         assert_eq!(map.get(&key), Some(&!key));
@@ -3013,6 +3018,8 @@ fn churn_at_full_load_keeps_the_schedule_short() {
         let key = live.swap_remove(index);
         assert_eq!(map.remove(&key), Some(key));
         map.insert(next_key, next_key);
+        assert_eq!(map.len(), capacity);
+        assert_eq!(map.get(&next_key), Some(&next_key));
         live.push(next_key);
         if map.epoch().generation != generation {
             rebuilds += 1;
