@@ -357,25 +357,6 @@ impl ProbeScheduleRoom {
 /// Entries of a schedule's table of walk starts: one per summary value.
 const WALK_STARTS: usize = 1 << SummaryBin::BITS;
 
-/// The summary that leaves level zero alone open.
-const LEVEL_ZERO_ALONE: SummaryBin = NO_LEVELS_OCCUPIED & !(1 << level_bit(0));
-
-/// Levels a schedule holds routes of while a walk speculates on
-/// [`LEVEL_ZERO_ALONE`]. The paper's first two batches fill only levels zero
-/// and one, so until a deeper level holds an entry that is the commonest
-/// summary; after, summaries spread and a branch on one would mispredict.
-const SPECULATED_LEVELS: usize = 2;
-
-/// A value no summary takes as a signed byte.
-const NO_SPECULATION: i64 = i8::MAX as i64 + 1;
-
-/// Where [`ProbeSchedule::direct_reduction`] holds the summary a walk
-/// speculates on, as a signed value one bit wider than a summary so that it
-/// can also be [`NO_SPECULATION`]: its top bits, above the direct route's
-/// shift and level.
-const SPECULATED_SHIFT: u32 = u64::BITS - SummaryBin::BITS - 1;
-const _: () = assert!(LEVEL_BIT + u8::BITS <= SPECULATED_SHIFT);
-
 /// What a schedule keeps besides its slots, which only building it reads
 /// past the walk starts.
 #[repr(C)]
@@ -463,17 +444,6 @@ const fn start_entry(summary: SummaryBin) -> usize {
     (WALK_STARTS / 2 + summary as usize) % WALK_STARTS
 }
 
-/// `reduction` with its top bits ([`SPECULATED_SHIFT`]) set for a schedule
-/// that holds routes of the first `after` levels.
-const fn speculating(reduction: u64, after: usize) -> u64 {
-    let speculated = if after <= SPECULATED_LEVELS {
-        LEVEL_ZERO_ALONE.cast_signed() as i64
-    } else {
-        NO_SPECULATION
-    };
-    reduction & !(u64::MAX << SPECULATED_SHIFT) | speculated.cast_unsigned() << SPECULATED_SHIFT
-}
-
 const _: () = assert!(core::mem::offset_of!(ScheduleBook, starts) == 0);
 
 /// Slots a schedule holds besides its routes and its runs: the direct
@@ -524,10 +494,7 @@ const fn lone_level_summary(levels: usize, level: usize) -> Option<SummaryBin> {
 #[repr(C)]
 pub(super) struct ProbeSchedule {
     /// The direct route's reduction word and control bytes, held beside its
-    /// level's entries and written by [`ProbeScheduleRoom::schedule`]. The
-    /// word's top bits ([`SPECULATED_SHIFT`]), which a shift by it does not
-    /// read, hold the summary a walk speculates on, set by [`speculating`]
-    /// as [`Self::rebuild`] writes the routes.
+    /// level's entries and written by [`ProbeScheduleRoom::schedule`].
     direct_reduction: u64,
     direct_control: *const u8,
     /// Level zero's first entry, or null for a table without levels.
@@ -627,7 +594,7 @@ impl ProbeSchedule {
     /// bytes and steps onto a sentinel.
     fn levelless() -> Self {
         Self {
-            direct_reduction: speculating(SENTINEL.reduction, 0),
+            direct_reduction: SENTINEL.reduction,
             direct_control: SENTINEL.control,
             direct_entries: ptr::null_mut(),
             entry_origin: ptr::null_mut(),
@@ -653,31 +620,11 @@ impl ProbeSchedule {
     /// origin [`Self::entry_at`] adds to, and where a walk under `summary`
     /// steps on from.
     #[inline]
-    #[allow(clippy::cast_possible_truncation)]
     pub(super) fn walk_reach(&self, summary: SummaryBin) -> (*mut u8, WalkStart) {
-        let (entry_origin, zero_start) = (self.entry_origin, self.book.zero_start.as_ptr());
-        let summary = summary.cast_signed();
-        // The top bits, sign-extended as the summary is. They fit an `i32`,
-        // so on every target the compare takes one register a side.
-        let speculated = (self.direct_reduction.cast_signed() >> SPECULATED_SHIFT) as i32;
-        let start = if i32::from(summary) == speculated {
-            // The summary is `LEVEL_ZERO_ALONE`, the one summary the top
-            // bits hold. Its entry is read at an address that does not wait
-            // for the summary: on the branch's predicted path the walk's
-            // first control-byte read is issued while the summary is still on
-            // its way. A volatile read keeps the two reads apart, so they do
-            // not merge into one read at a selected address.
-            // SAFETY: `starts` has an entry at every signed byte's distance.
-            unsafe {
-                zero_start
-                    .offset(isize::from(LEVEL_ZERO_ALONE.cast_signed()))
-                    .read_volatile()
-            }
-        } else {
-            // SAFETY: as above.
-            unsafe { *zero_start.offset(isize::from(summary)) }
-        };
-        (entry_origin, start)
+        let zero_start = self.book.zero_start.as_ptr();
+        // SAFETY: `starts` has an entry at every signed byte's distance.
+        let start = unsafe { *zero_start.offset(isize::from(summary.cast_signed())) };
+        (self.entry_origin, start)
     }
 
     /// The entry beside control byte `slot` of the level at `control`, from
@@ -797,10 +744,6 @@ impl ProbeSchedule {
                 .expect("a level's routes fit its slots");
         }
         let total: usize = routes.iter().sum();
-        let after = levels
-            .iter()
-            .rposition(|region| region.scheduled_probes != 0)
-            .map_or(0, |level| level + 1);
         let named = named_levels(levels.len());
         let layout = Layout::new(levels.len(), &routes);
         self.slots.clear();
@@ -833,7 +776,7 @@ impl ProbeSchedule {
         let book = &mut *self.book;
         book.routes = total;
         book.layout = layout;
-        self.direct_reduction = speculating(direct.reduction, after);
+        self.direct_reduction = direct.reduction;
         self.fill_starts();
         Ok(())
     }
@@ -973,14 +916,6 @@ impl ProbeSchedule {
                 .all(|level| holds(book.layout.run_leads[level], &of(&|of| of == level)))
             && (SummaryBin::MIN..=SummaryBin::MAX)
                 .all(|summary| self.walk_start(summary) == start_of(summary))
-    }
-
-    /// Whether a walk under the summary that leaves level zero alone open
-    /// takes its start before its summary arrives.
-    #[cfg(test)]
-    pub(super) fn speculates(&self) -> bool {
-        self.direct_reduction.cast_signed() >> SPECULATED_SHIFT
-            == i64::from(LEVEL_ZERO_ALONE.cast_signed())
     }
 
     /// Levels that have runs.

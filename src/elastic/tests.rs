@@ -1804,11 +1804,6 @@ fn clone_carries_the_schedule_onto_its_own_levels() {
         }
         assert!(copy.probe_schedule.addresses(&copy.levels));
         assert!(!copy.probe_schedule.addresses(&source.levels));
-        // The copy's walks start where the source's do.
-        assert_eq!(
-            copy.probe_schedule.speculates(),
-            source.probe_schedule.speculates()
-        );
     }
     drop(map);
     for key in 0..KEYS - 64 {
@@ -2835,54 +2830,6 @@ fn run_walk_steps_over_its_level_routes_and_stops_at_a_sentinel() {
 }
 
 type ComparesCountedMap = ElasticHashMap<ComparesCounted, u64, FixedHashBuilder>;
-
-/// A schedule takes the level-zero walk start ahead of the summary while
-/// no level past the first two holds an entry and stops once one does,
-/// through a clone, a rebuild into more slots, a shrink and a clear. The
-/// walk starts stay those the summaries name either way.
-#[test]
-fn walks_speculate_on_level_zero_until_a_deeper_level_is_scheduled() {
-    let mut map = FixedElasticHashMap::<u64, u64>::with_capacity_and_hasher(900, fixed_hasher());
-    let schedule = |map: &FixedElasticHashMap<u64, u64>| {
-        let table = map.table();
-        assert!(table.probe_schedule.addresses(&table.levels));
-        let speculates = table.probe_schedule.speculates();
-        assert_eq!(speculates, scheduled_levels(table) <= 2);
-        (scheduled_levels(table), speculates)
-    };
-    assert_eq!(schedule(&map), (0, true));
-    let mut key = 0;
-    while scheduled_levels(map.table()) <= 2 {
-        assert!(map.table().probe_schedule.speculates());
-        map.insert(key, key);
-        key += 1;
-    }
-    let deeper = schedule(&map);
-    assert!(deeper.0 > 2 && !deeper.1);
-    assert_eq!(schedule(&map.clone()), deeper);
-    for key in 0..key {
-        assert_eq!(map.get(&key), Some(&key));
-    }
-    map.reserve(4 * map.capacity());
-    schedule(&map);
-    map.retain(|&key, _| key < 8);
-    map.shrink_to_fit();
-    assert!(schedule(&map).1);
-    map.clear();
-    assert!(schedule(&map).1);
-}
-
-/// A copy keeps its source's choice not to speculate where the source
-/// holds a deeper level, in a table whose levels are all named.
-#[test]
-fn clone_of_a_deep_schedule_does_not_speculate() {
-    let mut table = table_with_slots(64, IdentityBuildHasher);
-    schedule_probes(&mut table, |level| u32::from(level <= 2));
-    assert!(!table.probe_schedule.speculates());
-    let copy = table.clone_table();
-    assert!(!copy.probe_schedule.speculates());
-    assert!(copy.probe_schedule.addresses(&copy.levels));
-}
 
 /// Clears the count of key compares and returns what it was.
 fn take_key_compares() -> u64 {
