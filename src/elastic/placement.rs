@@ -60,7 +60,7 @@ where
         &self,
         probe: PreparedElasticProbe,
         target: BatchTarget,
-    ) -> Option<ExactPlacement> {
+    ) -> Option<(ExactPlacement, &Level<SlotEntry<K, V>>)> {
         let has_room = |level: usize| self.levels.get(level).is_some_and(|l| l.has_room(l.live()));
         let pairs = self.levels.len().saturating_sub(1);
         core::iter::once(BatchTarget::Bootstrap)
@@ -78,9 +78,9 @@ where
         &self,
         probe: PreparedElasticProbe,
         target: BatchTarget,
-    ) -> Option<ExactPlacement> {
-        self.choose_slot_with(target, |level, budget| {
-            self.first_vacancy(probe, level, budget)
+    ) -> Option<(ExactPlacement, &Level<SlotEntry<K, V>>)> {
+        self.choose_slot_with(target, |region, budget| {
+            self.first_vacancy(probe, region, budget)
         })
     }
 
@@ -142,18 +142,20 @@ where
         })
     }
 
-    /// Chooses `target`'s slot for a new key. `first_vacancy(level, budget)`
-    /// yields the first free slot among `level`'s first `budget` probes and
-    /// the one-based probe that reached it. A level's probes are a
-    /// permutation of its slots, so a search stops at its capacity, and a
-    /// level without [`Level::has_room`] is not searched.
+    /// Chooses `target`'s slot for a new key, with the level it is in.
+    /// `first_vacancy(level, budget)` yields the first free slot among
+    /// `level`'s first `budget` probes and the one-based probe that reached
+    /// it. A level without [`Level::has_room`] is not searched, and one with
+    /// it has a free slot, which its probes reach within its capacity since
+    /// they are a permutation of its slots. A budget past the capacity so
+    /// searches the same probes as the capacity.
     #[allow(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn choose_slot_with(
         &self,
         target: BatchTarget,
-        first_vacancy: impl Fn(usize, u64) -> Option<(usize, u64)>,
-    ) -> Option<ExactPlacement> {
+        first_vacancy: impl Fn(&Level<SlotEntry<K, V>>, u64) -> Option<(usize, u64)>,
+    ) -> Option<(ExactPlacement, &Level<SlotEntry<K, V>>)> {
         let PlacementCase {
             mut level,
             mut region,
@@ -162,32 +164,31 @@ where
         } = self.placement_case(target)?;
         // One search site serves every case, so the search inlines once.
         let (slot, paper_probe) = loop {
-            if region.has_room(region.live()) {
-                let probes = budget.min(u64::from(region.capacity));
-                if let Some(found) = first_vacancy(level, probes) {
-                    break found;
-                }
+            if region.has_room(region.live())
+                && let Some(found) = first_vacancy(region, budget)
+            {
+                break found;
             }
             level = fallback.take()?;
             region = self.levels.get(level)?;
             budget = u64::MAX;
         };
-        Some(ExactPlacement {
+        let placement = ExactPlacement {
             level,
             slot,
             paper_probe,
-        })
+        };
+        Some((placement, region))
     }
 
-    /// The first free slot among `level`'s first `budget` probes, in probe
+    /// The first free slot among `region`'s first `budget` probes, in probe
     /// order, with the one-based probe that reached it.
     pub(super) fn first_vacancy(
         &self,
         probe: PreparedElasticProbe,
-        level: usize,
+        region: &Level<SlotEntry<K, V>>,
         budget: u64,
     ) -> Option<(usize, u64)> {
-        let region = self.levels.get(level)?;
         let index_shift = region.index_shift();
         debug_assert!(index_shift < u64::BITS);
         // SAFETY: the shift is `probe::elastic_index_shift` of the

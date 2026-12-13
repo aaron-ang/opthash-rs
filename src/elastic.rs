@@ -32,6 +32,7 @@ mod scheduler;
 mod storage;
 
 use geometry::{ElasticGeometry, PlanBuffer};
+use insert::NewSlot;
 use level::{Level, LevelCounters, LevelSlice};
 use metadata::{MetadataPlace, TailWord};
 use route::PreparedElasticRoute;
@@ -654,9 +655,20 @@ where
         let prepared = PreparedElasticRoute::new(key_hash);
         let key_fingerprint = control::control_fingerprint_low(key_hash);
         let target = self.scheduler.target(self.live());
-        if let Some(placement) = self.choose_slot(prepared.probe, target) {
+        if let Some((placement, level)) = self.choose_slot(prepared.probe, target) {
+            let new_slot = NewSlot::new(placement, level);
             let read = self.route_filter(prepared).recording();
-            self.place_new_entry::<false>(entry.key, entry.value, key_fingerprint, placement, read);
+            // SAFETY: the slot was found free in this table, which has not
+            // changed since, and `read` is the key's.
+            unsafe {
+                self.place_new_entry::<false>(
+                    entry.key,
+                    entry.value,
+                    key_fingerprint,
+                    new_slot,
+                    read,
+                );
+            }
         } else {
             self.place_unique_off_target(entry, key_hash);
         }

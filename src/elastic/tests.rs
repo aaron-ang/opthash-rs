@@ -111,7 +111,8 @@ impl ExactTrace {
         assert_eq!(table.hash_builder.hash_one(identity), identity);
         assert!(table.live() < table.max_insertions);
         let target = table.scheduler.target(table.live());
-        let placement = table.choose_slot(prepared.probe, target).unwrap();
+        let (placement, level) = table.choose_slot(prepared.probe, target).unwrap();
+        let new_slot = NewSlot::new(placement, level);
         let expected = scalar.insert(identity);
         let global_slot = table.levels[..placement.level]
             .iter()
@@ -135,16 +136,17 @@ impl ExactTrace {
         );
 
         let read = table.route_filter(prepared).recording();
-        assert_eq!(
+        // SAFETY: the search just found the slot free in this table.
+        let placed = unsafe {
             table.place_new_entry::<true>(
                 identity,
                 identity,
                 control::control_fingerprint_low(identity),
-                placement,
+                new_slot,
                 read,
-            ),
-            (placement.level, placement.slot)
-        );
+            )
+        };
+        assert_eq!(placed, (placement.level, placement.slot));
         self.assert_occupancy_matches();
         let table = &self.table;
         assert_eq!(
@@ -1294,7 +1296,7 @@ fn some_target_places_every_key_below_the_insertion_limit() {
                 off_target += 1;
                 table.choose_slot_on_other_targets(probe, target)
             });
-            let placement = placement.expect("some target places the key");
+            let (placement, _) = placement.expect("some target places the key");
             let control = table.levels[placement.level].checked_control(placement.slot);
             assert!(control::is_free(control));
         }
@@ -1342,7 +1344,8 @@ fn case_one_searches_its_whole_budget_and_no_further() {
         let prepared = PreparedElasticRoute::new(0);
         let placement = table
             .choose_slot(prepared.probe, BatchTarget::LevelPair(LEVEL))
-            .unwrap();
+            .unwrap()
+            .0;
         (placement, budget)
     };
     let budget = place_with_open_probe(0).1;
@@ -1450,7 +1453,7 @@ fn vacancy_search_agrees_with_the_routed_probes() {
         for level in 0..table.levels.len() {
             for budget in [0, 1, 2, 7, 64] {
                 let region = &table.levels[level];
-                let shifted = table.first_vacancy(probe, level, budget);
+                let shifted = table.first_vacancy(probe, region, budget);
                 let routed = (0..budget).find_map(|logical| {
                     let slot = table.route_exact(level, hash, logical)?;
                     // SAFETY: a route is a slot of its level.
@@ -1931,7 +1934,7 @@ fn inserts_follow_the_live_count_through_a_clear_that_panicked() {
             let probe = PreparedElasticRoute::new(table.hash_builder.hash_one(key)).probe;
             let general = table
                 .choose_slot(probe, table.scheduler.target_at(table.live()))
-                .map(|placement| (placement.level, placement.slot));
+                .map(|(placement, _)| (placement.level, placement.slot));
             // An insert into the cached batch moves no entry first.
             let covered = table.scheduler.covers(table.live()) && general.is_some();
             map.insert(key, value());
@@ -2016,7 +2019,7 @@ fn reusing_a_tombstone_past_the_threshold_starts_a_cleanup_inside_the_batch() {
     let live = {
         let scheduler = &map.table().scheduler;
         assert_eq!(scheduler.current_batch_index, 0);
-        scheduler.batch_end as u64 - 8
+        scheduler.batch_end() as u64 - 8
     };
     for key in 0..live {
         map.insert(key, key);
@@ -2696,7 +2699,7 @@ fn walked_placement(
     table: &ElasticTable<u64, u64, FixedHashBuilder>,
     probe: PreparedElasticProbe,
 ) -> Option<(usize, usize)> {
-    let search = |level: usize, budget: u64| table.first_vacancy(probe, level, budget);
+    let search = |region: &Level<_>, budget: u64| table.first_vacancy(probe, region, budget);
     let target = table.scheduler.target_at(table.live());
     let pairs = table.levels.len().saturating_sub(1);
     let others = core::iter::once(BatchTarget::Bootstrap)
@@ -2705,7 +2708,7 @@ fn walked_placement(
     core::iter::once(target)
         .chain(others)
         .find_map(|candidate| table.choose_slot_with(candidate, search))
-        .map(|placement| (placement.level, placement.slot))
+        .map(|(placement, _)| (placement.level, placement.slot))
 }
 
 /// Removes a key and inserts it again, over and over, in a table at
@@ -2893,7 +2896,7 @@ fn reusing_a_tombstone_under_the_threshold_keeps_the_batch() {
     let live = {
         let scheduler = &map.table().scheduler;
         assert_eq!(scheduler.current_batch_index, 0);
-        scheduler.batch_end as u64 - 8
+        scheduler.batch_end() as u64 - 8
     };
     for key in 0..live {
         map.insert(key, key);

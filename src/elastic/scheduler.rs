@@ -28,9 +28,10 @@ pub(crate) struct BatchScheduler {
     deletes_left: usize,
     /// `batch_ends[current_batch_index - 1]`, or zero for the first batch.
     batch_start: usize,
-    /// `batch_ends[current_batch_index]`, or zero for an empty plan, which
-    /// covers no live count.
-    pub(super) batch_end: usize,
+    /// `batch_ends[current_batch_index]` less `batch_start`, or zero for an
+    /// empty plan, which covers no live count. A width rather than an end,
+    /// so the window test is one unsigned compare.
+    batch_width: usize,
     /// Cumulative quota through each batch: the exclusive `len` bound at
     /// which the batch ends. Zero-quota batches repeat the previous end.
     pub(super) batch_ends: Box<[usize]>,
@@ -67,7 +68,7 @@ impl BatchScheduler {
             batch_ends,
             current_batch_index: 0,
             batch_start: 0,
-            batch_end: 0,
+            batch_width: 0,
             deletes_left: Self::countdown_start(delete_budget),
         };
         scheduler.reset();
@@ -123,7 +124,7 @@ impl BatchScheduler {
     pub(super) fn reuse_tombstone<T>(&mut self, level: &mut Level<T>) {
         // The threshold is at least half the level, a cheaper test.
         if level.tombstones() > level.capacity / 2 && level.needs_cleanup() {
-            self.batch_end = 0;
+            self.batch_width = 0;
         }
         level.counters_mut().tombstones -= 1;
     }
@@ -147,7 +148,13 @@ impl BatchScheduler {
     /// The cached batch is the one a table holding `len` live entries is in.
     #[inline]
     pub(super) fn covers(&self, len: usize) -> bool {
-        len < self.batch_end && len >= self.batch_start
+        len.wrapping_sub(self.batch_start) < self.batch_width
+    }
+
+    /// `batch_ends[current_batch_index]`.
+    #[cfg(test)]
+    pub(super) fn batch_end(&self) -> usize {
+        self.batch_start + self.batch_width
     }
 
     /// The target of the cached batch, which may trail `len` until the next
@@ -174,7 +181,7 @@ impl BatchScheduler {
         let index = ends.partition_point(|&end| end <= len).min(ends.len() - 1);
         self.current_batch_index = index;
         self.batch_start = if index == 0 { 0 } else { ends[index - 1] };
-        self.batch_end = ends[index];
+        self.batch_width = ends[index] - self.batch_start;
     }
 
     /// Reset batch progress after resize or clear.
