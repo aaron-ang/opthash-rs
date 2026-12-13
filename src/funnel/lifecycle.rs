@@ -38,7 +38,8 @@ where
             head: [HeadLevel::UNWRITTEN; HEAD_ENTRIES],
             entries_base: 0,
             head_left: 0,
-            head_lanes: shape.head_lanes(),
+            multi_group: shape.bucket_groups() > 1,
+            last_lanes: shape.last_lanes(),
             shape,
             storage,
             reserve_fraction,
@@ -47,7 +48,6 @@ where
             arena,
             epoch: EpochState::initial(),
             exceptional_placement: false,
-            walk_unmatched: false,
             prf: FunnelPrf::new(FUNNEL_PROBE_SEED),
             membership,
             stale_membership: 0,
@@ -57,7 +57,6 @@ where
         };
         head::write_head_levels(&mut table.head, &table.shape, &table.storage);
         table.set_entries(0);
-        table.set_exceptional_placement(false);
         Ok(table)
     }
 
@@ -85,7 +84,7 @@ where
         unsafe { self.shape.reset_ordinary_controls(self.storage.ctrl_ptr()) };
         self.settle_counts();
         self.refreshed_deletes = 0;
-        self.set_exceptional_placement(false);
+        self.exceptional_placement = false;
         // Before the counts, which arm the next settle from the filter's
         // stale count.
         self.clear_membership();
@@ -95,11 +94,11 @@ where
     pub(super) fn resize_with_transition(&mut self, slots: usize, transition: EpochTransition) {
         let shape = FunnelShape::from_slots(slots, self.reserve_fraction)
             .expect("compatible Funnel resize geometry");
-        let (padded, n) = (shape.slots, shape.n);
+        let layout = storage::funnel_layout::<K, V>(&shape)
+            .expect("constructed Funnel layout")
+            .layout;
         if self.try_resize_to(shape, transition).is_err() {
-            let layout =
-                storage::funnel_layout::<K, V>(padded, n).expect("constructed Funnel layout");
-            allocator_api2::alloc::handle_alloc_error(layout.layout)
+            allocator_api2::alloc::handle_alloc_error(layout)
         }
     }
 

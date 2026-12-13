@@ -22,14 +22,6 @@ where
     S: BuildHasher,
     A: Allocator + Clone,
 {
-    /// Sets [`Self::exceptional_placement`], and with it
-    /// [`Self::walk_unmatched`] for the current shape.
-    #[inline]
-    pub(super) fn set_exceptional_placement(&mut self, exceptional: bool) {
-        self.exceptional_placement = exceptional;
-        self.walk_unmatched = exceptional || self.shape.tail_width() != 0;
-    }
-
     /// Every insert but the one [`map::TableBackend::insert`] finishes
     /// itself: the duplicate search for a key the filter recorded, then the
     /// placement of an absent one. `unit` is the key's filter unit, read at
@@ -47,8 +39,41 @@ where
         index: usize,
         unit: FilterUnit,
     ) -> Option<V> {
+        if self.multi_group {
+            // Laid out after the single-group insert.
+            hint::cold_path();
+            return self.insert_general_multi_group(key, value, hash, index, unit);
+        }
+        self.insert_general_in::<false>(key, value, hash, index, unit)
+    }
+
+    /// [`Self::insert_general`] in a shape whose buckets span more than one
+    /// group. Out of line, so the single-group insert keeps no frame for it.
+    #[inline(never)]
+    fn insert_general_multi_group(
+        &mut self,
+        key: K,
+        value: V,
+        hash: u64,
+        index: usize,
+        unit: FilterUnit,
+    ) -> Option<V> {
+        self.insert_general_in::<true>(key, value, hash, index, unit)
+    }
+
+    /// [`Self::insert_general`] in a shape that is `MULTI_GROUP` or not.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn insert_general_in<const MULTI_GROUP: bool>(
+        &mut self,
+        key: K,
+        value: V,
+        hash: u64,
+        index: usize,
+        unit: FilterUnit,
+    ) -> Option<V> {
         if let Some(levels) = WideLevelBin::of_recording_unit(unit, filter::membership_bit(hash)) {
-            match self.first_match(&key, self.prf.prepare(hash), levels) {
+            match self.first_match_as(&key, self.prf.prepare(hash), levels, MULTI_GROUP) {
                 Ok(found) => {
                     let mut entry = found.entry;
                     // SAFETY: a `Found` names an initialized entry of this
@@ -59,12 +84,11 @@ where
                 Err(last) if self.unmatched_is_absent(last) => {}
                 Err(_) => return self.insert_past_head(key, value, hash, false),
             }
-        } else if self.head_left != 0 || self.head_lanes == 0 {
-            // The caller's head walk ran and found no free lane, or the
-            // shape has none to walk.
+        } else if self.head_left != 0 {
+            // The caller's head walk ran and found no free lane.
             return self.insert_past_head(key, value, hash, true);
         }
-        self.insert_absent(key, value, hash, index, unit, self.prf.prepare(hash))
+        self.insert_absent::<MULTI_GROUP>(key, value, hash, index, unit, self.prf.prepare(hash))
     }
 
     /// The rest of [`Self::insert_general`] for an absent key: through the
@@ -74,7 +98,7 @@ where
     /// The head placement calls nothing, and the one call here is the last
     /// thing a key the head does not take needs.
     #[inline(never)]
-    fn insert_absent(
+    fn insert_absent<const MULTI_GROUP: bool>(
         &mut self,
         key: K,
         value: V,
@@ -92,7 +116,10 @@ where
             self.reopen_head();
         }
         // SAFETY: the caller read `unit` at `index`, with no write since.
-        if unsafe { self.place_through_head(&key, &value, membership, unit, probe) }.is_some() {
+        let placed = unsafe {
+            self.place_through_head_as(&key, &value, membership, unit, probe, MULTI_GROUP)
+        };
+        if placed.is_some() {
             // The table took both.
             mem::forget(key);
             mem::forget(value);
@@ -248,7 +275,7 @@ where
         let vacancy = self.vacancy_outside_walk();
         let key_fingerprint = self.prf.prepare(key_hash).fingerprint();
         self.place_new_entry(vacancy, key, value, membership, key_fingerprint);
-        self.set_exceptional_placement(true);
+        self.exceptional_placement = true;
         if redrawn {
             self.epoch.note_placement_recovery();
         } else {

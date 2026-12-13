@@ -29,13 +29,13 @@ pub(super) fn level_bit_of(level: usize) -> u16 {
     }
 }
 
-/// Bit of level zero in [`recorded_head_levels`].
+/// Bit of level zero in a filter unit, the top bit of its level bin.
 pub(super) const SHALLOWEST_LEVEL: u32 = 1 << (u32::BITS - 1);
 
 /// The levels below `OVERFLOW_LEVEL` that a level bin records, level zero in
 /// the top bit, so the leading zeros of a non-empty set are the index of its
 /// shallowest level.
-#[inline]
+#[cfg(test)]
 pub(super) fn recorded_head_levels(levels: u16) -> u32 {
     u32::from(levels & !OVERFLOW_LEVEL_BIT) << (u32::BITS - u16::BITS)
 }

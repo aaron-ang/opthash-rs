@@ -45,36 +45,50 @@ pub(super) struct FunnelShape {
     pub(super) slots: usize,
 }
 
-// An ordinary level stores the head group of each bucket, one after another,
-// then the tail of each. A bucket's head group is a whole group holding its
-// first lanes, so the group of bucket `b` is group `b` of its level; a
-// bucket no wider than a group pads its head group with lanes that hold
-// `CTRL_PADDING` and no entry, and has no tail. The tail holds the lanes
-// past the first group's worth, packed, so a level has no padding past its
-// head groups.
+// An ordinary level stores its buckets one after another, each as whole
+// groups: `bucket_groups` of them, the lanes of the bucket first and the
+// rest of its last group padding, which holds `CTRL_PADDING` and no entry.
+// A bucket's lanes are then its first `beta` slots, and its first group is
+// group `b * bucket_groups` of its level.
 impl FunnelShape {
-    /// The lanes of an ordinary bucket that its head group holds.
+    /// Whole groups an ordinary bucket spans.
     #[inline]
-    pub(super) fn head_width(&self) -> usize {
-        self.beta.min(GROUP_SIZE)
+    pub(super) fn bucket_groups(&self) -> usize {
+        self.beta.div_ceil(GROUP_SIZE)
     }
 
-    /// The lanes of an ordinary bucket past its head group.
+    /// Slots an ordinary bucket spans, padding included.
     #[inline]
-    pub(super) fn tail_width(&self) -> usize {
-        self.beta - self.head_width()
+    pub(super) fn bucket_stride(&self) -> usize {
+        self.bucket_groups() * GROUP_SIZE
     }
 
-    /// The first slot of bucket `bucket`'s head group in `level`.
-    #[inline]
-    pub(super) fn head_start(level: &LevelShape, bucket: usize) -> usize {
-        level.offset + bucket * GROUP_SIZE
+    /// Control bytes past the slots, each [`CTRL_PADDING`]: one bucket's
+    /// stride and at least one group, so that a bucket scanned from the end
+    /// of the slots, as a head entry that is no level draws, and a group
+    /// scan of the last slots both read padding alone. None without slots.
+    pub(super) fn ctrl_tail(&self) -> usize {
+        if self.slots == 0 {
+            0
+        } else {
+            self.bucket_stride().max(GROUP_SIZE)
+        }
     }
 
-    /// The first slot of bucket `bucket`'s tail in `level`.
+    /// The slot bits of a group mask that are lanes of an ordinary bucket's
+    /// last group, the rest being its padding. None in a shape without
+    /// slots.
+    pub(super) fn last_lanes(&self) -> u64 {
+        if self.n == 0 {
+            return 0;
+        }
+        bucket::low_lanes(self.beta - (self.bucket_groups() - 1) * GROUP_SIZE)
+    }
+
+    /// The first slot of bucket `bucket` in `level`.
     #[inline]
-    pub(super) fn tail_start(&self, level: &LevelShape, bucket: usize) -> usize {
-        level.offset + level.buckets * GROUP_SIZE + bucket * self.tail_width()
+    pub(super) fn bucket_start(&self, level: &LevelShape, bucket: usize) -> usize {
+        level.offset + bucket * self.bucket_stride()
     }
 }
 
@@ -92,32 +106,6 @@ impl FunnelShape {
             fallback_bucket_width: 0,
             fallback_bucket_count: 0,
             slots: 0,
-        }
-    }
-
-    /// Whether the head placement places in this shape: one with slots
-    /// whose buckets have no tail, so a bucket's head group is all of it.
-    #[inline]
-    pub(super) fn places_through_head(&self) -> bool {
-        self.n != 0 && self.tail_width() == 0
-    }
-
-    /// The slot bits of a group mask that are lanes of a bucket the head
-    /// placement places in, the rest being its padding. None in a shape it
-    /// does not place in.
-    pub(super) fn head_lanes(&self) -> u64 {
-        if !self.places_through_head() {
-            return 0;
-        }
-        bucket::low_lanes(self.beta)
-    }
-
-    /// Entries a table may place through its head.
-    pub(super) fn head_insertions(&self) -> usize {
-        if self.places_through_head() {
-            self.max_insertions
-        } else {
-            0
         }
     }
 
@@ -174,23 +162,32 @@ impl FunnelShape {
     }
 
     /// Writes [`CTRL_PADDING`] to the padding lanes of every ordinary bucket
-    /// and EMPTY to its other lanes.
+    /// and EMPTY to the other lanes of its last group.
     ///
     /// # Safety
     ///
     /// `ctrl_ptr` must be writable for `self.slots` bytes, none of them the
     /// control of an initialized entry.
     pub(super) unsafe fn reset_ordinary_controls(&self, ctrl_ptr: *mut u8) {
-        if self.beta >= GROUP_SIZE {
+        let lanes = self.beta % GROUP_SIZE;
+        if lanes == 0 {
             return;
         }
-        let mut bucket = [CTRL_EMPTY; GROUP_SIZE];
-        bucket[self.beta..].fill(CTRL_PADDING);
-        for start in (0..self.primary_offset).step_by(GROUP_SIZE) {
-            // SAFETY: a bucket narrower than a group is its head group, so
-            // the ordinary levels are whole groups below `primary_offset`,
-            // itself at most `slots`.
-            unsafe { ctrl_ptr.add(start).cast::<[u8; GROUP_SIZE]>().write(bucket) };
+        let mut last = [CTRL_EMPTY; GROUP_SIZE];
+        last[lanes..].fill(CTRL_PADDING);
+        // SAFETY: the ordinary levels are whole buckets below
+        // `primary_offset`, itself at most `slots`, and each bucket ends with
+        // its last group.
+        let write =
+            |start: usize| unsafe { ctrl_ptr.add(start).cast::<[u8; GROUP_SIZE]>().write(last) };
+        let stride = self.bucket_stride();
+        if stride == GROUP_SIZE {
+            // A constant step, which the compiler can unroll.
+            (0..self.primary_offset).step_by(GROUP_SIZE).for_each(write);
+        } else {
+            (stride - GROUP_SIZE..self.primary_offset)
+                .step_by(stride)
+                .for_each(write);
         }
     }
 
@@ -200,8 +197,8 @@ impl FunnelShape {
         }
         let config = PaperConfig::new(n, reserve.exponent()).map_err(|_| ShapeError::Infeasible)?;
         let plan = config.funnel_plan().map_err(|_| ShapeError::Infeasible)?;
-        // A bucket's lanes, or its head group if that holds more.
-        let bucket_slots = plan.beta().max(GROUP_SIZE);
+        // A bucket's lanes and the padding of its last group.
+        let bucket_slots = plan.beta().div_ceil(GROUP_SIZE) * GROUP_SIZE;
         let mut offset = 0_usize;
         let mut unpadded = 0_usize;
         let mut levels = Vec::new();

@@ -57,7 +57,7 @@ where
             self.stale_membership = self.stale_membership.saturating_add(deletes);
             self.epoch.note_deletes(deletes);
         }
-        self.head_left = self.shape.head_insertions().saturating_sub(entries);
+        self.head_left = self.shape.max_insertions.saturating_sub(entries);
         self.entries_base = entries + self.head_left;
         let left = membership::refresh_deletes(self.shape.max_insertions)
             .saturating_sub(self.stale_membership);

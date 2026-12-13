@@ -58,16 +58,13 @@ pub struct FunnelTable<K, V, S = DefaultHashBuilder, A: Allocator + Clone = Glob
     /// its full hash, or after a resize's best-effort redraw fell through.
     /// Lookups that miss then scan the table.
     exceptional_placement: bool,
-    /// Whether a key [`Self::first_match`] finds in none of its recorded
-    /// levels may still be present: the buckets have tails, which that scan
-    /// does not read, or the epoch placed a key outside its walk. Set with
-    /// [`Self::exceptional_placement`], and read alone, by
-    /// [`Self::unmatched_is_absent`].
-    walk_unmatched: bool,
-    /// The lanes of a group that are slots of a head bucket; see
-    /// [`FunnelShape::head_lanes`]. Next to [`Self::head_left`], which the
-    /// head placement reads with it.
-    head_lanes: u64,
+    /// Whether an ordinary bucket spans more than one group. Lookups,
+    /// inserts and the placement walk read it before they walk, and take
+    /// their out-of-line copies over such buckets when it is set.
+    multi_group: bool,
+    /// The lanes of a bucket's last group; see [`FunnelShape::last_lanes`].
+    /// Next to [`Self::head_left`], which the head placement reads with it.
+    last_lanes: u64,
     /// Inserts the head placement may still make: no more than the
     /// insertion limit less the entry count. Deletes leave it as it is, and
     /// [`Self::reopen_head`] adds the room they made once it runs out, so
@@ -208,7 +205,8 @@ where
         mem::swap(&mut self.shape, &mut other.shape);
         mem::swap(&mut self.storage, &mut other.storage);
         head::write_head_levels(&mut self.head, &self.shape, &self.storage);
-        self.head_lanes = self.shape.head_lanes();
+        self.multi_group = self.shape.bucket_groups() > 1;
+        self.last_lanes = self.shape.last_lanes();
         // The deletes this generation has yet to count are its own.
         self.settle_counts();
         let entries = mem::replace(&mut other.len, self.entries());
@@ -219,7 +217,6 @@ where
             &mut self.exceptional_placement,
             &mut other.exceptional_placement,
         );
-        self.set_exceptional_placement(self.exceptional_placement);
         mem::swap(&mut self.prf, &mut other.prf);
         mem::swap(&mut self.membership, &mut other.membership);
     }
@@ -244,7 +241,7 @@ where
         let probe = self.prf.prepare(key_hash);
         let bucket = level.bucket_of(probe);
         self.storage
-            .prefetch_slot(FunnelShape::head_start(level, bucket));
+            .prefetch_slot(self.shape.bucket_start(level, bucket));
     }
 
     /// Inlined into both rebuild loops: outlining it costs a call per entry
@@ -272,7 +269,7 @@ where
         };
         self.place_new_entry(vacancy, entry.key, entry.value, membership, key_fingerprint);
         if exceptional {
-            self.set_exceptional_placement(true);
+            self.exceptional_placement = true;
         }
         exceptional
     }
@@ -668,7 +665,7 @@ where
         // clone's own counts.
         cloned.settle_left = cloned.settle_armed.wrapping_sub(self.uncounted_deletes());
         cloned.set_entries(self.entries());
-        cloned.set_exceptional_placement(self.exceptional_placement);
+        cloned.exceptional_placement = self.exceptional_placement;
         cloned.prf = self.prf;
         // Slots are copied rather than reinserted, so the filter comes with them.
         // SAFETY: each region was laid out for its own table's arena.

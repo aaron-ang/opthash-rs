@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use alloc::sync::Arc;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use super::bucket::{BucketLanes, BucketScanResult, CTRL_PADDING};
+use super::bucket::{BucketScanResult, CTRL_PADDING};
 use super::filter::{
     MEMBERSHIP_BITS, OVERFLOW_LEVEL, OVERFLOW_LEVEL_BIT, UNIT_BIN_BITS, WideLevelBin,
 };
@@ -33,6 +33,18 @@ std::thread_local! {
     /// Placement walks to report exhausted, whatever they find: each entry
     /// is the walks to let through before the next, the last entry first.
     static FORCED_EXHAUSTIONS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    /// Whether the head declines every placement, leaving each to the walk.
+    static HEAD_CLOSED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the head declines every placement, as [`close_head`] set.
+pub(super) fn head_closed() -> bool {
+    HEAD_CLOSED.with(Cell::get)
+}
+
+/// Closes the head to placements on this thread, so every placement walks.
+fn close_head(closed: bool) {
+    HEAD_CLOSED.with(|head| head.set(closed));
 }
 
 /// Walks to let through before each forced exhaustion, in order.
@@ -370,7 +382,7 @@ fn exhausted_walk_redraws_at_the_same_size_then_grows() {
 /// table had before it, keeping every entry.
 #[test]
 fn shrink_redraw_grows_no_larger_than_the_table_it_shrank() {
-    let (d, _) = smallest_wide_shape();
+    let d = 3;
     let mut table = shape_table::<u64, u64>(budget_shape(6_000, d), d);
     let before = table.shape.n;
     let keys: Vec<u64> = (1..=budget_shape(4_096, d).max_insertions as u64)
@@ -379,9 +391,13 @@ fn shrink_redraw_grows_no_larger_than_the_table_it_shrank() {
     for &key in &keys {
         table.insert_for_vacant_by_walk(key, key, key);
     }
+    // Every survivor walks, so the second gap reaches midway through the
+    // redraw.
+    close_head(true);
     let half = keys.len() / 2;
     force_exhaustions(&[half, keys.len() - 1]);
     table.shrink_to(0);
+    close_head(false);
     assert_eq!(forced_exhaustions_left(), 0);
     assert!(table.shape.n < before, "the shrink stands");
     assert!(table.exceptional_placement, "the redraw fell through");
@@ -396,7 +412,7 @@ fn shrink_redraw_grows_no_larger_than_the_table_it_shrank() {
 /// redraw fails too.
 #[test]
 fn rebuild_with_a_displaced_survivor_redraws_then_grows() {
-    let (d, _) = smallest_wide_shape();
+    let d = 3;
     let shape = budget_shape(4_096, d);
     let target = budget_shape(8_192, d).n;
     for forced in [1, 2] {
@@ -409,13 +425,15 @@ fn rebuild_with_a_displaced_survivor_redraws_then_grows() {
         }
         let (prf, epoch) = (table.prf, table.epoch_snapshot());
         // Midway through each rebuild, where the first free slot, which a
-        // forced exhaustion takes, lies outside the survivor's walk. Every
-        // survivor of this shape walks, so the second gap reaches midway
+        // forced exhaustion takes, lies outside the survivor's walk. With the
+        // head closed every survivor walks, so the second gap reaches midway
         // through the redraw.
+        close_head(true);
         let half = keys.len() / 2;
         force_exhaustions(&[half, keys.len() - 1][..forced]);
         VACANCY_WALKS.with(|walks| walks.set(0));
         table.resize_with_transition(target, EpochTransition::ExplicitResize);
+        close_head(false);
         assert_eq!(forced_exhaustions_left(), 0, "forced {forced}");
         assert_eq!(
             VACANCY_WALKS.with(Cell::get),
@@ -515,17 +533,16 @@ fn epoch_started_without_a_rebuild_leaves_earlier_deletes_behind() {
     assert_eq!(snapshot.distinct_insertions, table.entries());
 }
 
-/// The slots of bucket `bucket` of `level` in lane order: those of its head
-/// group, then those of its tail.
+/// The slots of bucket `bucket` of `level` in lane order: its whole
+/// groups, one after another, then the lanes of its last.
 fn bucket_slots(
     shape: &FunnelShape,
     level: &LevelShape,
     bucket: usize,
 ) -> impl Iterator<Item = usize> + use<> {
-    let head = level.offset + bucket * GROUP_SIZE;
-    let tail_width = shape.beta.saturating_sub(GROUP_SIZE);
-    let tail = level.offset + level.buckets * GROUP_SIZE + bucket * tail_width;
-    (head..head + shape.beta.min(GROUP_SIZE)).chain(tail..tail + tail_width)
+    let stride = shape.beta.div_ceil(GROUP_SIZE) * GROUP_SIZE;
+    let start = level.offset + bucket * stride;
+    start..start + shape.beta
 }
 
 /// The smallest reserve exponent whose buckets are wider than one control
@@ -591,7 +608,7 @@ fn plant<V>(table: &mut FunnelTable<u64, V, IdentityBuildHasher>, slot: usize, k
         table.membership_slot(key),
         table.prf.prepare(key).fingerprint(),
     );
-    table.set_exceptional_placement(true);
+    table.exceptional_placement = true;
 }
 
 /// A table holding all its limit allows still shrinks when a smaller slot
@@ -622,7 +639,7 @@ fn shrink_of_a_full_table_drops_the_slots_its_limit_does_not_need() {
 /// Whether `slot` is a padding lane of an ordinary bucket, which no entry
 /// may occupy.
 fn is_padding<K, V, S>(table: &FunnelTable<K, V, S>, slot: usize) -> bool {
-    slot < table.shape.primary_offset && slot % GROUP_SIZE >= table.shape.beta
+    slot < table.shape.primary_offset && slot % table.shape.bucket_stride() >= table.shape.beta
 }
 
 #[test]
@@ -650,58 +667,62 @@ fn dense_scan_preserves_order_while_removals_make_the_table_sparse() {
     assert_eq!(table.entries(), 0);
 }
 
-/// A dense scan of a shape whose buckets are narrower than a group visits
-/// every occupied slot once, in slot order, across the padding lanes of the
-/// ordinary levels and on into the special arrays, and reads no padding
-/// control: one planted to read as occupied is never reported.
+/// A dense scan of a shape whose buckets end short of a group boundary
+/// visits every occupied slot once, in slot order, across the padding lanes
+/// of the ordinary levels and on into the special arrays, and reads no
+/// padding control: one planted to read as occupied is never reported. On
+/// buckets narrower than a group and on buckets that span groups.
 #[test]
 fn dense_scan_steps_over_bucket_padding_into_the_special_arrays() {
-    let mut table = shape_table(budget_shape(4_096, 3), 3);
-    assert!(table.shape.beta < GROUP_SIZE);
-    let limit = table.shape.max_insertions as u64;
-    for key in 0..limit - 2 {
-        assert_eq!(map::TableBackend::insert(&mut table, key, key, key), None);
-    }
-    let special = [table.shape.primary_offset, table.shape.slots - 1];
-    for (key, slot) in (limit - 2..).zip(special) {
-        // SAFETY: `slot < slots`, the storage capacity.
-        assert!(control::is_free(unsafe { table.storage.control_at(slot) }));
-        plant(&mut table, slot, key, key);
-    }
-    // SAFETY: `slot < slots`, the storage capacity.
-    let occupied = (0..table.shape.slots)
-        .filter(|&slot| control::is_occupied(unsafe { table.storage.control_at(slot) }))
-        .collect::<Vec<_>>();
-    let planted = (0..table.shape.slots)
-        .filter(|&slot| is_padding(&table, slot))
-        .step_by(7)
-        .collect::<Vec<_>>();
-    assert_ne!(planted, [] as [usize; 0]);
-    let occupied_control = control::control_fingerprint_low(0);
-    for &slot in &planted {
-        // SAFETY: `slot < slots`, the storage capacity, and the slot holds
-        // an entry under its occupied control; the padding is restored after
-        // the scan.
-        unsafe {
-            table.storage.write_with_control(
-                slot,
-                SlotEntry { key: 0, value: 0 },
-                occupied_control,
-            );
+    let (wide, _) = smallest_wide_shape();
+    for d in [3, wide] {
+        let mut table = shape_table(budget_shape(4_096, d), d);
+        assert_ne!(table.shape.beta % GROUP_SIZE, 0, "d {d}");
+        let limit = table.shape.max_insertions as u64;
+        for key in 0..limit - 2 {
+            assert_eq!(map::TableBackend::insert(&mut table, key, key, key), None);
         }
-    }
-    assert_eq!(occupied.len(), table.entries());
-    let mut scan = map::TableBackend::scan(&table);
-    assert!(matches!(scan.mode, FunnelScanMode::Dense(_)));
-    let mut scanned = Vec::new();
-    while let Some((_, slot)) = map::TableBackend::scan_next(&table, &mut scan) {
-        scanned.push(slot);
-    }
-    assert_eq!(scanned, occupied);
-    assert!(map::TableBackend::scan_next(&table, &mut scan).is_none());
-    for &slot in &planted {
-        // SAFETY: `slot < slots`; this restores the padding control.
-        unsafe { table.storage.set_control(slot, CTRL_PADDING) };
+        let special = [table.shape.primary_offset, table.shape.slots - 1];
+        for (key, slot) in (limit - 2..).zip(special) {
+            // SAFETY: `slot < slots`, the storage capacity.
+            assert!(control::is_free(unsafe { table.storage.control_at(slot) }));
+            plant(&mut table, slot, key, key);
+        }
+        // SAFETY: `slot < slots`, the storage capacity.
+        let occupied = (0..table.shape.slots)
+            .filter(|&slot| control::is_occupied(unsafe { table.storage.control_at(slot) }))
+            .collect::<Vec<_>>();
+        let planted = (0..table.shape.slots)
+            .filter(|&slot| is_padding(&table, slot))
+            .step_by(7)
+            .collect::<Vec<_>>();
+        assert_ne!(planted, [] as [usize; 0]);
+        let occupied_control = control::control_fingerprint_low(0);
+        for &slot in &planted {
+            // SAFETY: `slot < slots`, the storage capacity, and the slot holds
+            // an entry under its occupied control; the padding is restored after
+            // the scan.
+            unsafe {
+                table.storage.write_with_control(
+                    slot,
+                    SlotEntry { key: 0, value: 0 },
+                    occupied_control,
+                );
+            }
+        }
+        assert_eq!(occupied.len(), table.entries());
+        let mut scan = map::TableBackend::scan(&table);
+        assert!(matches!(scan.mode, FunnelScanMode::Dense(_)));
+        let mut scanned = Vec::new();
+        while let Some((_, slot)) = map::TableBackend::scan_next(&table, &mut scan) {
+            scanned.push(slot);
+        }
+        assert_eq!(scanned, occupied);
+        assert!(map::TableBackend::scan_next(&table, &mut scan).is_none());
+        for &slot in &planted {
+            // SAFETY: `slot < slots`; this restores the padding control.
+            unsafe { table.storage.set_control(slot, CTRL_PADDING) };
+        }
     }
 }
 
@@ -908,7 +929,7 @@ fn prefetching_rebuild_places_and_records_like_the_placement_walk() {
     let n = budget_shape(BUDGET, 3).n;
     let rebuilt =
         assert_rebuild_matches_placement_walk(n, 3, |index| -> WideValue { [index; 2047] });
-    assert!(rebuilt.shape.beta <= GROUP_SIZE, "no head placement");
+    assert!(rebuilt.shape.beta <= GROUP_SIZE);
     assert!(rebuild_prefetches(&rebuilt));
 
     if cfg!(miri) {
@@ -1201,7 +1222,7 @@ fn vacant_entry_insert_places_like_the_placement_walk() {
                 "n {n} d {d}"
             );
         }
-        assert!(without_walk != 0 || entered.head_lanes == 0, "n {n} d {d}");
+        assert!(without_walk != 0 || entered.shape.n == 0, "n {n} d {d}");
         assert_eq!(controls_and_filter(&entered), controls_and_filter(&walked));
     }
 }
@@ -1322,7 +1343,7 @@ fn assert_matches_model(
     assert!(table.entries() <= table.shape.max_insertions);
     // The head never has more placements left than the limit less the
     // entries.
-    assert!(table.head_left <= table.shape.head_insertions().saturating_sub(model.len()));
+    assert!(table.head_left <= table.shape.max_insertions.saturating_sub(model.len()));
     // The tombstone bound holds with the uncounted deletes added, and no
     // delete ran past the threshold it had to settle at.
     assert!(table.tombstone_bound() >= tombstone_controls(table));
@@ -1349,16 +1370,14 @@ fn assert_matches_model(
         .levels
         .get(OVERFLOW_LEVEL)
         .map_or(table.shape.primary_offset, |level| level.offset);
-    if table.shape.beta < GROUP_SIZE {
-        for slot in 0..table.shape.primary_offset {
-            // SAFETY: `slot` is below the storage capacity.
-            let control = unsafe { table.storage.control_at(slot) };
-            assert_eq!(
-                control == CTRL_PADDING,
-                is_padding(table, slot),
-                "slot {slot} holds {control:#x}"
-            );
-        }
+    for slot in 0..table.shape.primary_offset {
+        // SAFETY: `slot` is below the storage capacity.
+        let control = unsafe { table.storage.control_at(slot) };
+        assert_eq!(
+            control == CTRL_PADDING,
+            is_padding(table, slot),
+            "slot {slot} holds {control:#x}"
+        );
     }
     for (key, value) in model {
         let slot = table
@@ -1442,7 +1461,7 @@ fn insert_checking_the_head_walk(
         }
     }
     // The head takes an absent key below the budget.
-    let head = (previous.is_none() && below_budget && table.head_lanes != 0)
+    let head = (previous.is_none() && below_budget && table.shape.n != 0)
         .then(|| table.first_free_in_head(probe))
         .flatten();
     if let Some(head) = &head {
@@ -1892,7 +1911,8 @@ fn assert_head_addresses_storage<K, V, S>(table: &FunnelTable<K, V, S>) {
         assert_eq!(head.ctrl, derived.ctrl, "entry {index}");
         assert_eq!(head.lead_origin, derived.lead_origin, "entry {index}");
     }
-    assert_eq!(table.head_lanes, table.shape.head_lanes());
+    assert_eq!(table.last_lanes, table.shape.last_lanes());
+    assert_eq!(table.multi_group, table.shape.bucket_groups() > 1);
 }
 
 /// Absent keys inserted between the operations that write and clear
@@ -1912,7 +1932,7 @@ fn inserts_place_like_the_placement_walk_around_every_removal() {
     }
     fn check(map: &Map, model: &BTreeMap<u64, u64>) {
         let table = map.table();
-        assert!(table.head_left <= table.shape.head_insertions() - map.len());
+        assert!(table.head_left <= table.shape.max_insertions - map.len());
         assert!(table.tombstone_bound() >= tombstone_lanes(map));
         assert_eq!(map.len(), model.len());
         for (key, value) in model {
@@ -2017,7 +2037,7 @@ fn inserts_place_like_the_placement_walk_around_every_removal() {
     assert_eq!(tombstone_lanes(&map), 0);
     assert_eq!(
         map.table().head_left,
-        map.table().shape.head_insertions() - map.len()
+        map.table().shape.max_insertions - map.len()
     );
     stream.insert(&mut map, &mut model, 20);
 
@@ -2218,8 +2238,8 @@ fn head_follows_its_storage_through_every_replacement() {
 
 /// An empty shape keeps an all-absent head, which no insert walks and which
 /// matches nothing in a first-match scan. Any other shape addresses its
-/// levels from the head; only one whose buckets fit a group places through
-/// it. An entry that is no level points at the group past the slots.
+/// levels from the head. An entry that is no level points at the group past
+/// the slots.
 #[test]
 fn only_the_empty_shape_keeps_an_absent_head() {
     let past_the_slots = |table: &FunnelTable<u64, u64, IdentityBuildHasher>,
@@ -2227,7 +2247,6 @@ fn only_the_empty_shape_keeps_an_absent_head() {
         head.buckets == 0 && table.slot_of(NonNull::new(head.ctrl).unwrap()) == table.shape.slots
     };
     let empty = FunnelShape::empty();
-    assert_eq!(empty.head_insertions(), 0);
     let table = shape_table(empty, 3);
     assert!(table.head.iter().all(HeadLevel::is_absent));
     assert!(table.head.iter().all(|head| past_the_slots(&table, head)));
@@ -2240,9 +2259,6 @@ fn only_the_empty_shape_keeps_an_absent_head() {
         (budget_shape(1 << 19, wide), wide),
     ];
     for (shape, d) in shapes {
-        let fits = shape.beta <= GROUP_SIZE;
-        let expected_head_insertions = if fits { shape.max_insertions } else { 0 };
-        assert_eq!(shape.head_insertions(), expected_head_insertions);
         let table = shape_table(shape, d);
         let recorded = table.shape.levels.len().min(OVERFLOW_LEVEL);
         for (head, level) in table.head.iter().zip(&table.shape.levels[..recorded]) {
@@ -2405,30 +2421,23 @@ fn decompose_scalar_location(shape: &FunnelShape, location: ScalarFunnelLocation
 }
 
 /// The oracle's number for storage slot `slot`. The oracle packs each
-/// level's buckets end to end. The storage lays a level out as every
-/// bucket's first group of lanes, one whole group each, leaving the lanes
-/// past a narrower bucket unused, then every bucket's remaining lanes end to
-/// end. Both lay the special regions after the ordinary levels.
+/// level's buckets end to end. The storage gives each bucket whole groups,
+/// leaving the lanes past its last slot unused. Both lay the special regions
+/// after the ordinary levels.
 fn scalar_slot_number(config: PaperConfig, slot: usize) -> usize {
     let plan = config.funnel_plan().unwrap();
     let beta = plan.beta();
-    let tail_width = beta.saturating_sub(GROUP_SIZE);
+    let stride = beta.div_ceil(GROUP_SIZE) * GROUP_SIZE;
     let mut storage_base = 0;
     let mut oracle_base = 0;
     for buckets in plan.ordinary_bucket_counts() {
-        let heads = buckets * GROUP_SIZE;
         let rel = slot - storage_base;
-        if rel < heads + buckets * tail_width {
-            let (bucket, lane) = if rel < heads {
-                (rel / GROUP_SIZE, rel % GROUP_SIZE)
-            } else {
-                let past = rel - heads;
-                (past / tail_width, GROUP_SIZE + past % tail_width)
-            };
+        if rel < buckets * stride {
+            let (bucket, lane) = (rel / stride, rel % stride);
             assert!(lane < beta, "slot {slot} is a padding lane");
             return oracle_base + bucket * beta + lane;
         }
-        storage_base += heads + buckets * tail_width;
+        storage_base += buckets * stride;
         oracle_base += buckets * beta;
     }
     slot - storage_base + oracle_base
@@ -2831,10 +2840,7 @@ fn panicking_hasher_during_resize_rolls_back_uncounted_deletes() {
     assert_eq!(map::TableBackend::epoch_snapshot(&table), before);
     assert_eq!(
         table.head_left,
-        table
-            .shape
-            .head_insertions()
-            .saturating_sub(table.entries())
+        table.shape.max_insertions.saturating_sub(table.entries())
     );
     for id in 0..INSERTED {
         assert_eq!(
@@ -2864,29 +2870,34 @@ fn panicking_hasher_during_resize_rolls_back_uncounted_deletes() {
 
 /// A keyed removal whose settling unwinds, on a hasher that panics in the
 /// filter refresh, still drops the pair it unlinked, once: the key is gone
-/// from the table and nothing is left to drop it later. On a shape whose
-/// head finds the key, and on one whose head misses it in a bucket's tail,
-/// where the walk past the head does.
+/// from the table and nothing is left to drop it later. Once for a key the
+/// head finds, and once, on a shape whose buckets span groups, for a key in
+/// a level past the head's, which the walk past the head finds.
 #[test]
 fn panicking_hasher_while_a_keyed_removal_settles_drops_the_removed_pair() {
-    let headed = (FunnelShape::from_slots(144, reserve(3)).unwrap(), 3, 12);
-    // Full, so that some bucket fills past its head group.
+    let headed = (
+        FunnelShape::from_slots(144, reserve(3)).unwrap(),
+        3,
+        12,
+        true,
+    );
+    // Full, so that some key lands past the head's levels.
     let wide = {
         let (wide, _) = smallest_wide_shape();
         let shape = budget_shape(13, wide);
         let live = shape.max_insertions as u64 - 1;
-        (shape, wide, live)
+        (shape, wide, live, false)
     };
     assert!(headed.0.beta <= GROUP_SIZE);
     assert!(wide.0.beta > GROUP_SIZE);
-    // The shape with bucket tails has to be filled and then cycled once per
-    // insertion it allows, which the interpreter cannot finish.
+    // The full shape has to be cycled once per insertion it allows, which
+    // the interpreter cannot finish.
     let shapes = if cfg!(miri) {
         vec![headed]
     } else {
         vec![headed, wide]
     };
-    for (shape, d, live) in shapes {
+    for (shape, d, live, fits) in shapes {
         let armed = Arc::new(AtomicBool::new(false));
         let drops = Arc::new(AtomicUsize::new(0));
         let mut table = shape_table::<PanicHashKey, CountDrop>(shape, d);
@@ -2900,9 +2911,7 @@ fn panicking_hasher_while_a_keyed_removal_settles_drops_the_removed_pair() {
             let value = CountDrop(value_drops.clone());
             assert!(map::TableBackend::insert(&mut table, key_of(id), value, id).is_none());
         }
-        // The head finds the cycled key exactly on the shape without bucket
-        // tails; on the other, the key sits in a tail.
-        let fits = table.shape.beta <= GROUP_SIZE;
+        // Whether the head finds the cycled key.
         let in_head = |table: &FunnelTable<PanicHashKey, CountDrop, IdentityBuildHasher>,
                        id: u64| {
             let levels = table.membership_gate(id).recorded().unwrap();
@@ -3052,22 +3061,33 @@ fn scalar_clean_scan(
     (BucketScanResult::Full, compared)
 }
 
-/// Holds both vector bucket scans to their scalar order over
-/// `controls[start..start + width]`, with `hit` the lane of the key.
+/// Holds both vector bucket scans to their scalar order over the bucket
+/// `width` lanes wide whose groups start at group `first` of `controls`,
+/// with `hit` the lane of the key. The caller writes [`CTRL_PADDING`] to the
+/// bucket's padding lanes.
 fn assert_bucket_scans_match_scalar(
     controls: &[u8],
-    start: usize,
+    first: usize,
     width: usize,
     fingerprint: u8,
     hit: Option<usize>,
     label: &str,
 ) {
+    let start = first * GROUP_SIZE;
+    let groups = width.div_ceil(GROUP_SIZE);
+    assert!(controls.len() >= start + groups * GROUP_SIZE, "{label}");
+    assert!(
+        controls[start + width..start + groups * GROUP_SIZE]
+            .iter()
+            .all(|&control| control == CTRL_PADDING),
+        "{label}"
+    );
     let (expected, expected_compared) = scalar_clean_scan(controls, start, width, fingerprint, hit);
     let mut compared = Vec::new();
-    // SAFETY: the caller's `controls` pads `GROUP_SIZE - 1` bytes past the
-    // bucket; the closure touches no slot data.
+    // SAFETY: the bucket's groups lie inside `controls`, as asserted above;
+    // the closure touches no slot data.
     let actual = unsafe {
-        bucket::scan_clean_funnel_bucket(controls.as_ptr(), start, width, fingerprint, |slot| {
+        bucket::scan_clean_funnel_bucket(controls.as_ptr(), start, groups, fingerprint, |slot| {
             compared.push(slot);
             (Some(slot) == hit).then_some(slot)
         })
@@ -3079,18 +3099,10 @@ fn assert_bucket_scans_match_scalar(
         .iter()
         .position(|&control| control::is_free(control))
         .map(|lane| start + lane);
-    // The run as one bucket: its head group, then the rest as its tail. A
-    // bucket without a tail has none to read, so its tail offset is unused.
-    let tail = if width > GROUP_SIZE {
-        start + GROUP_SIZE
-    } else {
-        start
-    };
+    let last = bucket::low_lanes(width - (groups - 1) * GROUP_SIZE);
     assert_eq!(
         // SAFETY: as above.
-        unsafe {
-            bucket::first_free_in_bucket(controls.as_ptr(), start, tail, BucketLanes::of(width))
-        },
+        unsafe { bucket::first_free_in_bucket(controls.as_ptr(), start, groups, last) },
         first_free,
         "{label}"
     );
@@ -3106,9 +3118,10 @@ fn vector_bucket_scans_match_scalar_order_for_every_default_pattern() {
     let states = [CTRL_EMPTY, CTRL_TOMBSTONE, OTHER, FP];
 
     for encoded in 0..PATTERN_COUNT {
-        // Lanes past the bucket hold what a scan must not report.
-        for padding in [FP, CTRL_EMPTY, CTRL_TOMBSTONE] {
-            let mut controls = [padding; WIDTH + GROUP_SIZE - 1];
+        // The group past the bucket holds what a scan must not report.
+        for past in [FP, CTRL_EMPTY, CTRL_TOMBSTONE] {
+            let mut controls = [past; 2 * GROUP_SIZE];
+            controls[WIDTH..GROUP_SIZE].fill(CTRL_PADDING);
             let mut value = encoded;
             for control in &mut controls[..WIDTH] {
                 *control = states[value & 3];
@@ -3121,7 +3134,7 @@ fn vector_bucket_scans_match_scalar_order_for_every_default_pattern() {
                     WIDTH,
                     FP,
                     (hit_lane < WIDTH).then_some(hit_lane),
-                    &format!("pattern={encoded} padding={padding:#x} hit={hit_lane}"),
+                    &format!("pattern={encoded} past={past:#x} hit={hit_lane}"),
                 );
             }
         }
@@ -3133,41 +3146,50 @@ fn vector_bucket_scans_preserve_order_across_group_boundaries_and_padding() {
     const FP: u8 = control::control_fingerprint_low(7);
     const OTHER: u8 = control::control_fingerprint_low(1);
 
-    let start = 3;
-    for width in [10, 15, 16, 18, 32, 34] {
-        let mut controls = vec![OTHER; start + width + GROUP_SIZE - 1];
+    // A bucket from its level's second group, so a group of another bucket
+    // lies on each side.
+    let first = 1;
+    let start = first * GROUP_SIZE;
+    for width in [10_usize, 15, 16, 18, 32, 34] {
+        let end = start + width.div_ceil(GROUP_SIZE) * GROUP_SIZE;
         let logical_end = start + width;
-        for (index, control) in controls[logical_end..].iter_mut().enumerate() {
-            *control = if index.is_multiple_of(2) {
-                FP
-            } else {
-                CTRL_EMPTY
-            };
-        }
+        let mut controls = vec![OTHER; end + GROUP_SIZE];
+        let reset_outside = |controls: &mut Vec<u8>| {
+            controls[..start].fill(FP);
+            controls[logical_end..end].fill(CTRL_PADDING);
+            for (index, control) in controls[end..].iter_mut().enumerate() {
+                *control = if index.is_multiple_of(2) {
+                    FP
+                } else {
+                    CTRL_EMPTY
+                };
+            }
+        };
+        reset_outside(&mut controls);
         // Nothing free in the bucket: the scans end on its last lane.
         let collision = start + (GROUP_SIZE - 1).min(width - 2);
         let hit = start + GROUP_SIZE.min(width - 2);
         controls[collision] = FP;
         controls[hit] = FP;
         let label = format!("full width={width}");
-        assert_bucket_scans_match_scalar(&controls, start, width, FP, Some(hit), &label);
-        assert_bucket_scans_match_scalar(&controls, start, width, FP, None, &label);
+        assert_bucket_scans_match_scalar(&controls, first, width, FP, Some(hit), &label);
+        assert_bucket_scans_match_scalar(&controls, first, width, FP, None, &label);
 
         // A tombstone before the key, and an EMPTY in the last lane.
         controls[start + width / 4] = CTRL_TOMBSTONE;
         controls[logical_end - 1] = CTRL_EMPTY;
         let label = format!("tombstone width={width}");
-        assert_bucket_scans_match_scalar(&controls, start, width, FP, Some(hit), &label);
-        assert_bucket_scans_match_scalar(&controls, start, width, FP, None, &label);
+        assert_bucket_scans_match_scalar(&controls, first, width, FP, Some(hit), &label);
+        assert_bucket_scans_match_scalar(&controls, first, width, FP, None, &label);
 
         // An EMPTY ahead of the key ends the scan before it.
         controls.fill(OTHER);
+        reset_outside(&mut controls);
         controls[start + width / 2] = CTRL_EMPTY;
         controls[logical_end - 1] = FP;
-        controls[logical_end..].fill(FP);
         assert_bucket_scans_match_scalar(
             &controls,
-            start,
+            first,
             width,
             FP,
             Some(logical_end - 1),
@@ -3255,8 +3277,7 @@ fn first_match_lookup_agrees_with_the_ordered_walk_whenever_it_answers() {
                 let slot = table.find(&key, key).unwrap();
                 map::TableBackend::remove(&mut table, slot);
             }
-            let wide = table.shape.beta > GROUP_SIZE;
-            let (mut answered, mut handed_off) = (0_usize, 0_usize);
+            let (mut answered, mut answered_misses) = (0_usize, 0_usize);
             for index in 0..2 * inserted {
                 let key = key_of(index);
                 let gate = table.membership_gate(key);
@@ -3293,18 +3314,12 @@ fn first_match_lookup_agrees_with_the_ordered_walk_whenever_it_answers() {
                 }
                 if scan.map_or_else(|last| table.unmatched_is_absent(last), |_| true) {
                     assert_eq!(found, walk, "n {n} d {d} index {index}");
-                    // A miss in a head group never settles a bucket with a
-                    // tail.
-                    assert!(found.is_some() || !wide, "n {n} d {d} index {index}");
                     answered += 1;
-                } else {
-                    handed_off += 1;
+                    answered_misses += usize::from(found.is_none());
                 }
             }
             assert_ne!(answered, 0, "n {n} d {d}");
-            if wide {
-                assert_ne!(handed_off, 0, "n {n} d {d}");
-            }
+            assert_ne!(answered_misses, 0, "n {n} d {d}");
         }
     }
 }
@@ -3313,7 +3328,7 @@ fn first_match_lookup_agrees_with_the_ordered_walk_whenever_it_answers() {
 /// membership bits. It ends on the head entry of the bin's lowest set bit; a
 /// key it finds is where the ordered walk finds it, and bits added to a
 /// key's own unit do not hide the key. On a shape whose buckets fit a group
-/// and on one whose buckets have tails.
+/// and on one whose buckets span groups.
 #[test]
 fn first_match_walks_any_half_word_to_the_entry_of_its_lowest_bit() {
     const HALVES: [u32; 8] = [
@@ -3369,10 +3384,54 @@ fn first_match_walks_any_half_word_to_the_entry_of_its_lowest_bit() {
     }
 }
 
+/// A unit whose bin records the overflow bit ends the first-match walk on
+/// an absent head entry, which scans a bucket from the end of the slots. In
+/// a shape whose buckets span several groups, that whole bucket is control
+/// padding, and a lookup through such a unit finds no key it was not given.
+#[test]
+fn overflow_bit_scans_a_bucket_of_padding_past_the_slots() {
+    const INSERTED: u64 = 8;
+    let d = (3..=16)
+        .find(|&d| budget_shape(1, d).bucket_groups() > 1)
+        .unwrap();
+    let mut table = shape_table::<u64, u64>(budget_shape(8, d), d);
+    assert!(table.shape.max_insertions as u64 >= INSERTED);
+    assert!(table.shape.bucket_groups() > 1);
+    // SAFETY: the arena pads a whole bucket of control bytes past the slots.
+    let tail = unsafe {
+        core::slice::from_raw_parts(
+            table.storage.ctrl_ptr().add(table.shape.slots),
+            table.shape.bucket_stride(),
+        )
+    };
+    assert!(tail.iter().all(|&control| control == CTRL_PADDING));
+    for key in 0..INSERTED {
+        assert_eq!(map::TableBackend::insert(&mut table, key, key, key), None);
+    }
+    let overflow_only =
+        WideLevelBin::of_recording_unit(filter::unit_of(1, OVERFLOW_LEVEL_BIT), 1).unwrap();
+    for key in 0..8 * INSERTED {
+        let membership = table.membership_slot(key);
+        table.record_membership(membership, OVERFLOW_LEVEL_BIT);
+        let probe = table.prf.prepare(key);
+        assert!(
+            table
+                .first_match(&key, probe, overflow_only)
+                .is_err_and(HeadLevel::is_absent),
+            "key {key}"
+        );
+        // SAFETY: `find` returns only occupied in-bounds slots.
+        let found = table
+            .find(&key, key)
+            .map(|slot| unsafe { table.storage.get_ref(slot) }.key);
+        assert_eq!(found, (key < INSERTED).then_some(key), "key {key}");
+    }
+}
+
 /// Removal by key takes each entry a model map holds and nothing else,
 /// whichever lookup path finds it: the first-match scan, the walk past the
-/// head that a key in a bucket's tail is handed to, and both again over the
-/// tombstones earlier removals left.
+/// head that a key in a level past the head's is handed to, and both again
+/// over the tombstones earlier removals left.
 #[test]
 #[cfg_attr(miri, ignore = "fills tens of thousands of slots")]
 fn removal_by_key_agrees_with_a_model_on_every_lookup_path() {
@@ -3440,15 +3499,17 @@ fn removal_by_key_agrees_with_a_model_on_every_lookup_path() {
 
 /// Checks that a lookup and an entry search of each of `keys` find the slot
 /// the ordered walk ends on. Returns how many of the keys sit in the special
-/// arrays and how many in a bucket's tail.
+/// arrays and how many in a bucket's groups past its first.
 fn assert_keyed_lookups_answer_as_the_walk(
     table: &DifferentialTable,
     keys: impl Iterator<Item = HashedKey>,
 ) -> (usize, usize) {
-    let heads_end = |level: &LevelShape| level.offset + level.buckets * GROUP_SIZE;
-    let level_end =
-        |level: &LevelShape| level.offset + level.buckets * table.shape.beta.max(GROUP_SIZE);
-    let (mut special, mut tail) = (0_usize, 0_usize);
+    let stride = table.shape.bucket_stride();
+    let past_first_group = |level: &LevelShape, slot: usize| {
+        (level.offset..level.offset + level.buckets * stride).contains(&slot)
+            && (slot - level.offset) % stride >= GROUP_SIZE
+    };
+    let (mut special, mut later_groups) = (0_usize, 0_usize);
     for key in keys {
         let walk = ordered_walk(table, &key, key.hash).hit();
         let levels = table.membership_gate(key.hash).levels();
@@ -3467,19 +3528,19 @@ fn assert_keyed_lookups_answer_as_the_walk(
         assert_eq!(table.find_for_entry(&key, key.hash).ok(), walk, "{key:?}");
         let Some(slot) = walk else { continue };
         special += usize::from(slot >= table.shape.primary_offset);
-        tail += usize::from(
+        later_groups += usize::from(
             table
                 .shape
                 .levels
                 .iter()
-                .any(|level| (heads_end(level)..level_end(level)).contains(&slot)),
+                .any(|level| past_first_group(level, slot)),
         );
     }
-    (special, tail)
+    (special, later_groups)
 }
 
 /// Every keyed answer is the ordered walk's, for buckets that fit a group
-/// and for buckets with tails: a lookup, an entry search and a removal find
+/// and for buckets that span groups: a lookup, an entry search and a removal find
 /// the slot the walk ends on, an insert of a present key replaces the value
 /// there, and one of an absent key places where the walk ends. The table is
 /// full, with a cluster of keys sharing one hash spilling into the special
@@ -3506,9 +3567,9 @@ fn keyed_operations_answer_as_the_ordered_walk_for_every_bucket_width() {
             let key = key_of(id);
             assert_eq!(table.insert(key, id, key.hash), None, "d {d} id {id}");
         }
-        let (special, tail) = check_lookups(&table, 2 * budget);
+        let (special, later_groups) = check_lookups(&table, 2 * budget);
         assert_ne!(special, 0, "d {d}");
-        assert_eq!(tail != 0, table.shape.beta > GROUP_SIZE, "d {d}");
+        assert_eq!(later_groups != 0, table.shape.beta > GROUP_SIZE, "d {d}");
         // Present keys: an insert replaces the value in place.
         for id in (0..budget).step_by(5) {
             let key = key_of(id);

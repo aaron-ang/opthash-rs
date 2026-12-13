@@ -4,15 +4,13 @@ use core::hash::{BuildHasher, Hash};
 
 use allocator_api2::alloc::Allocator;
 
-use super::bucket::BucketLanes;
 use super::filter::OVERFLOW_LEVEL_BIT;
-use super::shape::FunnelShape;
 use super::{FunnelTable, bucket, filter};
 use crate::exact::probe::{self, PreparedFastFunnelProbe};
 use crate::map::TableBackend;
 use crate::raw::arena::ArenaSlots;
 use crate::raw::config::GROUP_SIZE;
-use crate::raw::control;
+use crate::raw::{control, hint};
 
 /// A free slot and the level-bin bit an entry placed there records. The
 /// placement walk knows the level it stopped at; carrying the bit spares the
@@ -56,9 +54,37 @@ where
         if self.shape.n == 0 {
             return None;
         }
+        if self.multi_group {
+            // Laid out after the single-group walk.
+            hint::cold_path();
+            return self.search_vacancy_multi_group(probe);
+        }
+        self.search_vacancy_in::<false>(probe)
+    }
+
+    /// [`Self::search_vacancy`] in a shape whose buckets span more than one
+    /// group. Out of line, so the single-group walk keeps one copy of the
+    /// walk.
+    #[inline(never)]
+    fn search_vacancy_multi_group(&self, probe: PreparedFastFunnelProbe) -> Option<Vacancy> {
+        self.search_vacancy_in::<true>(probe)
+    }
+
+    /// The walk of [`Self::search_vacancy`] in a shape with slots, over
+    /// buckets of more than one group if `MULTI_GROUP` and of one otherwise.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn search_vacancy_in<const MULTI_GROUP: bool>(
+        &self,
+        probe: PreparedFastFunnelProbe,
+    ) -> Option<Vacancy> {
         let shape = &self.shape;
         let ctrl_ptr = self.storage.ctrl_ptr();
-        let lanes = BucketLanes::of(shape.beta);
+        let groups = if MULTI_GROUP {
+            shape.bucket_groups()
+        } else {
+            1
+        };
         // Each level's word is the level before's times the step, which
         // is what its multiplier makes of the key's folded word.
         let level_step = self.prf.level_step();
@@ -66,16 +92,10 @@ where
         for (index, level) in shape.levels.iter().enumerate() {
             let bucket = probe::reduce_word(word, level.buckets);
             word = word.wrapping_mul(level_step);
-            // SAFETY: a head group and every group of a tail start before
-            // `slots`, and the control array pads a group past `slots`.
-            let free = unsafe {
-                bucket::first_free_in_bucket(
-                    ctrl_ptr,
-                    FunnelShape::head_start(level, bucket),
-                    shape.tail_start(level, bucket),
-                    lanes,
-                )
-            };
+            let start = level.offset + bucket * groups * GROUP_SIZE;
+            // SAFETY: a bucket's groups end at or before `slots`.
+            let free =
+                unsafe { bucket::first_free_in_bucket(ctrl_ptr, start, groups, self.last_lanes) };
             if let Some(slot) = free {
                 return Some(Vacancy {
                     slot,
@@ -117,13 +137,8 @@ where
             return false;
         }
         for level in &shape.levels {
-            let bucket = level.bucket_of(probe);
-            let head = FunnelShape::head_start(level, bucket);
-            let tail = shape.tail_start(level, bucket);
-            if (head..head + shape.head_width())
-                .chain(tail..tail + shape.tail_width())
-                .any(&mut visit)
-            {
+            let start = shape.bucket_start(level, level.bucket_of(probe));
+            if (start..start + shape.beta).any(&mut visit) {
                 return true;
             }
         }
@@ -171,8 +186,10 @@ where
     #[inline(never)]
     pub(super) fn vacancy_outside_walk(&self) -> Vacancy {
         let shape = &self.shape;
-        // A padding lane is never placed in.
-        let padding = |slot: usize| slot < shape.primary_offset && slot % GROUP_SIZE >= shape.beta;
+        // A padding lane is never placed in. Every level starts at a whole
+        // bucket, so a slot's lane in its bucket is its remainder.
+        let stride = shape.bucket_stride();
+        let padding = |slot: usize| slot < shape.primary_offset && slot % stride >= shape.beta;
         let slot = (0..shape.slots)
             .find(|&slot| {
                 // SAFETY: `slot` is below the storage capacity.

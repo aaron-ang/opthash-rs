@@ -9,12 +9,12 @@ use allocator_api2::alloc::Allocator;
 use super::filter::{FilterUnit, MembershipSlot, OVERFLOW_LEVEL};
 use super::shape::FunnelShape;
 use super::storage::FlatStorage;
-use super::{FunnelTable, filter};
+use super::{FunnelTable, bucket, filter};
 use crate::exact::probe::{self, PreparedFastFunnelProbe};
 use crate::raw::arena::{ArenaSlots, SlotEntry};
-use crate::raw::bitmask::{BITMASK_STRIDE, LEAD_ORIGIN};
+use crate::raw::bitmask::LEAD_ORIGIN;
 use crate::raw::config::GROUP_SIZE;
-use crate::raw::simd;
+use crate::raw::{hint, simd};
 
 /// Entries of [`FunnelTable::head`]: one for each count of leading zeros a
 /// [`WideLevelBin`](super::filter::WideLevelBin) can have. Its bin is never
@@ -35,7 +35,7 @@ pub(super) struct HeadLevel<T> {
     pub(super) multiplier: u64,
     pub(super) buckets: usize,
     pub(super) ctrl: *mut u8,
-    /// The entry of lane [`LEAD_ORIGIN`] of the level's first bucket. The
+    /// The entry of lane [`LEAD_ORIGIN`] of the level's first group. The
     /// lookup counts a match from a group's lane [`LEAD_ORIGIN`], and from
     /// here that count alone is the entry's offset.
     pub(super) lead_origin: *mut MaybeUninit<T>,
@@ -57,32 +57,31 @@ impl<T> HeadLevel<T> {
         self.multiplier == 0
     }
 
-    /// Bucket `bucket`'s control group. Addressed in groups so the bucket
-    /// index scales in the load that reads it.
+    /// Control group `group` of the level. Addressed in groups so the
+    /// group index scales in the load that reads it.
     ///
     /// # Safety
     ///
-    /// `bucket` is below the level's bucket count, or zero for an entry
-    /// that is no level.
+    /// `group` is a group of one of the level's buckets, or zero for an
+    /// entry that is no level.
     #[inline]
-    pub(super) unsafe fn group(&self, bucket: usize) -> *mut [u8; GROUP_SIZE] {
-        // SAFETY: the caller keeps the bucket inside the level.
-        unsafe { self.ctrl.cast::<[u8; GROUP_SIZE]>().add(bucket) }
+    pub(super) unsafe fn group(&self, group: usize) -> *mut [u8; GROUP_SIZE] {
+        // SAFETY: the caller keeps the group inside the level.
+        unsafe { self.ctrl.cast::<[u8; GROUP_SIZE]>().add(group) }
     }
 
-    /// The entry of bucket `bucket`'s lane [`LEAD_ORIGIN`].
+    /// The entry of lane [`LEAD_ORIGIN`] of group `group` of the level.
     ///
     /// # Safety
     ///
-    /// `bucket` is below the level's bucket count, or zero for an entry
-    /// that is no level.
+    /// As for [`Self::group`].
     #[inline]
-    pub(super) unsafe fn lead_origin_entry(&self, bucket: usize) -> *mut MaybeUninit<T> {
-        // SAFETY: the caller keeps the bucket inside the level.
+    pub(super) unsafe fn lead_origin_entry(&self, group: usize) -> *mut MaybeUninit<T> {
+        // SAFETY: the caller keeps the group inside the level.
         unsafe {
             self.lead_origin
                 .cast::<[MaybeUninit<T>; GROUP_SIZE]>()
-                .add(bucket)
+                .add(group)
                 .cast()
         }
     }
@@ -110,19 +109,21 @@ impl<T> Clone for HeadLevel<T> {
 impl<T> Copy for HeadLevel<T> {}
 
 /// Writes `head` as the head of a table with `shape` over `storage`: an
-/// entry for each level that owns a level-bin bit, addressing the head
-/// groups of its buckets, then an absent one for the overflow bit. A shape
-/// without slots has no level, so all its level entries are absent. Every entry that is no level draws bucket
-/// zero at the group of [`CTRL_PADDING`](super::bucket::CTRL_PADDING) that ends the control array: a scan
-/// of it finds no entry and no EMPTY lane, so its data address is never read
-/// through.
+/// entry for each level that owns a level-bin bit, addressing the groups of
+/// its buckets, then an absent one for the overflow bit. A shape
+/// without slots has no level, so all its level entries are absent. Every
+/// entry that is no level draws bucket zero at the
+/// [`CTRL_PADDING`](super::bucket::CTRL_PADDING) that ends the control array,
+/// which spans a whole bucket ([`FunnelShape::ctrl_tail`]): a scan of any of
+/// its groups finds no entry and no EMPTY lane, so its data address is never
+/// read through.
 pub(super) fn write_head_levels<T>(
     head: &mut [HeadLevel<T>; HEAD_ENTRIES],
     shape: &FunnelShape,
     storage: &FlatStorage<T>,
 ) {
-    // In bounds for a shape with slots: the control array holds a group
-    // past them. A shape without slots is never scanned.
+    // In bounds for a shape with slots: the control array holds a bucket of
+    // padding past them. A shape without slots is never scanned.
     head.fill(HeadLevel {
         multiplier: 0,
         buckets: 0,
@@ -140,8 +141,7 @@ pub(super) fn write_head_levels<T>(
                 // In bounds: the storage holds `shape.slots` slots, and a
                 // level starts below that count.
                 ctrl: storage.ctrl_ptr().wrapping_add(level.offset),
-                // In bounds as well: a level starts with a whole group for
-                // each of its buckets.
+                // In bounds as well: a level starts with a whole group.
                 lead_origin: storage.data_ptr().wrapping_add(level.offset + LEAD_ORIGIN),
             };
         }
@@ -172,9 +172,11 @@ where
         &self,
         probe: PreparedFastFunnelProbe,
     ) -> Option<HeadVacancy<SlotEntry<K, V>>> {
+        let groups = self.shape.bucket_groups();
         let mut word = probe.chain_word(self.prf.level_step());
         (0..OVERFLOW_LEVEL).find_map(|index| {
-            let vacancy = self.first_free_in_head_level(word, index);
+            let vacancy =
+                self.first_free_in_head_level::<true>(word, index, groups, self.last_lanes);
             word = word.wrapping_mul(self.prf.level_step());
             vacancy
         })
@@ -184,12 +186,16 @@ where
     /// head entry `index`, if it has one. `word` is the key's
     /// random word in that level, which the caller steps from the level
     /// before by [`FunnelPrf::level_step`](crate::exact::probe::FunnelPrf::level_step).
+    /// `MULTI_GROUP` walks a bucket of `groups` groups, and its absence one
+    /// of a single group; `last` is [`Self::last_lanes`].
     #[allow(clippy::inline_always)]
     #[inline(always)]
-    fn first_free_in_head_level(
+    fn first_free_in_head_level<const MULTI_GROUP: bool>(
         &self,
         word: u64,
         index: usize,
+        groups: usize,
+        last: u64,
     ) -> Option<HeadVacancy<SlotEntry<K, V>>> {
         let level = &self.head[index];
         let bucket = probe::reduce_word(word, level.buckets);
@@ -197,17 +203,25 @@ where
         // `FunnelShape::try_from_slots` builds no shape with fewer levels
         // than the walk.
         debug_assert!(index < self.shape.levels.len());
-        // SAFETY: a head group ends at or before `slots`.
-        let empty =
-            unsafe { simd::free_lanes_group(level.group(bucket).cast(), self.head_lanes) }.0;
-        (empty != 0).then(|| {
-            let lane = (empty.trailing_zeros() / BITMASK_STRIDE) as usize;
+        debug_assert_eq!(groups, self.shape.bucket_groups());
+        debug_assert_eq!(last, self.last_lanes);
+        let (group, free) = if MULTI_GROUP {
+            // SAFETY: a bucket's groups end at or before `slots`.
+            unsafe {
+                bucket::first_free_group(level.ctrl, bucket * groups * GROUP_SIZE, groups, last)
+            }
+        } else {
+            // SAFETY: as above.
+            let free = unsafe { simd::free_lanes_group(level.group(bucket).cast(), last) };
+            (bucket * GROUP_SIZE, free.0)
+        };
+        (free != 0).then(|| {
             // One slot index for both addresses.
-            let slot = bucket * GROUP_SIZE + lane;
+            let slot = bucket::lowest_slot(group, free);
             HeadVacancy {
                 // SAFETY: a free lane of the bucket is a slot of the level.
                 // Addressed from the level, not from the group just read,
-                // which leaves that read its scaled bucket index.
+                // which leaves that read its scaled group index.
                 lane: unsafe { level.ctrl.add(slot) },
                 // SAFETY: as above.
                 entry: unsafe { level.entry(slot) },
@@ -220,12 +234,7 @@ where
     /// free lane of the head walk, EMPTY or a tombstone, and records the
     /// key in the filter, returning the lane it took. `None` when the head
     /// has no placement left or no vacancy for the key, which then stays
-    /// where it is. Calls nothing.
-    ///
-    /// The placement is written out once per level, after that level's
-    /// scan: each copy then records its own level bit as a constant. The
-    /// pair comes by reference so that those copies keep none of their own
-    /// on the stack.
+    /// where it is. In a shape of one group a bucket, calls nothing.
     ///
     /// # Safety
     ///
@@ -243,15 +252,116 @@ where
         unit: FilterUnit,
         probe: PreparedFastFunnelProbe,
     ) -> Option<NonNull<u8>> {
+        // SAFETY: the caller's contract.
+        unsafe { self.place_through_head_as(key, value, membership, unit, probe, self.multi_group) }
+    }
+
+    /// [`Self::place_through_head`] in a shape that is `multi_group` or not.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::place_through_head`], and `multi_group` is the
+    /// table's.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(super) unsafe fn place_through_head_as(
+        &mut self,
+        key: &K,
+        value: &V,
+        membership: MembershipSlot,
+        unit: FilterUnit,
+        probe: PreparedFastFunnelProbe,
+        multi_group: bool,
+    ) -> Option<NonNull<u8>> {
+        debug_assert_eq!(multi_group, self.multi_group);
         // No more placements than the limit less the entries, and none on
         // the far side of the limit.
-        debug_assert!(
-            self.head_left <= self.shape.head_insertions().saturating_sub(self.entries())
-        );
-        let head_left = self.head_left;
+        debug_assert!(self.head_left <= self.shape.max_insertions.saturating_sub(self.entries()));
+        // Read with the count, which it sits next to.
+        let (last, head_left) = (self.last_lanes, self.head_left);
         if head_left == 0 {
             return None;
         }
+        #[cfg(test)]
+        if super::tests::head_closed() {
+            return None;
+        }
+        if multi_group {
+            // Laid out after the single-group walk.
+            hint::cold_path();
+            // SAFETY: the caller's contract.
+            return unsafe {
+                self.place_through_multi_group_head(key, value, membership, unit, probe, head_left)
+            };
+        }
+        // SAFETY: the caller's contract, and `head_left` is the table's.
+        unsafe {
+            self.place_through_head_in::<false>(
+                key, value, membership, unit, probe, head_left, 1, last,
+            )
+        }
+    }
+
+    /// [`Self::place_through_head`] in a shape whose buckets span more than
+    /// one group. Out of line, so the single-group walk keeps one copy of
+    /// the head walk.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::place_through_head`], and `head_left` is the table's
+    /// and not zero.
+    #[inline(never)]
+    unsafe fn place_through_multi_group_head(
+        &mut self,
+        key: &K,
+        value: &V,
+        membership: MembershipSlot,
+        unit: FilterUnit,
+        probe: PreparedFastFunnelProbe,
+        head_left: usize,
+    ) -> Option<NonNull<u8>> {
+        let groups = self.shape.bucket_groups();
+        // SAFETY: the caller's contract.
+        unsafe {
+            self.place_through_head_in::<true>(
+                key,
+                value,
+                membership,
+                unit,
+                probe,
+                head_left,
+                groups,
+                self.last_lanes,
+            )
+        }
+    }
+
+    /// The walk of [`Self::place_through_head`] over buckets of `groups`
+    /// groups, `MULTI_GROUP` unless that is one, with `last` the table's
+    /// [`Self::last_lanes`].
+    ///
+    /// The placement is written out once per level, after that level's
+    /// scan: each copy then records its own level bit as a constant. The
+    /// pair comes by reference so that those copies keep none of their own
+    /// on the stack.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::place_through_head`], and `head_left` is the table's
+    /// and not zero.
+    #[allow(clippy::inline_always, clippy::too_many_arguments)]
+    #[inline(always)]
+    unsafe fn place_through_head_in<const MULTI_GROUP: bool>(
+        &mut self,
+        key: &K,
+        value: &V,
+        membership: MembershipSlot,
+        unit: FilterUnit,
+        probe: PreparedFastFunnelProbe,
+        head_left: usize,
+        groups: usize,
+        last: u64,
+    ) -> Option<NonNull<u8>> {
         // SAFETY: head placements are left only in a table with slots, so
         // its filter has units and `membership.index` is below their count.
         let recorded = unsafe { self.membership_ptr().add(membership.index) };
@@ -266,7 +376,9 @@ where
                     if $index != 0 {
                         word = word.wrapping_mul(level_step);
                     }
-                    if let Some(vacancy) = self.first_free_in_head_level(word, $index) {
+                    if let Some(vacancy) =
+                        self.first_free_in_head_level::<MULTI_GROUP>(word, $index, groups, last)
+                    {
                         let entry = vacancy.entry.cast::<SlotEntry<K, V>>();
                         // SAFETY: the vacancy is a free lane read just
                         // above, so its entry is writable and holds
@@ -342,15 +454,10 @@ where
     #[inline]
     pub(super) fn reopen_head(&mut self) {
         debug_assert_eq!(self.head_left, 0);
-        // A shape the head does not place in has no lanes, and no
-        // placements either.
-        if self.head_lanes == 0 {
-            return;
-        }
         // The entries are the base less the uncounted deletes.
         let room = (self.shape.max_insertions + self.uncounted_deletes())
             .saturating_sub(self.entries_base);
-        debug_assert_eq!(room, self.shape.head_insertions() - self.entries());
+        debug_assert_eq!(room, self.shape.max_insertions - self.entries());
         self.entries_base += room;
         self.head_left = room;
     }
