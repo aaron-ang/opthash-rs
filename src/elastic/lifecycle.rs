@@ -1,7 +1,6 @@
 //! Construction, resize, batch entry, and the reset after a clear.
 
 use core::hash::{BuildHasher, Hash};
-use core::ptr;
 
 use allocator_api2::alloc::Allocator;
 
@@ -39,7 +38,7 @@ where
         ))
     }
 
-    /// The table that holds `generation`, with the settled gate closed.
+    /// The table that holds `generation`.
     pub(super) fn from_generation(
         generation: ElasticGeneration<K, V>,
         reserve_fraction: ReserveFraction,
@@ -49,23 +48,18 @@ where
     ) -> Self {
         Self {
             arena: generation.arena,
-            settled_level: ptr::null_mut(),
             fold_multiplier: probe::ELASTIC_FOLD_MULTIPLIER,
             probe_schedule: generation.probe_schedule,
-            settled_fallback: ptr::null_mut(),
             membership: generation.membership,
             metadata_scale: generation.metadata_scale,
             metadata_words: generation.metadata_words,
-            placed: generation.placed,
+            len: generation.len,
             scheduler: generation.scheduler,
             levels: generation.levels,
             total_slots: generation.total_slots,
             max_insertions: generation.max_insertions,
             epoch,
             reserve_fraction,
-            probe_high_water: generation.probe_high_water,
-            scheduled_levels: generation.scheduled_levels,
-            uncounted: generation.uncounted,
             hash_builder,
             alloc,
         }
@@ -74,12 +68,10 @@ where
     /// Resets placement, lookup, and filter state once every level is empty.
     pub(super) fn reset_after_clear(&mut self) {
         self.scheduler.reset();
-        self.probe_high_water = super::empty_high_water(self.scheduler.settled_limit);
-        self.scheduled_levels = 0;
         for level in &mut self.levels {
             level.scheduled_probes = 0;
         }
-        self.probe_schedule.rewind(0);
+        self.probe_schedule.rebuild(&self.levels);
         self.clear_membership();
     }
 
@@ -118,19 +110,16 @@ where
 
     /// Moves every entry into fresh levels for `geometry`. Each key is hashed
     /// in place before its entry is copied, and the old levels are freed only
-    /// after the last copy, so `Err` or a panicking hasher leaves the table
-    /// intact.
+    /// after the last copy and the schedule's routes are allocated, so `Err`
+    /// or a panicking hasher leaves the table intact.
     pub(super) fn try_resize_to(
         &mut self,
         geometry: &ElasticGeometry,
         transition: EpochTransition,
     ) -> Result<(), TryReserveError> {
         let generation = ElasticGeneration::try_for(geometry, self.reserve_fraction, &self.alloc)?;
-        let used_exceptional_placement = rebuild::rebuild(self, generation);
-        self.epoch.start_epoch(
-            transition,
-            transition == EpochTransition::PlacementRecovery || used_exceptional_placement,
-        );
+        rebuild::rebuild(self, generation)?;
+        self.epoch.start(transition);
         Ok(())
     }
 

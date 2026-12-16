@@ -5,7 +5,7 @@ use core::mem::{self, MaybeUninit};
 use alloc::vec::Vec;
 use allocator_api2::alloc::{Allocator, Layout};
 
-use super::level::{self, GENERAL_REDUCTION, Level, LevelCounters, LevelSlice, MAX_LEVELS};
+use super::level::{self, Level, LevelCounters, LevelSlice, MAX_LEVELS};
 use super::metadata::{FILTER_SLOTS_PER_WORD, NO_LEVELS_OCCUPIED, SUMMARY_BINS, TailWord};
 use crate::ReserveFraction;
 use crate::capacity;
@@ -111,6 +111,12 @@ impl ElasticGeometry {
     }
 
     /// `None` when `total_slots` exceeds `MAX_ELASTIC_SLOTS`.
+    ///
+    /// # Panics
+    ///
+    /// When `total_slots` is neither zero nor a power of two of at least
+    /// two. Every constructor and resize doubles from
+    /// [`INITIAL_CAPACITY`], so every level is a power of two too.
     pub(super) fn for_slots(total_slots: usize, reserve_fraction: ReserveFraction) -> Option<Self> {
         if !u64::try_from(total_slots).is_ok_and(|slots| slots <= MAX_ELASTIC_SLOTS) {
             return None;
@@ -118,19 +124,10 @@ impl ElasticGeometry {
         if total_slots == 0 {
             return Some(Self::EMPTY);
         }
-
-        // Public construction rounds positive maps up to INITIAL_CAPACITY, so
-        // one slot is only an internal bootstrap shape outside the paper's
-        // n >= 2 domain.
-        if total_slots == 1 {
-            let single = PlanBuffer::from_iter(core::iter::once(1));
-            return Some(Self {
-                total_slots: 1,
-                max_insertions: 1,
-                level_capacities: single,
-                batch_plan: single,
-            });
-        }
+        assert!(
+            total_slots.is_power_of_two() && total_slots >= 2,
+            "Elastic slot counts are powers of two"
+        );
 
         let config = PaperConfig::new(total_slots, reserve_fraction.exponent())
             .expect("validated Elastic library geometry");
@@ -157,15 +154,10 @@ fn build_elastic_levels<K, V>(
     levels
         .try_reserve_exact(level_capacities.len())
         .map_err(|_| TryReserveError::AllocError)?;
-    let all_shift = level_capacities
-        .iter()
-        .all(|&cap| probe::elastic_index_shift(cap).is_some());
     for (level, &cap) in level_capacities.iter().enumerate() {
         let cap_u32 = u32::try_from(cap).map_err(|_| TryReserveError::CapacityOverflow)?;
-        let index_shift = match probe::elastic_index_shift(cap) {
-            Some(shift) if all_shift => shift,
-            _ => GENERAL_REDUCTION,
-        };
+        let index_shift = probe::elastic_index_shift(cap)
+            .expect("Elastic levels are powers of two of at least two");
         cursor.reserve_ctrl_header::<LevelCounters>()?;
         // SAFETY: the arena was allocated for the layout these caps sum to,
         // with room for every level's counters.
@@ -179,7 +171,7 @@ fn build_elastic_levels<K, V>(
             data_ptr,
         ));
     }
-    Ok(levels.into_boxed_slice().into())
+    Ok(levels.into_boxed_slice())
 }
 
 fn total_ctrl(level_capacities: &[usize]) -> Option<usize> {

@@ -7,6 +7,7 @@ use core::{mem, ptr};
 
 use super::arena::{ArenaSlots, SlotEntry};
 use super::iter::OccupiedIndices;
+use crate::error::TryReserveError;
 use crate::map::TableBackend;
 
 /// A table whose storage a resize replaces as one unit, a generation: its
@@ -33,6 +34,13 @@ pub(crate) trait Rebuildable<K, V>: TableBackend<K, V> {
     /// swap as it found it: a rollback swaps the old generation back under
     /// that state.
     fn place_unique(&mut self, entry: SlotEntry<K, V>, key_hash: u64) -> bool;
+
+    /// Takes what the new generation still needs once every entry is
+    /// placed, before the old arena is freed: `Err` rolls the resize back.
+    /// The same limits as [`place_unique`](Self::place_unique) hold.
+    fn try_complete(&mut self) -> Result<(), TryReserveError> {
+        Ok(())
+    }
 }
 
 /// Entries hashed and prefetched ahead of the one being placed, so their
@@ -51,10 +59,13 @@ const PREFETCH_DISTANCE: usize = 16;
 pub(crate) const PREFETCH_MIN_BYTES: usize = 1 << 22;
 
 /// Moves every entry of `table` into `next` and installs it. Each key is
-/// hashed in place before its entry is copied, so a panicking hasher
-/// leaves `table` exactly as it was. Returns `true` if any entry needed
-/// exceptional placement.
-pub(crate) fn rebuild<K: Hash, V, T: Rebuildable<K, V>>(table: &mut T, next: T::Storage) -> bool {
+/// hashed in place before its entry is copied, so a panicking hasher or an
+/// `Err` from [`Rebuildable::try_complete`] leaves `table` exactly as it
+/// was. Returns `true` if any entry needed exceptional placement.
+pub(crate) fn rebuild<K: Hash, V, T: Rebuildable<K, V>>(
+    table: &mut T,
+    next: T::Storage,
+) -> Result<bool, TryReserveError> {
     let mut rebuild = Rebuild::start(table, next);
     let mut exceptional = false;
     let Rebuild {
@@ -73,8 +84,9 @@ pub(crate) fn rebuild<K: Hash, V, T: Rebuildable<K, V>>(table: &mut T, next: T::
             exceptional |= place_region(&mut **table, region);
         }
     }
+    table.try_complete()?;
     rebuild.commit();
-    exceptional
+    Ok(exceptional)
 }
 
 /// Places every entry of `region` into `table` in slot order.

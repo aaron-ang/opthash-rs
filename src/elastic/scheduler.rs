@@ -1,10 +1,12 @@
-//! Paper batches and the settled-insert gate over the live count.
+//! Paper batches over the live count and the removal countdown.
 
 use core::mem;
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 use super::level::Level;
+use crate::error::TryReserveError;
 
 /// Schedule paper batches and allocation-epoch boundaries.
 ///
@@ -12,45 +14,46 @@ use super::level::Level;
 /// `[batch_ends[i-1], batch_ends[i])`, the scalar oracle's prefix-sum test,
 /// so under deletion it tracks occupancy rather than an insert tally.
 ///
-/// `repr(C)` keeps the gate first, beside the placed count an insert reads
-/// with it, and the removal count next, so a removal writes both together.
+/// `repr(C)` keeps the removal countdown first, beside the table's live
+/// count, which a removal moves with it, and the batch window next, which
+/// an insert tests that count against.
 #[derive(Clone)]
 #[repr(C)]
 pub(crate) struct BatchScheduler {
-    /// Exclusive bound on the placed count for the cached batch's settled
-    /// inserts: [`Self::reopened_end`], or less where the
-    /// [`SettledPlan`](super::settled::SettledPlan) ends sooner, or zero once
-    /// closed. Every path that lowers the live count or changes the removals
-    /// the placed count holds, and every insert that is not settled, closes
-    /// it ([`Self::note_removal`], [`Self::close`]) or re-syncs the batch;
-    /// only the table raises it, to a plan's end. So a placed count under
-    /// this bound is a live count inside the cached batch that only settled
-    /// inserts reached since the gate opened.
-    pub(super) settled_end: usize,
     /// Removals the table's filter still tolerates, counted down from
     /// [`membership::refresh_deletes`](crate::membership::refresh_deletes) less one, so the removal that
     /// spends the last one takes it negative as a signed count: maintenance
     /// is due then, and the test is its sign bit. A scan's removals may take
     /// it further down before the scan can settle.
     deletes_left: usize,
-    /// Live count below which [`ElasticTable::settled_level_slot`](super::ElasticTable::settled_level_slot) can place: the
-    /// table's insertion limit, or zero where [`settled_limit()`](super::settled::settled_limit) rules a
-    /// settled insert out.
-    pub(super) settled_limit: usize,
     /// `batch_ends[current_batch_index - 1]`, or zero for the first batch.
     batch_start: usize,
-    /// `batch_ends[current_batch_index]`, or `usize::MAX` for an empty plan.
-    pub(super) batch_end: usize,
+    /// `batch_ends[current_batch_index]` less `batch_start`, or zero for an
+    /// empty plan, which covers no live count. A width rather than an end,
+    /// so the window test is one unsigned compare.
+    batch_width: usize,
     /// Cumulative quota through each batch: the exclusive `len` bound at
     /// which the batch ends. Zero-quota batches repeat the previous end.
     pub(super) batch_ends: Box<[usize]>,
     pub(super) current_batch_index: usize,
 }
 
-const _: () = assert!(
-    mem::offset_of!(BatchScheduler, settled_end) == 0
-        && mem::offset_of!(BatchScheduler, deletes_left) == size_of::<usize>()
-);
+const _: () = assert!(mem::offset_of!(BatchScheduler, deletes_left) == 0);
+
+/// [`BatchScheduler::batch_ends`] of `batch_plan`'s quotas, or `Err` where
+/// the allocator gives no room for them.
+pub(super) fn try_batch_ends(batch_plan: &[usize]) -> Result<Box<[usize]>, TryReserveError> {
+    let mut batch_ends = Vec::new();
+    batch_ends
+        .try_reserve_exact(batch_plan.len())
+        .map_err(|_| TryReserveError::AllocError)?;
+    let mut total = 0_usize;
+    batch_ends.extend(batch_plan.iter().map(|&quota| {
+        total = total.saturating_add(quota);
+        total
+    }));
+    Ok(batch_ends.into_boxed_slice())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BatchTarget {
@@ -59,57 +62,29 @@ pub(super) enum BatchTarget {
 }
 
 impl BatchScheduler {
-    pub(crate) fn new(batch_plan: &[usize], settled_limit: usize, delete_budget: usize) -> Self {
-        let mut total = 0_usize;
-        let batch_ends = batch_plan
-            .iter()
-            .map(|&quota| {
-                total = total.saturating_add(quota);
-                total
-            })
-            .collect::<Box<[usize]>>();
+    /// The scheduler of the batches whose ends [`try_batch_ends`] gave.
+    pub(crate) fn new(batch_ends: Box<[usize]>, delete_budget: usize) -> Self {
         let mut scheduler = Self {
             batch_ends,
             current_batch_index: 0,
             batch_start: 0,
-            batch_end: usize::MAX,
-            settled_limit,
+            batch_width: 0,
             deletes_left: Self::countdown_start(delete_budget),
-            settled_end: 0,
         };
         scheduler.reset();
         scheduler
     }
 
-    /// The cached batch is current for the live entries of a table at
-    /// `placed`, and their count is below the settled limit. One compare,
-    /// which [`Self::note_removal`] keeps sound for a live count that falls
-    /// back under the cached batch.
-    #[inline]
-    pub(super) fn settles(&self, placed: usize) -> bool {
-        placed < self.settled_end
-    }
-
-    /// Counts a removal and closes the settled gate unconditionally.
+    /// Counts a removal.
     #[inline]
     pub(super) fn note_removal(&mut self) {
         self.deletes_left = self.deletes_left.wrapping_sub(1);
-        self.settled_end = 0;
     }
 
-    /// Closes the settled gate for a change of the placed count that is not
-    /// a counted removal.
-    #[inline]
-    pub(super) fn close(&mut self) {
-        self.settled_end = 0;
-    }
-
-    /// Starts the removal countdown over from `budget`. The removals a
-    /// placed count holds change with it, so the gate closes.
+    /// Starts the removal countdown over from `budget`.
     #[inline]
     pub(super) fn rearm(&mut self, budget: usize) {
         self.deletes_left = Self::countdown_start(budget);
-        self.close();
     }
 
     /// Removals reached the budget the countdown started from
@@ -141,44 +116,17 @@ impl BatchScheduler {
         budget.wrapping_sub(1)
     }
 
-    /// Reopens a closed gate while the cached batch still covers the live
-    /// entries of a table at `placed`, `removed` of which have left, and
-    /// reports whether that table settles.
-    #[cfg(test)]
-    fn reopen(&mut self, placed: usize, removed: usize) -> bool {
-        if let Some(end) = self.reopened_end(placed, removed) {
-            self.settled_end = end;
-        }
-        self.settles(placed)
-    }
-
-    /// The highest bound the gate may reopen to: `None` while the cached
-    /// batch does not cover the live entries.
-    #[inline]
-    pub(super) fn reopened_end(&self, placed: usize, removed: usize) -> Option<usize> {
-        self.covers(placed - removed)
-            .then(|| self.batch_end.min(self.settled_limit) + removed)
-    }
-
     /// Counts an insert into one of `level`'s tombstones. In a level past
-    /// its cleanup threshold it also leaves no live count covered or
-    /// settled, so the next insert re-syncs off the settled path.
+    /// its cleanup threshold it also leaves no live count covered, so the
+    /// next insert re-syncs the batch, cleaning up first.
     #[cold]
     #[inline(never)]
     pub(super) fn reuse_tombstone<T>(&mut self, level: &mut Level<T>) {
         // The threshold is at least half the level, a cheaper test.
         if level.tombstones() > level.capacity / 2 && level.needs_cleanup() {
-            self.batch_end = 0;
-            self.settled_end = 0;
+            self.batch_width = 0;
         }
         level.counters_mut().tombstones -= 1;
-    }
-
-    /// [`Self::reopen`] on a copy: whether an insert into that table
-    /// settles.
-    #[cfg(test)]
-    pub(super) fn would_settle(&self, placed: usize, removed: usize) -> bool {
-        self.clone().reopen(placed, removed)
     }
 
     /// [`Self::target`] on a copy, for assertions through a shared borrow.
@@ -200,7 +148,13 @@ impl BatchScheduler {
     /// The cached batch is the one a table holding `len` live entries is in.
     #[inline]
     pub(super) fn covers(&self, len: usize) -> bool {
-        len < self.batch_end && len >= self.batch_start
+        len.wrapping_sub(self.batch_start) < self.batch_width
+    }
+
+    /// `batch_ends[current_batch_index]`.
+    #[cfg(test)]
+    pub(super) fn batch_end(&self) -> usize {
+        self.batch_start + self.batch_width
     }
 
     /// The target of the cached batch, which may trail `len` until the next
@@ -227,8 +181,7 @@ impl BatchScheduler {
         let index = ends.partition_point(|&end| end <= len).min(ends.len() - 1);
         self.current_batch_index = index;
         self.batch_start = if index == 0 { 0 } else { ends[index - 1] };
-        self.batch_end = ends[index];
-        self.settled_end = 0;
+        self.batch_width = ends[index] - self.batch_start;
     }
 
     /// Reset batch progress after resize or clear.

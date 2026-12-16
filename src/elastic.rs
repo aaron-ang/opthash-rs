@@ -22,7 +22,6 @@ mod geometry;
 mod insert;
 mod level;
 mod lifecycle;
-mod live_count;
 mod lookup;
 mod metadata;
 mod placement;
@@ -30,40 +29,16 @@ mod remove;
 mod route;
 mod schedule;
 mod scheduler;
-mod settled;
 mod storage;
 
 use geometry::{ElasticGeometry, PlanBuffer};
+use insert::NewSlot;
 use level::{Level, LevelCounters, LevelSlice};
-use live_count::Uncounted;
-use lookup::ScheduleSearch;
 use metadata::{MetadataPlace, TailWord};
-use route::{PreparedElasticRoute, QUERY_POSITION_CAP};
+use route::PreparedElasticRoute;
 use schedule::ProbeSchedule;
 use scheduler::{BatchScheduler, BatchTarget};
 use storage::{ElasticGeneration, ElasticScan, ElasticScanItem};
-
-/// Bit of `probe_high_water` set once this epoch placed an entry outside
-/// its probe routes; lookups that miss the schedule then fall back to a full
-/// scan.
-const EXCEPTIONAL_PLACEMENT_FLAG: u32 = 1 << 30;
-/// Top bit of `probe_high_water`: a walk that finds no key leaves it
-/// unresolved. Set with [`EXCEPTIONAL_PLACEMENT_FLAG`], and for its whole
-/// life on a table that never settles, whose routes probe nothing.
-const WALK_UNRESOLVED_FLAG: u32 = 1 << 31;
-/// The bits of `probe_high_water` that are not the high-water mark.
-const HIGH_WATER_FLAGS: u32 = EXCEPTIONAL_PLACEMENT_FLAG | WALK_UNRESOLVED_FLAG;
-const _: () = assert!(QUERY_POSITION_CAP < EXCEPTIONAL_PLACEMENT_FLAG as u128);
-
-/// `probe_high_water` of a table that has placed nothing, under a scheduler
-/// with `settled_limit`.
-const fn empty_high_water(settled_limit: usize) -> u32 {
-    if settled_limit == 0 {
-        WALK_UNRESOLVED_FLAG
-    } else {
-        0
-    }
-}
 
 /// Open-addressed elastic-hashing backend for the generic [`map::HashMap`]
 /// shell. See [`ElasticHashMap`] for the public map type.
@@ -73,52 +48,33 @@ const fn empty_high_water(settled_limit: usize) -> u32 {
 /// batches push toward deeper levels. Lookups walk a precomputed probe
 /// schedule, skipping levels the route summary rules out.
 ///
-/// Placement uses the paper's exact level schedule and uniform per-level
-/// probes. Query positions are compressed without changing their order.
+/// Placement uses the paper's exact level schedule, and each level's probes
+/// are a permutation of the level.
 #[repr(C)]
 pub struct ElasticTable<K, V, S = DefaultHashBuilder, A: Allocator + Clone = Global> {
     /// `ctrl_L0|ctrl_L1|...`, padding, then `slots_L0|slots_L1|...`.
     arena: Arena,
-    /// The level a settled insert searches, with that level's settled
-    /// budget, while the scheduler's gate is open; [`Self::reopen_settled`]
-    /// sets both as it opens the gate. Not read while the gate is closed. It
-    /// is [`Levels::level_ptr`](level::Levels::level_ptr) of the level, so
-    /// borrows of the levels leave it good to read through.
-    settled_level: *mut Level<SlotEntry<K, V>>,
-    /// [`probe::ELASTIC_FOLD_MULTIPLIER`], kept in the table so the hot
+    /// [`ELASTIC_FOLD_MULTIPLIER`](crate::exact::probe::ELASTIC_FOLD_MULTIPLIER), kept in the table so the hot
     /// paths load it rather than build it.
     fold_multiplier: u64,
     probe_schedule: ProbeSchedule,
-    /// The level a settled insert searches after `settled_level`, with its
-    /// own settled budget, or null where the plan has no such level. Set
-    /// and read as `settled_level` is.
-    settled_fallback: *mut Level<SlotEntry<K, V>>,
     membership: MembershipRegion,
-    /// [`MetadataPlace::scale`] of the tail's word count, so the gate reads
-    /// its multiplier ready made.
+    /// [`MetadataPlace::scale`] of the tail's word count, so the filter
+    /// reads its multiplier ready made.
     metadata_scale: u64,
-    /// First word of the metadata tail, so the gate's address needs one load;
+    /// First word of the metadata tail, so the filter's address needs one load;
     /// `geometry::NO_METADATA` while `membership` has no words.
     metadata_words: *mut TailWord,
-    /// Live entries plus the removals the scheduler's countdown has counted,
-    /// so a removal moves the countdown alone. [`Self::live`] is the live
-    /// count.
-    placed: usize,
+    /// Live entries. Beside the scheduler's removal countdown, which a
+    /// removal moves with it.
+    len: usize,
     scheduler: BatchScheduler,
     levels: LevelSlice<K, V>,
     total_slots: usize,
-    /// Fixed for the allocation. The scheduler's settled limit is taken from
-    /// it once, when the two are built ([`settled_limit`](settled::settled_limit)).
+    /// Fixed for the allocation.
     max_insertions: usize,
     epoch: EpochState,
     reserve_fraction: ReserveFraction,
-    probe_high_water: u32,
-    /// Levels the schedule holds routes for: every level up to the deepest
-    /// one a placement of this epoch chose. A deeper level holds no entry, so
-    /// lookups have nothing to visit there.
-    scheduled_levels: u32,
-    /// The settled inserts `settled_level`'s stored live count lacks.
-    uncounted: Uncounted,
     hash_builder: S,
     alloc: A,
 }
@@ -129,12 +85,11 @@ const _: () = {
     type Table = ElasticTable<(), ()>;
     let word = size_of::<usize>();
     assert!(
-        mem::offset_of!(Table, fold_multiplier) == mem::offset_of!(Table, settled_level) + word
-            && mem::offset_of!(Table, probe_schedule)
-                == mem::offset_of!(Table, fold_multiplier) + size_of::<u64>()
+        mem::offset_of!(Table, probe_schedule)
+            == mem::offset_of!(Table, fold_multiplier) + size_of::<u64>()
             && mem::offset_of!(Table, metadata_words)
                 == mem::offset_of!(Table, metadata_scale) + size_of::<u64>()
-            && mem::offset_of!(Table, scheduler) == mem::offset_of!(Table, placed) + word
+            && mem::offset_of!(Table, scheduler) == mem::offset_of!(Table, len) + word
     );
 };
 
@@ -142,8 +97,6 @@ const _: () = {
 // `Box<[SlotEntry<K, V>]>`. Its raw pointers address that arena, except:
 // the schedule's walk starts, which address the routes the schedule owns
 // and the table of them it owns;
-// `settled_level` and `settled_fallback`, which address the table's own
-// levels and are read only through an exclusive borrow of the table;
 // the schedule's sentinel route and, in a table without a metadata tail,
 // `metadata_words`, which address the immutable statics `SENTINEL_CONTROL`
 // and `NO_METADATA` and are only read; and the schedule's entry origin,
@@ -333,9 +286,8 @@ where
         )
     }
 
-    /// [`Self::find_by_exact_schedule`] with the walk and the lookup off
-    /// the schedule each handing on the value, where
-    /// [`Self::find_after_filter`] hands both an entry.
+    /// [`Self::find_by_exact_schedule`] with the walk handing on the value
+    /// rather than the entry.
     #[allow(clippy::inline_always)]
     #[inline(always)]
     fn find_value<'a, Q>(&'a self, key: &Q, hash: u64) -> Option<&'a V>
@@ -349,21 +301,11 @@ where
             return None;
         }
         let key_fingerprint = control::control_fingerprint_low(hash);
-        let walked =
-            self.walk_schedule(key, prepared, key_fingerprint, filter, |_, _, entry, _| {
-                // SAFETY: the walk hands on an occupied slot of this table,
-                // which `&'a self` keeps from changing.
-                unsafe { &(*entry).value }
-            });
-        match walked {
-            ScheduleSearch::Hit(value) => Some(value),
-            ScheduleSearch::Absent => None,
-            ScheduleSearch::Unresolved => {
-                self.find_unresolved(key, prepared, key_fingerprint, filter, |_, _, entry| {
-                    &entry.value
-                })
-            }
-        }
+        self.walk_schedule(key, prepared, key_fingerprint, filter, |_, _, entry, _| {
+            // SAFETY: the walk hands on an occupied slot of this table,
+            // which `&'a self` keeps from changing.
+            unsafe { &(*entry).value }
+        })
     }
 
     #[inline]
@@ -377,7 +319,14 @@ where
     #[inline]
     fn insert_for_vacant(&mut self, key: K, value: V, hash: u64) -> (usize, usize) {
         let prepared = PreparedElasticRoute::new(hash);
-        self.insert_absent(key, value, prepared, control::control_fingerprint_low(hash))
+        let read = self.route_filter(prepared).recording();
+        self.insert_new(
+            key,
+            value,
+            prepared,
+            control::control_fingerprint_low(hash),
+            read,
+        )
     }
 
     #[allow(clippy::inline_always)]
@@ -388,49 +337,24 @@ where
     {
         let prepared = PreparedElasticRoute::new(hash);
         let key_fingerprint = control::control_fingerprint_low(hash);
-        'common: {
-            let filter = self.route_filter(prepared);
-            let mut read = filter.read;
-            if filter.maybe_present {
-                let walked = self.walk_schedule(
-                    &key,
-                    prepared,
-                    key_fingerprint,
-                    filter,
-                    |_, _, entry, _| entry,
-                );
-                match walked {
-                    ScheduleSearch::Hit(entry) => {
-                        // SAFETY: the walk hands on an occupied slot of this
-                        // table, which `&mut self` borrows alone.
-                        let slot: &mut SlotEntry<K, V> = unsafe { &mut *entry };
-                        return Some(mem::replace(&mut slot.value, value));
-                    }
-                    // The lane holds the key's bit, so the insert marks
-                    // its pair.
-                    ScheduleSearch::Absent => read.bits = read.place.bits_with_pair(),
-                    ScheduleSearch::Unresolved => break 'common,
-                }
+        let filter = self.route_filter(prepared);
+        let mut read = filter.read;
+        if filter.maybe_present {
+            let walked =
+                self.walk_schedule(&key, prepared, key_fingerprint, filter, |_, _, entry, _| {
+                    entry
+                });
+            if let Some(entry) = walked {
+                // SAFETY: the walk hands on an occupied slot of this table,
+                // which `&mut self` borrows alone.
+                let slot: &mut SlotEntry<K, V> = unsafe { &mut *entry };
+                return Some(mem::replace(&mut slot.value, value));
             }
-            // A closed gate leaves the insert to the call below, which
-            // reopens it where it may open.
-            if self.scheduler.settles(self.placed) {
-                // SAFETY: the gate is open.
-                let Some(found) = (unsafe { self.settled_level_slot(prepared.probe) }) else {
-                    // SAFETY: the gate is open.
-                    unsafe { self.insert_unsettled(key, value, prepared, key_fingerprint) };
-                    return None;
-                };
-                // SAFETY: the settled search returns one of this table's
-                // levels with its words, and a free slot of it with its
-                // control byte.
-                unsafe {
-                    self.write_new_entry_at::<true>(key, value, key_fingerprint, found, read);
-                }
-                return None;
-            }
+            // The lane holds the key's bit, so the insert marks its pair.
+            read.bits = read.place.bits_with_pair();
         }
-        self.insert_slow(key, value, prepared, key_fingerprint)
+        self.insert_new(key, value, prepared, key_fingerprint, read);
+        None
     }
 
     fn remove(&mut self, (level_idx, slot_idx): (usize, usize)) -> (K, V) {
@@ -474,7 +398,7 @@ where
         // SAFETY: a live location names an in-bounds slot of one of this
         // table's levels.
         unsafe { self.levels.get_unchecked_mut(level_idx).entomb(slot_idx) };
-        self.scheduler.note_removal();
+        self.note_removal();
     }
 
     fn finish_deferred_removals(&mut self) {
@@ -534,8 +458,7 @@ where
             level.clear_all_controls();
             *level.counters_mut() = LevelCounters::default();
         }
-        self.placed = self.stale_membership();
-        self.uncounted = Uncounted::none_at(self.placed);
+        self.len = 0;
         self.reset_after_clear();
     }
 
@@ -581,14 +504,11 @@ where
     }
 
     fn clear(&mut self) {
-        self.count_settled();
         for level in &mut self.levels {
             level.drain_reset(|entry| {
-                self.placed -= 1;
-                self.uncounted.uncover_one();
                 // Before the drop: one that panics leaves the table live
                 // with this count.
-                self.scheduler.close();
+                self.len -= 1;
                 drop(entry);
             });
         }
@@ -631,16 +551,13 @@ where
 
         let generation = ElasticGeneration {
             levels,
-            placed: self.placed,
-            uncounted: self.uncounted,
+            len: self.len,
             total_slots: self.total_slots,
             max_insertions: self.max_insertions,
             scheduler,
             metadata_scale: MetadataPlace::scale(membership.words),
             metadata_words: geometry::metadata_words(&arena, membership),
             arena,
-            probe_high_water: self.probe_high_water,
-            scheduled_levels: self.scheduled_levels,
             probe_schedule,
             membership,
         };
@@ -651,21 +568,6 @@ where
             hash_builder,
             alloc,
         );
-        // The copied gate is open on the source's settled level, whose
-        // uncounted inserts the copy counts.
-        cloned.scheduler.close();
-        if self.uncounted.pending(self.placed) != 0 {
-            // SAFETY: an uncounted insert went into the settled level, one
-            // of the levels, and the copy has the same levels.
-            let settled = unsafe {
-                self.settled_level
-                    .offset_from_unsigned(self.levels.as_ptr())
-            };
-            cloned.uncounted.count_into(
-                cloned.placed,
-                &mut cloned.levels[settled].counters_mut().len,
-            );
-        }
         // SAFETY: each region was laid out for its own table's arena.
         unsafe {
             cloned.membership.copy_from::<TailWord>(
@@ -688,28 +590,11 @@ where
 
     fn swap_generation(&mut self, other: &mut ElasticGeneration<K, V>) {
         mem::swap(&mut self.levels, &mut other.levels);
-        mem::swap(&mut self.placed, &mut other.placed);
-        // The uncounted inserts go with the levels they went into, and
-        // `settled_level` stays on those: a rebuild places by the general
-        // insert, which sets no settled level, so levels put back find it
-        // where they left it.
-        mem::swap(&mut self.uncounted, &mut other.uncounted);
-        debug_assert!(
-            self.uncounted.pending(self.placed) == 0
-                || self
-                    .levels
-                    .as_ptr_range()
-                    .contains(&self.settled_level.cast_const())
-        );
+        mem::swap(&mut self.len, &mut other.len);
         mem::swap(&mut self.total_slots, &mut other.total_slots);
         mem::swap(&mut self.max_insertions, &mut other.max_insertions);
         mem::swap(&mut self.scheduler, &mut other.scheduler);
-        // An open gate goes with the settled level of the levels it left.
-        self.scheduler.close();
-        other.scheduler.close();
         mem::swap(&mut self.arena, &mut other.arena);
-        mem::swap(&mut self.probe_high_water, &mut other.probe_high_water);
-        mem::swap(&mut self.scheduled_levels, &mut other.scheduled_levels);
         mem::swap(&mut self.probe_schedule, &mut other.probe_schedule);
         mem::swap(&mut self.membership, &mut other.membership);
         mem::swap(&mut self.metadata_scale, &mut other.metadata_scale);
@@ -718,6 +603,12 @@ where
 
     fn regions(generation: &ElasticGeneration<K, V>) -> &[Level<SlotEntry<K, V>>] {
         &generation.levels
+    }
+
+    /// The placements raised the levels' scheduled probes; the schedule
+    /// takes them all at once.
+    fn try_complete(&mut self) -> Result<(), TryReserveError> {
+        self.probe_schedule.try_rebuild(&self.levels)
     }
 
     fn release(&self, generation: ElasticGeneration<K, V>) {
@@ -739,7 +630,7 @@ where
                 let Some(current_level) = self.levels.get(current) else {
                     return;
                 };
-                if current_level.low(self.live_in(current_level)) {
+                if current_level.low(current_level.live()) {
                     current + 1
                 } else {
                     current
@@ -755,26 +646,38 @@ where
     }
 
     /// Skips the existence and capacity checks in `insert`: the new
-    /// generation starts all-EMPTY, so neither can succeed. Never sets
-    /// `settled_level` ([`Self::reopen_settled`]), which
-    /// [`Self::swap_generation`] leaves on the levels a rollback puts back.
+    /// generation starts all-EMPTY, so neither can succeed.
     ///
     /// A key its batch's target has no slot for goes to another target, as
-    /// an insert's does, and off its probes only when none has one: a key
-    /// placed there leaves every walk of the epoch unresolved.
+    /// an insert's does. No key is placed off its probes.
     #[inline]
     fn place_unique(&mut self, entry: SlotEntry<K, V>, key_hash: u64) -> bool {
         let prepared = PreparedElasticRoute::new(key_hash);
         let key_fingerprint = control::control_fingerprint_low(key_hash);
         let target = self.scheduler.target(self.live());
-        if let Some(placement) = self.choose_slot::<false>(prepared.probe, target) {
-            self.place_new_entry(entry.key, entry.value, prepared, key_fingerprint, placement);
-            false
+        if let Some((placement, level)) = self.choose_slot(prepared.probe, target) {
+            let new_slot = NewSlot::new(placement, level);
+            let read = self.route_filter(prepared).recording();
+            // SAFETY: the slot was found free in this table, which has not
+            // changed since, and `read` is the key's.
+            unsafe {
+                self.place_new_entry::<false>(
+                    entry.key,
+                    entry.value,
+                    key_fingerprint,
+                    new_slot,
+                    read,
+                );
+            }
         } else {
-            self.place_unique_off_target(entry, key_hash)
+            self.place_unique_off_target(entry, key_hash);
         }
+        false
     }
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod evidence;

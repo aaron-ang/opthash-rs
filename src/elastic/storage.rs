@@ -12,12 +12,10 @@ use crate::raw::arena::{Arena, ArenaSlots, SlotEntry};
 use crate::raw::iter::OccupiedIndices;
 
 use super::geometry::{self, ElasticGeometry};
-use super::level::{Level, LevelSlice};
-use super::live_count::Uncounted;
+use super::level::LevelSlice;
 use super::metadata::{MetadataPlace, TailWord};
 use super::schedule::{ProbeSchedule, ProbeScheduleRoom};
-use super::scheduler::BatchScheduler;
-use super::settled;
+use super::scheduler::{self, BatchScheduler};
 
 /// `(slot pointer, location)` yielded by the scan cursor: the pointer is read
 /// by iterators, the `(level, slot)` location backs removal.
@@ -75,14 +73,11 @@ pub(super) unsafe fn take_next_in_levels<K, V>(
 /// holds one hands the arena back to a table or frees it.
 pub struct ElasticGeneration<K, V> {
     pub(super) levels: LevelSlice<K, V>,
-    pub(super) placed: usize,
-    pub(super) uncounted: Uncounted,
+    pub(super) len: usize,
     pub(super) total_slots: usize,
     pub(super) max_insertions: usize,
     pub(super) scheduler: BatchScheduler,
     pub(super) arena: Arena,
-    pub(super) probe_high_water: u32,
-    pub(super) scheduled_levels: u32,
     pub(super) probe_schedule: ProbeSchedule,
     pub(super) membership: MembershipRegion,
     pub(super) metadata_scale: u64,
@@ -107,9 +102,10 @@ impl<K, V> ElasticGeneration<K, V> {
     pub(super) fn empty() -> Self {
         Self::assemble(
             Arena::empty(),
-            LevelSlice::from(Box::<[Level<SlotEntry<K, V>>]>::default()),
+            LevelSlice::default(),
             MembershipRegion::EMPTY,
             ProbeScheduleRoom::for_levels(0),
+            Box::default(),
             &ElasticGeometry::EMPTY,
         )
     }
@@ -121,6 +117,8 @@ impl<K, V> ElasticGeneration<K, V> {
         alloc: &A,
     ) -> Result<Self, TryReserveError> {
         let schedule_room = ProbeScheduleRoom::try_for_levels(geometry.level_capacities.len())?;
+        let batch_ends = scheduler::try_batch_ends(&geometry.batch_plan)?;
+        // The arena last: nothing frees it on an early return.
         let (arena, levels, membership) =
             geometry::try_alloc_elastic_arena(&geometry.level_capacities, reserve_fraction, alloc)?;
         Ok(Self::assemble(
@@ -128,6 +126,7 @@ impl<K, V> ElasticGeneration<K, V> {
             levels,
             membership,
             schedule_room,
+            batch_ends,
             geometry,
         ))
     }
@@ -138,31 +137,22 @@ impl<K, V> ElasticGeneration<K, V> {
         levels: LevelSlice<K, V>,
         membership: MembershipRegion,
         schedule_room: ProbeScheduleRoom,
+        batch_ends: Box<[usize]>,
         geometry: &ElasticGeometry,
     ) -> Self {
-        let settled_limit = settled::settled_limit(
-            &levels,
-            geometry.batch_plan.len(),
-            membership,
-            geometry.max_insertions,
-        );
         let probe_schedule = schedule_room.schedule(&levels);
         Self {
             levels,
-            placed: 0,
-            uncounted: Uncounted::default(),
+            len: 0,
             total_slots: geometry.total_slots,
             max_insertions: geometry.max_insertions,
             scheduler: BatchScheduler::new(
-                &geometry.batch_plan,
-                settled_limit,
+                batch_ends,
                 membership::refresh_deletes(geometry.max_insertions),
             ),
             metadata_scale: MetadataPlace::scale(membership.words),
             metadata_words: geometry::metadata_words(&arena, membership),
             arena,
-            probe_high_water: super::empty_high_water(settled_limit),
-            scheduled_levels: 0,
             probe_schedule,
             membership,
         }

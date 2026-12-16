@@ -119,7 +119,7 @@ where
             self.prf
         };
         let generation = FunnelGeneration::try_allocate(shape, prf, &self.alloc)?;
-        let recovered = rebuild::rebuild(self, generation);
+        let recovered = rebuild::rebuild(self, generation)?;
         self.refreshed_deletes = 0;
         self.epoch.start_epoch(transition, recovered);
         Ok(())
