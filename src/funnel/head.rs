@@ -9,7 +9,7 @@ use super::storage::FlatStorage;
 use crate::raw::arena::ArenaSlots;
 use crate::raw::bitmask::LEAD_ORIGIN;
 
-/// Entries of [`FunnelTable::head`]: one for each count of leading zeros a
+/// Entries of [`FunnelTable::head`](super::FunnelTable::head): one for each count of leading zeros a
 /// [`WideLevelBin`](super::filter::WideLevelBin) can have. Its bin is never
 /// empty, so the count is the index of a level-bin bit: its level's for a
 /// level below [`OVERFLOW_LEVEL`], and that index for the overflow bit.
