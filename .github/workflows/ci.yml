@@ -47,7 +47,6 @@ jobs:
     needs: pre-commit
     runs-on: ${{ matrix.os }}
     strategy:
-      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
         channel: [stable, nightly]
@@ -129,7 +128,6 @@ jobs:
     needs: rust-test
     runs-on: ubuntu-latest
     strategy:
-      fail-fast: false
       matrix:
         partition: [1, 2, 3, 4]
     steps:
