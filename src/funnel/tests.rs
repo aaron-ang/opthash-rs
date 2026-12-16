@@ -1721,19 +1721,17 @@ fn enter_with_a_key_outside_its_funnel(
 
 /// The smallest shapes on both sides of the group width, from a table without
 /// storage through a spent budget, tombstones, a growth, a clear and a
-/// reseeding rebuild, with a clone checked at each stage. Miri runs the wide
-/// shape only where its budget stays small.
+/// reseeding rebuild, with a clone checked at each stage. Miri runs the
+/// narrow shape only: each stage checks every key of the universe, which is
+/// too slow for the wide shape's budget there.
 #[test]
 fn smallest_shapes_agree_with_a_model_map_through_every_transition() {
-    /// Largest budget the staged run fills under Miri.
-    const MIRI_BUDGET: usize = 1 << 10;
-
     let (wide, _) = smallest_wide_shape();
     for d in [3, wide] {
-        let budget = budget_shape(1, d).max_insertions;
-        if cfg!(miri) && budget > MIRI_BUDGET {
+        if cfg!(miri) && d == wide {
             continue;
         }
+        let budget = budget_shape(1, d).max_insertions;
         let universe = spread_universe(budget as u64 + 8);
         let mut coverage = DifferentialCoverage::default();
         let mut model = alloc::collections::BTreeMap::new();
