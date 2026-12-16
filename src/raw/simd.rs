@@ -374,6 +374,7 @@ mod sse2 {
             }
             // Zero bytes past the group, as the narrow load reads them.
             controls[8..].fill(CTRL_EMPTY);
+            let ptr = controls.as_ptr();
             // SAFETY: as above.
             unsafe {
                 assert_eq!(eq_mask_narrow(ptr, CTRL_EMPTY).0, 0b0100_0010);
