@@ -7,14 +7,14 @@ use allocator_api2::alloc::Allocator;
 
 use super::filter::{FilterUnit, MembershipSlot, WideLevelBin};
 use super::lookup::FoundLane;
-use super::placement::Vacancy;
+use super::placement::VacantLane;
 use super::shape::FunnelShape;
 use super::{FunnelTable, filter};
 use crate::epoch::EpochTransition;
-use crate::exact::probe::PreparedFastFunnelProbe;
 use crate::map;
-use crate::raw::arena::{ArenaSlots, SlotEntry};
-use crate::raw::control;
+use crate::raw::arena::SlotEntry;
+use crate::raw::config::{GROUP_SIZE, NARROW_GROUP_SIZE};
+use crate::raw::hint;
 
 impl<K, V, S, A> FunnelTable<K, V, S, A>
 where
@@ -22,18 +22,10 @@ where
     S: BuildHasher,
     A: Allocator + Clone,
 {
-    /// Sets [`Self::exceptional_placement`], and with it
-    /// [`Self::walk_unmatched`] for the current shape.
-    #[inline]
-    pub(super) fn set_exceptional_placement(&mut self, exceptional: bool) {
-        self.exceptional_placement = exceptional;
-        self.walk_unmatched = exceptional || self.shape.tail_width() != 0;
-    }
-
-    /// Every insert but the one [`map::TableBackend::insert`] finishes
-    /// itself: the duplicate search for a key the filter recorded, then the
-    /// placement of an absent one. `unit` is the key's filter unit, read at
-    /// `index`. Out of line so the common insert makes no call.
+    /// Every insert of a key the filter recorded: the duplicate search,
+    /// then the placement of an absent one. `levels` is the key's filter
+    /// unit. Out of line so the common insert makes
+    /// no call.
     ///
     /// The search is a lookup's. Whatever it does not settle is the last
     /// thing this function does and another function's work, so an insert
@@ -44,110 +36,219 @@ where
         key: K,
         value: V,
         hash: u64,
-        index: usize,
-        unit: FilterUnit,
+        levels: WideLevelBin,
     ) -> Option<V> {
-        if let Some(levels) = WideLevelBin::of_recording_unit(unit, filter::membership_bit(hash)) {
-            match self.first_match(&key, self.prf.prepare(hash), levels) {
-                Ok(found) => {
-                    let mut entry = found.entry;
-                    // SAFETY: a `Found` names an initialized entry of this
-                    // table, which `&mut self` makes this call's alone.
-                    let stored = unsafe { &mut entry.as_mut().value };
-                    return Some(mem::replace(stored, value));
-                }
-                Err(last) if self.unmatched_is_absent(last) => {}
-                Err(_) => return self.insert_past_head(key, value, hash, false),
-            }
-        } else if self.head_left != 0 || self.head_lanes == 0 {
-            // The caller's head walk ran and found no free lane, or the
-            // shape has none to walk.
-            return self.insert_past_head(key, value, hash, true);
+        if self.wide_bucket {
+            // Laid out after the narrow-bucket insert.
+            hint::cold_path();
+            return self.insert_general_wide(key, value, hash, levels);
         }
-        self.insert_absent(key, value, hash, index, unit, self.prf.prepare(hash))
+        self.insert_general_in::<false>(key, value, hash, levels)
     }
 
-    /// The rest of [`Self::insert_general`] for an absent key: through the
-    /// head, which the deletes since the counts were last settled may have
-    /// made room in, or else past it. `probe` is the key's.
-    ///
-    /// The head placement calls nothing, and the one call here is the last
-    /// thing a key the head does not take needs.
+    /// [`Self::insert_general`] in a shape whose buckets are wider than a
+    /// narrow group. Out of line, so the narrow-bucket insert keeps no frame
+    /// for it.
     #[inline(never)]
-    fn insert_absent(
+    fn insert_general_wide(
         &mut self,
         key: K,
         value: V,
         hash: u64,
-        index: usize,
-        unit: FilterUnit,
-        probe: PreparedFastFunnelProbe,
+        levels: WideLevelBin,
     ) -> Option<V> {
-        let membership = MembershipSlot {
-            index,
-            bits: filter::membership_bit(hash),
-        };
-        if self.head_left == 0 {
-            self.reopen_head();
-        }
-        // SAFETY: the caller read `unit` at `index`, with no write since.
-        if unsafe { self.place_through_head(&key, &value, membership, unit, probe) }.is_some() {
-            // The table took both.
-            mem::forget(key);
-            mem::forget(value);
-            return None;
-        }
-        self.insert_past_head(key, value, hash, true)
+        self.insert_general_in::<true>(key, value, hash, levels)
     }
 
-    /// The rest of [`Self::insert_general`] for a key the head did not
-    /// take: the walk past the head finds a key the first-match scan could
-    /// not settle, and the placement walk places an `absent` one after the
-    /// growth the table is due.
-    ///
-    /// One function for both, and the last thing its caller does, so that
-    /// caller keeps nothing across a call.
+    /// [`Self::insert_general`] in a shape that is `WIDE_BUCKET` or not.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn insert_general_in<const WIDE_BUCKET: bool>(
+        &mut self,
+        key: K,
+        value: V,
+        hash: u64,
+        levels: WideLevelBin,
+    ) -> Option<V> {
+        match self.first_match_as(&key, self.prf.prepare(hash), levels, WIDE_BUCKET) {
+            Ok(found) => {
+                let mut entry = found.entry;
+                // SAFETY: a `Found` names an initialized entry of this
+                // table, which `&mut self` makes this call's alone.
+                let stored = unsafe { &mut entry.as_mut().value };
+                Some(mem::replace(stored, value))
+            }
+            Err(last) if self.unmatched_is_absent(last) => {
+                self.insert_absent(key, value, hash);
+                None
+            }
+            Err(_) => self.insert_past_head(key, value, hash),
+        }
+    }
+
+    /// The rest of [`Self::insert_general`] for a key the first-match scan
+    /// could not settle: the walk past the head finds it, or the placement
+    /// walk places it.
     #[inline(never)]
-    fn insert_past_head(&mut self, key: K, value: V, hash: u64, absent: bool) -> Option<V> {
-        if !absent && let Some(lane) = self.find_past_head::<K, FoundLane>(&key, hash) {
+    fn insert_past_head(&mut self, key: K, value: V, hash: u64) -> Option<V> {
+        if let Some(lane) = self.find_past_head::<K, FoundLane>(&key, hash) {
             let slot = self.slot_of(lane);
             return Some(map::TableBackend::replace_value(self, slot, value));
         }
-        self.insert_for_vacant_by_walk(key, value, hash);
+        self.insert_absent(key, value, hash);
         None
     }
 
-    /// Out of line: the rebuild loops place nearly every entry through the
-    /// head and keep nothing live for this.
-    #[inline(never)]
-    pub(super) fn place_new_entry(
+    /// The common placement of a key the caller has proven absent: the
+    /// first free slot of its walk in the levels of the head, in a shape of
+    /// narrow buckets under the insertion limit. Returns that slot, or hands
+    /// the pair back for [`Self::insert_absent`]. Calls nothing, so its
+    /// caller keeps nothing across a call for it. `membership` is the key's
+    /// filter location and `unit` the filter unit there, with no write to
+    /// the table since it was read.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(super) fn try_insert_absent_in_head(
         &mut self,
-        vacancy: Vacancy,
+        key: K,
+        value: V,
+        hash: u64,
+        membership: MembershipSlot,
+        unit: FilterUnit,
+    ) -> Result<usize, (K, V)> {
+        // A forced exhaustion is the whole walk's to take.
+        #[cfg(test)]
+        if super::tests::forced_exhaustions_left() != 0 {
+            return Err((key, value));
+        }
+        if self.len >= self.shape.max_insertions || self.wide_bucket {
+            return Err((key, value));
+        }
+        let probe = self.prf.prepare(hash);
+        let Some(lane) = self.narrow_head_vacancy(probe) else {
+            return Err((key, value));
+        };
+        #[cfg(test)]
+        super::tests::count_walk();
+        // SAFETY: the walk just found the lane, and the unit was read at
+        // the key's filter location, with no write since either.
+        unsafe { self.place_new_entry(lane, key, value, membership, unit, probe.fingerprint()) };
+        Ok(self.slot_of(lane.ctrl))
+    }
+
+    /// Places a key the caller has proven absent, after the growth the
+    /// table is due, and returns its slot: the first free slot of its
+    /// placement walk. Out of line, and the last thing its callers do.
+    #[inline(never)]
+    pub(super) fn insert_absent(&mut self, key: K, value: V, hash: u64) -> usize {
+        if self.len >= self.shape.max_insertions {
+            self.grow_for_next_insert();
+        }
+        if self.wide_bucket {
+            // Laid out after the narrow-bucket insert.
+            hint::cold_path();
+            return if self.wide_group() {
+                self.insert_absent_wide::<GROUP_SIZE, false>(key, value, hash)
+            } else {
+                self.insert_absent_wide::<NARROW_GROUP_SIZE, true>(key, value, hash)
+            };
+        }
+        self.insert_absent_in::<NARROW_GROUP_SIZE, false>(key, value, hash)
+    }
+
+    /// [`Self::insert_absent_in`] in a shape whose buckets are wider than a
+    /// narrow group. Out of line, so the narrow-bucket insert keeps one copy
+    /// of the walk, which no branch on the width enters.
+    #[inline(never)]
+    fn insert_absent_wide<const LANES: usize, const MULTI_GROUP: bool>(
+        &mut self,
+        key: K,
+        value: V,
+        hash: u64,
+    ) -> usize {
+        self.insert_absent_in::<LANES, MULTI_GROUP>(key, value, hash)
+    }
+
+    /// The placement of [`Self::insert_absent`] past its growth, in a shape
+    /// whose bucket class `LANES` and `MULTI_GROUP` name; see
+    /// [`Self::search_vacancy_in`].
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn insert_absent_in<const LANES: usize, const MULTI_GROUP: bool>(
+        &mut self,
+        key: K,
+        value: V,
+        hash: u64,
+    ) -> usize {
+        // Past the growth, which changes the probe seed and the filter
+        // geometry.
+        let probe = self.prf.prepare(hash);
+        let membership = self.membership_slot(hash);
+        let Some(lane) = self.search_vacancy_in::<LANES, MULTI_GROUP>(probe) else {
+            return self.place_after_exhausted_walk(key, value, hash, membership);
+        };
+        let unit = self.membership_gate_at(membership).unit;
+        // SAFETY: the walk just found the lane, and the unit was read at
+        // the key's filter location, with no write since either.
+        unsafe { self.place_new_entry(lane, key, value, membership, unit, probe.fingerprint()) };
+        self.slot_of(lane.ctrl)
+    }
+
+    /// Writes an absent key and its value to the free slot `lane`, records
+    /// the key in the filter, and counts it.
+    ///
+    /// # Safety
+    ///
+    /// `lane` is a free slot of the table's storage, which nothing has
+    /// replaced since the lane was found. `unit` is the filter unit at
+    /// `membership`, with no write to the filter since it was read.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(super) unsafe fn place_new_entry(
+        &mut self,
+        lane: VacantLane<SlotEntry<K, V>>,
         key: K,
         value: V,
         membership: MembershipSlot,
+        unit: FilterUnit,
         key_fingerprint: u8,
     ) {
-        let Vacancy { slot, level_bit } = vacancy;
-        debug_assert!(
-            // SAFETY: a vacancy is a probed in-bounds slot.
-            control::is_free(unsafe { self.storage.control_at(slot) }),
-            "stale Funnel vacancy at slot {slot}"
-        );
-        // SAFETY: callers pass a free slot from a probe within the storage,
-        // and `key_fingerprint` is an occupied control.
-        unsafe {
-            self.storage
-                .write_with_control(slot, SlotEntry { value, key }, key_fingerprint);
+        #[cfg(debug_assertions)]
+        {
+            use crate::raw::arena::ArenaSlots;
+            use crate::raw::control;
+
+            let slot = self.slot_of(lane.ctrl);
+            assert!(slot < self.shape.slots);
+            // SAFETY: the slot is in bounds.
+            assert!(control::is_free(unsafe { self.storage.control_at(slot) }));
+            assert_eq!(lane.entry, self.storage.data_ptr().wrapping_add(slot));
+            assert_eq!(
+                lane.level_bit,
+                self.level_bit(slot),
+                "level bit of slot {slot}"
+            );
+            assert_eq!(unit, self.membership_gate_at(membership).unit);
         }
-        debug_assert_eq!(level_bit, self.level_bit(slot), "level bit of slot {slot}");
-        self.record_membership(membership, level_bit);
-        // One more entry: out of the head's placements while it has any,
-        // which keeps them within the limit less the entries.
-        if self.head_left == 0 {
-            self.entries_base += 1;
-        } else {
-            self.head_left -= 1;
+        // Before the stores through the storage's pointers, which could
+        // otherwise force the count to be loaded again.
+        self.len += 1;
+        // A table with slots has filter units, so `membership.index` is
+        // below their count.
+        debug_assert_ne!(self.membership.region.words, 0);
+        // SAFETY: as above; `&mut self` makes the access exclusive.
+        unsafe {
+            *self.membership_ptr().add(membership.index) =
+                filter::recording(unit, membership.bits, lane.level_bit);
+        }
+        // SAFETY: the caller's lane is a free slot of the storage, so its
+        // entry holds nothing; the entry comes before the control that
+        // makes it live.
+        unsafe {
+            lane.entry
+                .cast::<SlotEntry<K, V>>()
+                .write(SlotEntry { value, key });
+            *lane.ctrl.as_ptr() = key_fingerprint;
         }
     }
 
@@ -161,14 +262,6 @@ where
             .map(|shape| shape.n)
     }
 
-    /// Grows the table if the next insert would exceed the insertion limit.
-    #[inline]
-    fn prepare_vacant_insert(&mut self) {
-        if self.entries() >= self.shape.max_insertions {
-            self.grow_for_next_insert();
-        }
-    }
-
     #[cold]
     #[inline(never)]
     fn grow_for_next_insert(&mut self) {
@@ -178,22 +271,29 @@ where
         self.resize_with_transition(slots, EpochTransition::Growth);
     }
 
-    /// Rebuilds at the same size under a fresh probe seed and walks `key_hash`
+    /// Rebuilds to `slots` under a fresh probe seed and walks `key_hash`
     /// again, returning the new vacancy and filter slot. Out of line so the
     /// insert paths carry one inlined copy of the placement walk, not two.
     #[cold]
     #[inline(never)]
-    fn rebuild_for_placement(&mut self, key_hash: u64) -> (Option<Vacancy>, MembershipSlot) {
-        self.resize_with_transition(self.shape.n, EpochTransition::PlacementRecovery);
+    fn redraw_for_placement(
+        &mut self,
+        slots: usize,
+        key_hash: u64,
+    ) -> (Option<VacantLane<SlotEntry<K, V>>>, MembershipSlot) {
+        self.resize_with_transition(slots, EpochTransition::PlacementRecovery);
         let membership = self.membership_slot(key_hash);
-        let vacancy = self.search_vacancy(self.prf.prepare(key_hash));
-        (vacancy, membership)
+        let lane = self.search_vacancy(self.prf.prepare(key_hash));
+        (lane, membership)
     }
 
-    /// Places a known-absent key whose placement walk found no vacancy. The
-    /// table first rebuilds at the same size under a fresh probe seed,
-    /// which clears tombstones and re-places every survivor, then walks
-    /// again; only a second exhaustion places the key outside its funnel.
+    /// Places a known-absent key whose placement walk found no free slot.
+    ///
+    /// An entry of the walk with the key's full hash is one no redraw can
+    /// separate from it, so the key takes the first free slot outside its
+    /// walk. Otherwise the table redraws its probe seed, rebuilding at the
+    /// same size once and growing with each further draw, and walks again.
+    /// Every draw past the first doubles the table, so the loop ends.
     #[cold]
     #[inline(never)]
     fn place_after_exhausted_walk(
@@ -203,47 +303,69 @@ where
         key_hash: u64,
         mut membership: MembershipSlot,
     ) -> usize {
-        // An epoch that already placed outside its funnels was either rebuilt
-        // for this reason or failed in its own rebuild; another would cost
-        // O(n) per insert without helping.
-        let rebuilt = !self.exceptional_placement;
-        let mut vacancy = None;
-        if rebuilt {
-            (vacancy, membership) = self.rebuild_for_placement(key_hash);
-        }
-        let (vacancy, exceptional) = self.resolve_vacancy(vacancy);
-        // Derived past the rebuild, whose fresh seed changes the fingerprint.
-        let key_fingerprint = self.prf.prepare(key_hash).fingerprint();
-        self.place_new_entry(vacancy, key, value, membership, key_fingerprint);
-        if exceptional {
-            self.set_exceptional_placement(true);
-            if rebuilt {
-                self.epoch.note_placement_recovery();
+        let mut redrawn = false;
+        loop {
+            if self.walk_shares_hash(key_hash) {
+                return self.place_outside_walk(key, value, key_hash, membership, redrawn);
+            }
+            let slots = if redrawn {
+                self.next_growth_slots(self.entries().saturating_add(1))
+                    .expect("capacity overflow")
             } else {
-                // The deletes not yet counted belong to the epoch that ends.
-                self.settle_counts();
-                self.epoch
-                    .start_with_placement_recovery(EpochTransition::PlacementRecovery);
+                self.shape.n
+            };
+            let lane;
+            (lane, membership) = self.redraw_for_placement(slots, key_hash);
+            redrawn = true;
+            if let Some(lane) = lane {
+                // Derived past the redraw, whose seed changes the fingerprint.
+                let key_fingerprint = self.prf.prepare(key_hash).fingerprint();
+                let unit = self.membership_gate_at(membership).unit;
+                // SAFETY: the walk just found the lane, and the unit was
+                // read at the key's filter location, with no write since.
+                unsafe {
+                    self.place_new_entry(lane, key, value, membership, unit, key_fingerprint);
+                }
+                return self.slot_of(lane.ctrl);
             }
         }
-        vacancy.slot
     }
 
-    /// Places a key the caller has proven absent by the placement walk,
-    /// after the growth the table is due. Out of line, so its callers' own
-    /// placement keeps nothing across a call.
-    #[inline(never)]
-    pub(super) fn insert_for_vacant_by_walk(&mut self, key: K, value: V, hash: u64) -> usize {
-        self.prepare_vacant_insert();
-        // Past the growth, which changes the probe seed and the filter
-        // geometry.
-        let probe = self.prf.prepare(hash);
-        let vacancy = self.search_vacancy(probe);
-        let membership = self.membership_slot(hash);
-        let Some(vacancy) = vacancy else {
-            return self.place_after_exhausted_walk(key, value, hash, membership);
-        };
-        self.place_new_entry(vacancy, key, value, membership, probe.fingerprint());
+    /// Places a key whose exhausted walk shares its hash in the first free
+    /// slot anywhere, and counts the placement recovery: in the epoch a
+    /// redraw just started, or in a new one.
+    fn place_outside_walk(
+        &mut self,
+        key: K,
+        value: V,
+        key_hash: u64,
+        membership: MembershipSlot,
+        redrawn: bool,
+    ) -> usize {
+        let vacancy = self.vacancy_outside_walk();
+        let key_fingerprint = self.prf.prepare(key_hash).fingerprint();
+        let unit = self.membership_gate_at(membership).unit;
+        // SAFETY: the search just found the slot free, and the unit was read
+        // at the key's filter location, with no write since.
+        unsafe {
+            self.place_new_entry(
+                self.lane_of(vacancy),
+                key,
+                value,
+                membership,
+                unit,
+                key_fingerprint,
+            );
+        }
+        self.exceptional_placement = true;
+        if redrawn {
+            self.epoch.note_placement_recovery();
+        } else {
+            // The deletes not yet counted belong to the epoch that ends.
+            self.settle_counts();
+            self.epoch
+                .start_with_placement_recovery(EpochTransition::PlacementRecovery);
+        }
         vacancy.slot
     }
 }

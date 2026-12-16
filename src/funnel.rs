@@ -12,6 +12,7 @@ use crate::error::{TryBuildError, TryReserveError};
 use crate::exact::probe::FunnelPrf;
 use crate::hasher::DefaultHashBuilder;
 use crate::raw::arena::{self, Arena, ArenaSlots, SlotEntry};
+use crate::raw::config::{GROUP_SIZE, NARROW_GROUP_SIZE};
 use crate::raw::control::CTRL_TOMBSTONE;
 use crate::raw::hint;
 use crate::raw::iter::OccupiedIndices;
@@ -37,7 +38,7 @@ use shape::FunnelShape;
 use storage::{FlatStorage, FunnelGeneration, FunnelScan};
 
 /// Paper-exact Funnel hashing within each table epoch. Deletion, growth, and
-/// exceptional collision recovery are built-in dynamic-map behavior beyond
+/// collision recovery are built-in dynamic-map behavior beyond
 /// the paper's fixed-size insertion model.
 // Declaration order is layout order: the words the lookup and the common
 // insert read, then the head array, then the rest. The allocator comes
@@ -45,35 +46,37 @@ use storage::{FlatStorage, FunnelGeneration, FunnelScan};
 #[repr(C)]
 pub struct FunnelTable<K, V, S = DefaultHashBuilder, A: Allocator + Clone = Global> {
     storage: FlatStorage<SlotEntry<K, V>>,
-    /// Seeds every probe sequence. A placement-recovery rebuild advances it,
-    /// because survivors of slot-order deletes are skewed toward the buckets
-    /// the old seed left full.
+    /// Seeds every probe sequence. A placement-recovery rebuild redraws it,
+    /// because a walk that found no free slot is an unlucky draw, and the
+    /// survivors of slot-order deletes are skewed toward the buckets the old
+    /// seed left full.
     prf: FunnelPrf,
     /// Cached location of the membership filter tail. Lookups load one word
     /// from it before probing; see [`crate::membership`].
     membership: FilterTail,
+    /// Whether the epoch placed a key outside its walk, which a finished
+    /// resize or insert does only for a key whose walk holds an entry with
+    /// its full hash, or after a resize's best-effort redraw fell through.
+    /// Lookups that miss then scan the table.
     exceptional_placement: bool,
-    /// Whether a key [`Self::first_match`] finds in none of its recorded
-    /// levels may still be present: the buckets have tails, which that scan
-    /// does not read, or the epoch placed a key outside its funnel. Set with
-    /// [`Self::exceptional_placement`], and read alone, by
-    /// [`Self::unmatched_is_absent`].
-    walk_unmatched: bool,
-    /// The lanes of a group that are slots of a head bucket; see
-    /// [`FunnelShape::head_lanes`]. Next to [`Self::head_left`], which the
-    /// head placement reads with it.
-    head_lanes: u64,
-    /// Inserts the head placement may still make: no more than the
-    /// insertion limit less the entry count. Deletes leave it as it is, and
-    /// [`Self::reopen_head`] adds the room they made once it runs out, so
-    /// that placement tests and counts with one word.
-    head_left: usize,
-    /// The levels the first-match lookup and the head placement walk, with
-    /// their addresses in [`Self::storage`]; see [`write_head_levels`](head::write_head_levels).
+    /// Whether an ordinary bucket is wider than a narrow group; see
+    /// [`FunnelShape::wide_bucket`]. Lookups, inserts and the placement walk
+    /// read it before they walk, and take their out-of-line copies over
+    /// such buckets when it is set.
+    wide_bucket: bool,
+    /// Whether such a bucket is one group wider than a narrow one, rather
+    /// than several narrow groups; see [`Self::wide_group`]. In padding the
+    /// layout already holds.
+    wide_group: bool,
+    /// The lanes of a bucket's last group; see [`FunnelShape::last_lanes`].
+    last_lanes: u64,
+    /// The entry count.
+    len: usize,
+    /// The levels the first-match lookup and the placement walk read, with
+    /// their addresses in [`Self::storage`]; see
+    /// [`write_head_levels`](head::write_head_levels).
     /// Rewritten whenever the shape or the storage is replaced.
     head: [HeadLevel<SlotEntry<K, V>>; HEAD_ENTRIES],
-    /// The entry count plus [`Self::head_left`]; see [`Self::entries`].
-    entries_base: usize,
     shape: FunnelShape,
     hash_builder: S,
     reserve_fraction: ReserveFraction,
@@ -82,17 +85,15 @@ pub struct FunnelTable<K, V, S = DefaultHashBuilder, A: Allocator + Clone = Glob
     /// Deletes since the filter last matched the live set, less
     /// [`Self::uncounted_deletes`]; see [`membership::refresh_deletes`](crate::membership::refresh_deletes).
     stale_membership: usize,
-    /// What [`Self::stale_membership`] and [`Self::uncounted_deletes`] lack
-    /// of a bound on the tombstones, modulo the word: the sum of the three
-    /// is the bound. A filter refresh moves its deletes here, a count of the
-    /// tombstones sets the sum to the count, and a placement that takes a
-    /// tombstone's lane leaves it as it is.
-    refreshed_deletes: usize,
-    /// Deletes left before one has to look at the counters: a delete only
-    /// counts this word down, and the first to exhaust it settles the rest.
+    /// A bound on the tombstones less [`Self::uncounted_deletes`], modulo
+    /// the word. Settled deletes add to it, a count of the tombstones sets
+    /// it, and a placement that takes a tombstone's lane leaves it as it is.
+    tombstones: usize,
+    /// Deletes left before the counts must be settled: a delete counts this
+    /// word and the entry count down, and the first to exhaust it settles
+    /// the rest. Armed from [`Self::stale_membership`]; see
+    /// [`Self::settle_armed`].
     settle_left: usize,
-    /// [`Self::settle_left`] as the counts were last settled with it.
-    settle_armed: usize,
     alloc: A,
 }
 
@@ -107,6 +108,16 @@ unsafe impl<K: Send, V: Send, S: Send, A: Allocator + Clone + Send> Send
 unsafe impl<K: Sync, V: Sync, S: Sync, A: Allocator + Clone + Sync> Sync
     for FunnelTable<K, V, S, A>
 {
+}
+
+impl<K, V, S, A: Allocator + Clone> FunnelTable<K, V, S, A> {
+    /// Whether an ordinary bucket is one group wider than a narrow one, so
+    /// a walk reads it through its copy over whole groups. Never on a
+    /// target whose groups are narrow, which then keeps one copy.
+    #[inline]
+    fn wide_group(&self) -> bool {
+        GROUP_SIZE != NARROW_GROUP_SIZE && self.wide_group
+    }
 }
 
 impl<K, V, S, A: Allocator + Clone> fmt::Debug for FunnelTable<K, V, S, A> {
@@ -200,21 +211,28 @@ where
     type Region = FlatStorage<SlotEntry<K, V>>;
 
     fn swap_generation(&mut self, other: &mut FunnelGeneration<K, V>) {
+        // The deletes this generation has yet to count are its own, and
+        // the countdown is armed from its shape.
+        self.settle_counts();
         mem::swap(&mut self.shape, &mut other.shape);
         mem::swap(&mut self.storage, &mut other.storage);
         head::write_head_levels(&mut self.head, &self.shape, &self.storage);
-        self.head_lanes = self.shape.head_lanes();
-        // The deletes this generation has yet to count are its own.
-        self.settle_counts();
-        let entries = mem::replace(&mut other.len, self.entries());
+        self.wide_bucket = self.shape.wide_bucket();
+        self.wide_group = self.shape.wide_group();
+        self.last_lanes = self.shape.last_lanes();
+        mem::swap(&mut self.len, &mut other.len);
+        // The tombstones' share of the stale count goes with it.
+        self.tombstones = self
+            .tombstones
+            .wrapping_sub(self.stale_membership)
+            .wrapping_add(other.stale_membership);
         mem::swap(&mut self.stale_membership, &mut other.stale_membership);
-        self.set_entries(entries);
+        self.arm_settle();
         mem::swap(&mut self.arena, &mut other.arena);
         mem::swap(
             &mut self.exceptional_placement,
             &mut other.exceptional_placement,
         );
-        self.set_exceptional_placement(self.exceptional_placement);
         mem::swap(&mut self.prf, &mut other.prf);
         mem::swap(&mut self.membership, &mut other.membership);
     }
@@ -239,7 +257,7 @@ where
         let probe = self.prf.prepare(key_hash);
         let bucket = level.bucket_of(probe);
         self.storage
-            .prefetch_slot(FunnelShape::head_start(level, bucket));
+            .prefetch_slot(self.shape.bucket_start(level, bucket));
     }
 
     /// Inlined into both rebuild loops: outlining it costs a call per entry
@@ -249,22 +267,26 @@ where
     fn place_unique(&mut self, entry: SlotEntry<K, V>, key_hash: u64) -> bool {
         let probe = self.prf.prepare(key_hash);
         let membership = self.membership_slot(key_hash);
-        // Until the head placements run out an entry goes where the common
-        // insert puts an absent key.
         let unit = self.membership_gate_at(membership).unit;
-        // SAFETY: the unit was read at the key's slot, with no write since.
-        let placed =
-            unsafe { self.place_through_head(&entry.key, &entry.value, membership, unit, probe) };
-        if placed.is_some() {
-            // The table took both.
-            mem::forget(entry);
-            return false;
-        }
         let key_fingerprint = probe.fingerprint();
-        let (vacancy, exceptional) = self.resolve_vacancy(self.search_vacancy(probe));
-        self.place_new_entry(vacancy, entry.key, entry.value, membership, key_fingerprint);
+        let (lane, exceptional) = match self.search_vacancy(probe) {
+            Some(lane) => (lane, false),
+            None => (self.lane_of(self.vacancy_outside_walk()), true),
+        };
+        // SAFETY: the walk or the search just found the lane, and the unit
+        // was read at the key's filter location, with no write since.
+        unsafe {
+            self.place_new_entry(
+                lane,
+                entry.key,
+                entry.value,
+                membership,
+                unit,
+                key_fingerprint,
+            );
+        }
         if exceptional {
-            self.set_exceptional_placement(true);
+            self.exceptional_placement = true;
         }
         exceptional
     }
@@ -385,24 +407,12 @@ where
 
     #[inline]
     fn insert_for_vacant(&mut self, key: K, value: V, vacant: FunnelVacant) -> usize {
-        // An absent key goes where the insert puts one: the first free lane
-        // of the head walk, which is the placement walk's slot, while the
-        // head has placements left.
         let membership = self.membership_slot(vacant.hash);
         let unit = self.membership_gate_at(membership).unit;
-        if self.head_left == 0 {
-            self.reopen_head();
+        match self.try_insert_absent_in_head(key, value, vacant.hash, membership, unit) {
+            Ok(slot) => slot,
+            Err((key, value)) => self.insert_absent(key, value, vacant.hash),
         }
-        let probe = self.prf.prepare(vacant.hash);
-        // SAFETY: slot and unit were read just above, with no write since.
-        let placed = unsafe { self.place_through_head(&key, &value, membership, unit, probe) };
-        if let Some(lane) = placed {
-            // The table took both.
-            mem::forget(key);
-            mem::forget(value);
-            return self.slot_of(lane);
-        }
-        self.insert_for_vacant_by_walk(key, value, vacant.hash)
     }
 
     // Forced inline with the shell's insert: the common insert then runs in
@@ -414,22 +424,19 @@ where
         K: Hash + Eq,
     {
         // A key the filter never recorded is absent, so it needs no duplicate
-        // search. That common insert calls nothing; every other case is the
-        // general insert's.
+        // search. That common insert calls nothing unless it must grow or its
+        // walk leaves the head; every other case is the general insert's.
         let membership = self.membership_slot(hash);
-        let unit = self.membership_gate_at(membership).unit;
-        if !filter::unit_records(unit, membership.bits) {
-            let probe = self.prf.prepare(hash);
-            // SAFETY: slot and unit were read just above, with no write
-            // since.
-            if unsafe { self.place_through_head(&key, &value, membership, unit, probe) }.is_some() {
-                // The table took both.
-                mem::forget(key);
-                mem::forget(value);
-                return None;
+        let gate = self.membership_gate_at(membership);
+        let Some(levels) = gate.recorded() else {
+            if let Err((key, value)) =
+                self.try_insert_absent_in_head(key, value, hash, membership, gate.unit)
+            {
+                self.insert_absent(key, value, hash);
             }
-        }
-        self.insert_general(key, value, hash, membership.index, unit)
+            return None;
+        };
+        self.insert_general(key, value, hash, levels)
     }
 
     // Forced inline with the shell's removal, as the lookups are.
@@ -519,7 +526,7 @@ where
             unreachable!("an empty Funnel shape allocates nothing");
         };
         self.swap_generation(&mut detached);
-        self.refreshed_deletes = 0;
+        self.tombstones = self.stale_membership;
         self.epoch.start(EpochTransition::Clear);
         detached
     }
@@ -630,8 +637,8 @@ where
                 let entry = unsafe { self.storage.take(slot) };
                 // SAFETY: `slot` is in bounds and its value was moved out.
                 unsafe { self.storage.set_control(slot, CTRL_TOMBSTONE) };
-                self.refreshed_deletes = self.refreshed_deletes.wrapping_add(1);
-                self.set_entries(self.entries() - 1);
+                self.tombstones = self.tombstones.wrapping_add(1);
+                self.len -= 1;
                 drop(entry);
             }
         }
@@ -655,12 +662,13 @@ where
         cloned.storage.clone_region_from(&self.storage);
         cloned.epoch = self.epoch;
         cloned.stale_membership = self.stale_membership;
-        cloned.refreshed_deletes = self.refreshed_deletes;
+        cloned.tombstones = self.tombstones;
+        cloned.len = self.len;
         // The uncounted deletes come along: counted here, they land in the
         // clone's own counts.
-        cloned.settle_left = cloned.settle_armed.wrapping_sub(self.uncounted_deletes());
-        cloned.set_entries(self.entries());
-        cloned.set_exceptional_placement(self.exceptional_placement);
+        cloned.settle_left = self.settle_left;
+        cloned.settle_counts();
+        cloned.exceptional_placement = self.exceptional_placement;
         cloned.prf = self.prf;
         // Slots are copied rather than reinserted, so the filter comes with them.
         // SAFETY: each region was laid out for its own table's arena.

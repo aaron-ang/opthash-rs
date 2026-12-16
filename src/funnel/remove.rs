@@ -50,7 +50,6 @@ where
     fn refresh_stale_membership(&mut self) {
         if self.stale_membership > membership::refresh_deletes(self.shape.max_insertions) {
             self.refresh_membership();
-            self.settle_counts();
         }
     }
 
@@ -63,7 +62,7 @@ where
     /// counts pay for a count at one group read each.
     fn cleanup_is_due(&mut self) -> bool {
         let threshold = capacity::tombstone_cleanup_threshold(self.shape.n);
-        if self.refreshed_deletes.wrapping_add(self.stale_membership) <= threshold {
+        if self.tombstones <= threshold {
             return false;
         }
         // SAFETY: the storage holds `shape.slots` initialized control bytes,
@@ -74,7 +73,7 @@ where
             .iter()
             .map(|&control| usize::from(control == CTRL_TOMBSTONE))
             .sum();
-        self.refreshed_deletes = tombstones.wrapping_sub(self.stale_membership);
+        self.tombstones = tombstones;
         tombstones + self.shape.slots / GROUP_SIZE > threshold
     }
 

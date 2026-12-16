@@ -4,21 +4,18 @@ use alloc::boxed::Box;
 
 use super::bucket::{self, CTRL_PADDING};
 use super::filter::OVERFLOW_LEVEL;
+use super::lifecycle::FUNNEL_PROBE_SEED;
 use crate::ReserveFraction;
 use crate::capacity;
 use crate::error::TryReserveError;
 use crate::exact::geometry::{self, PaperConfig};
-use crate::exact::probe::{
-    self, FUNNEL_SPECIAL_FALLBACK_A_BASE, FUNNEL_SPECIAL_FALLBACK_B_BASE,
-    FUNNEL_SPECIAL_PRIMARY_BASE, FunnelPrf, PreparedFastFunnelDomainProbe, PreparedFastFunnelProbe,
-    PreparedProbeRange,
-};
-use crate::raw::config::GROUP_SIZE;
+use crate::exact::probe::{self, FunnelPrf, PreparedFastFunnelProbe};
+use crate::raw::config::{GROUP_SIZE, NARROW_GROUP_SIZE};
 use crate::raw::control::CTRL_EMPTY;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct LevelShape {
-    /// See [`FunnelPrf::ordinary_multiplier`].
+    /// See [`FunnelPrf::chain_multiplier`].
     pub(super) multiplier: u64,
     pub(super) buckets: usize,
     pub(super) offset: usize,
@@ -40,44 +37,90 @@ pub(super) struct FunnelShape {
     pub(super) levels: Box<[LevelShape]>,
     pub(super) loglog_ceiling: usize,
     pub(super) primary_offset: usize,
-    pub(super) primary_range: PreparedProbeRange,
+    pub(super) primary_len: usize,
     pub(super) fallback_offset: usize,
     pub(super) fallback_bucket_width: usize,
-    pub(super) fallback_bucket_range: PreparedProbeRange,
+    pub(super) fallback_bucket_count: usize,
     /// Slots of the storage, padding lanes included; `n` counts the rest.
     pub(super) slots: usize,
 }
 
-// An ordinary level stores the head group of each bucket, one after another,
-// then the tail of each. A bucket's head group is a whole group holding its
-// first lanes, so the group of bucket `b` is group `b` of its level; a
-// bucket no wider than a group pads its head group with lanes that hold
-// `CTRL_PADDING` and no entry, and has no tail. The tail holds the lanes
-// past the first group's worth, packed, so a level has no padding past its
-// head groups.
+// An ordinary level stores its buckets one after another, each as whole
+// groups of `group_lanes` lanes: `bucket_groups` of them, the lanes of the
+// bucket first and the rest of its last group padding, which holds
+// `CTRL_PADDING` and no entry. A bucket's lanes are then its first `beta`
+// slots, and its first group is group `b * bucket_groups` of its level.
 impl FunnelShape {
-    /// The lanes of an ordinary bucket that its head group holds.
+    /// Lanes of each group an ordinary bucket spans; see
+    /// [`bucket::group_lanes`].
     #[inline]
-    pub(super) fn head_width(&self) -> usize {
-        self.beta.min(GROUP_SIZE)
+    pub(super) fn group_lanes(&self) -> usize {
+        bucket::group_lanes(self.beta)
     }
 
-    /// The lanes of an ordinary bucket past its head group.
+    /// Whether an ordinary bucket is wider than a narrow group, so that it
+    /// spans more than one narrow group or one wider group.
     #[inline]
-    pub(super) fn tail_width(&self) -> usize {
-        self.beta - self.head_width()
+    pub(super) fn wide_bucket(&self) -> bool {
+        self.beta > NARROW_GROUP_SIZE
     }
 
-    /// The first slot of bucket `bucket`'s head group in `level`.
+    /// Whether an ordinary bucket is one group wider than a narrow group.
+    /// Never on a target whose groups are narrow ones.
     #[inline]
-    pub(super) fn head_start(level: &LevelShape, bucket: usize) -> usize {
-        level.offset + bucket * GROUP_SIZE
+    pub(super) fn wide_group(&self) -> bool {
+        self.group_lanes() != NARROW_GROUP_SIZE
     }
 
-    /// The first slot of bucket `bucket`'s tail in `level`.
+    /// Whole groups an ordinary bucket spans.
     #[inline]
-    pub(super) fn tail_start(&self, level: &LevelShape, bucket: usize) -> usize {
-        level.offset + level.buckets * GROUP_SIZE + bucket * self.tail_width()
+    pub(super) fn bucket_groups(&self) -> usize {
+        self.beta.div_ceil(self.group_lanes())
+    }
+
+    /// [`Self::bucket_groups`] where the shape's groups are known to be
+    /// `LANES` lanes wide, which folds the division to a shift.
+    #[inline]
+    pub(super) fn bucket_groups_in<const LANES: usize>(&self) -> usize {
+        debug_assert!(self.n == 0 || LANES == self.group_lanes());
+        self.beta.div_ceil(LANES)
+    }
+
+    /// Slots an ordinary bucket spans, padding included. A wide group spans
+    /// the slots of the narrow groups a bucket of its width would, so the
+    /// stride is in narrow groups whatever the shape's groups.
+    #[inline]
+    pub(super) fn bucket_stride(&self) -> usize {
+        const { assert!(GROUP_SIZE <= 2 * NARROW_GROUP_SIZE) };
+        self.beta.div_ceil(NARROW_GROUP_SIZE) * NARROW_GROUP_SIZE
+    }
+
+    /// Control bytes past the slots, each [`CTRL_PADDING`]: one bucket's
+    /// stride and at least one group, so that a bucket scanned from the end
+    /// of the slots, as a head entry that is no level draws, and a group
+    /// scan of the last slots both read padding alone. None without slots.
+    pub(super) fn ctrl_tail(&self) -> usize {
+        if self.slots == 0 {
+            0
+        } else {
+            self.bucket_stride().max(GROUP_SIZE)
+        }
+    }
+
+    /// The slot bits of a group mask that are lanes of an ordinary bucket's
+    /// last group, the rest being its padding. None in a shape without
+    /// slots.
+    pub(super) fn last_lanes(&self) -> u64 {
+        if self.n == 0 {
+            return 0;
+        }
+        bucket::low_lanes(self.beta - (self.bucket_groups() - 1) * self.group_lanes())
+    }
+
+    /// The first slot of bucket `bucket` in `level`.
+    #[inline]
+    pub(super) fn bucket_start(&self, level: &LevelShape, bucket: usize) -> usize {
+        level.offset + bucket * self.bucket_stride()
     }
 }
 
@@ -90,94 +133,41 @@ impl FunnelShape {
             beta: 0,
             loglog_ceiling: 0,
             primary_offset: 0,
-            primary_range: PreparedProbeRange::empty(),
+            primary_len: 0,
             fallback_offset: 0,
             fallback_bucket_width: 0,
-            fallback_bucket_range: PreparedProbeRange::empty(),
+            fallback_bucket_count: 0,
             slots: 0,
         }
-    }
-
-    /// Whether the head placement places in this shape: one with slots
-    /// whose buckets have no tail, so a bucket's head group is all of it.
-    #[inline]
-    pub(super) fn places_through_head(&self) -> bool {
-        self.n != 0 && self.tail_width() == 0
-    }
-
-    /// The slot bits of a group mask that are lanes of a bucket the head
-    /// placement places in, the rest being its padding. None in a shape it
-    /// does not place in.
-    pub(super) fn head_lanes(&self) -> u64 {
-        if !self.places_through_head() {
-            return 0;
-        }
-        bucket::low_lanes(self.beta)
-    }
-
-    /// Entries a table may place through its head.
-    pub(super) fn head_insertions(&self) -> usize {
-        if self.places_through_head() {
-            self.max_insertions
-        } else {
-            0
-        }
-    }
-
-    #[inline]
-    pub(super) fn encode_logical_probe(&self, logical_probe: usize) -> u8 {
-        debug_assert!(logical_probe < self.loglog_ceiling);
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "shape construction validates the counter lane"
-        )]
-        {
-            logical_probe as u8
-        }
-    }
-
-    #[inline]
-    pub(super) fn sample(
-        prepared: &PreparedFastFunnelDomainProbe,
-        logical_probe: u8,
-        range: PreparedProbeRange,
-    ) -> Option<usize> {
-        probe::unbiased_prepared_funnel_probe_index_in_range(
-            prepared,
-            logical_probe,
-            range,
-            probe::RANGE_WORD_CAP,
-        )
-        .ok()
-        .map(|probe| probe.index)
     }
 
     /// Visits primary probes, then alternating fallback bucket slots. The visitor
     /// continues on `None`, accepts on `Some(true)`, and stops on `Some(false)`.
     /// Every visited slot lies inside the primary or fallback array.
+    ///
+    /// The special array's words continue the key's chain under `prf`, the
+    /// oracle the shape's level multipliers come from: one word per primary
+    /// probe after the last level's, then one per fallback choice.
     #[inline]
     pub(super) fn find_special_slot(
         &self,
+        prf: FunnelPrf,
         probe: PreparedFastFunnelProbe,
         mut inspect: impl FnMut(usize) -> Option<bool>,
     ) -> Option<usize> {
-        let primary_probe = probe.prepare_counter_base(FUNNEL_SPECIAL_PRIMARY_BASE);
-        for logical_probe in 0..self.loglog_ceiling {
-            let local = Self::sample(
-                &primary_probe,
-                self.encode_logical_probe(logical_probe),
-                self.primary_range,
-            )?;
-            let slot = self.primary_offset + local;
+        let level_step = prf.level_step();
+        let mut word = probe.chain_word(prf.chain_multiplier(self.levels.len() as u64));
+        for _ in 0..self.loglog_ceiling {
+            let slot = self.primary_offset + probe::reduce_word(word, self.primary_len);
             if let Some(found) = inspect(slot) {
                 return found.then_some(slot);
             }
+            word = word.wrapping_mul(level_step);
         }
 
-        let first_probe = probe.prepare_counter_base(FUNNEL_SPECIAL_FALLBACK_A_BASE);
-        let first_bucket = Self::sample(&first_probe, 0, self.fallback_bucket_range)?;
-        let second_probe = probe.prepare_counter_base(FUNNEL_SPECIAL_FALLBACK_B_BASE);
-        let second_bucket = Self::sample(&second_probe, 0, self.fallback_bucket_range)?;
+        let first_bucket = probe::reduce_word(word, self.fallback_bucket_count);
+        let second_bucket =
+            probe::reduce_word(word.wrapping_mul(level_step), self.fallback_bucket_count);
         for slot_in_bucket in 0..self.fallback_bucket_width {
             for bucket in [first_bucket, second_bucket] {
                 let slot =
@@ -190,28 +180,63 @@ impl FunnelShape {
         None
     }
 
+    /// Sets each level's multiplier to `prf`'s. A shape is built with the
+    /// initial oracle's, which a table under another oracle replaces as it
+    /// installs the shape.
+    pub(super) fn use_prf(&mut self, prf: FunnelPrf) {
+        for (index, level) in self.levels.iter_mut().enumerate() {
+            level.multiplier = prf.chain_multiplier(index as u64);
+        }
+    }
+
     pub(super) fn from_slots(n: usize, reserve: ReserveFraction) -> Result<Self, TryReserveError> {
         Self::try_from_slots(n, reserve).map_err(TryReserveError::from)
     }
 
     /// Writes [`CTRL_PADDING`] to the padding lanes of every ordinary bucket
-    /// and EMPTY to its other lanes.
+    /// and EMPTY to the other lanes of its last group.
     ///
     /// # Safety
     ///
     /// `ctrl_ptr` must be writable for `self.slots` bytes, none of them the
     /// control of an initialized entry.
     pub(super) unsafe fn reset_ordinary_controls(&self, ctrl_ptr: *mut u8) {
-        if self.beta >= GROUP_SIZE {
+        // SAFETY: the caller's contract.
+        unsafe {
+            if self.group_lanes() == NARROW_GROUP_SIZE {
+                self.reset_padding::<NARROW_GROUP_SIZE>(ctrl_ptr);
+            } else {
+                self.reset_padding::<GROUP_SIZE>(ctrl_ptr);
+            }
+        }
+    }
+
+    /// [`Self::reset_ordinary_controls`] in a shape whose buckets span
+    /// groups of `LANES` lanes.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::reset_ordinary_controls`].
+    unsafe fn reset_padding<const LANES: usize>(&self, ctrl_ptr: *mut u8) {
+        debug_assert_eq!(LANES, self.group_lanes());
+        let lanes = self.beta % LANES;
+        if lanes == 0 {
             return;
         }
-        let mut bucket = [CTRL_EMPTY; GROUP_SIZE];
-        bucket[self.beta..].fill(CTRL_PADDING);
-        for start in (0..self.primary_offset).step_by(GROUP_SIZE) {
-            // SAFETY: a bucket narrower than a group is its head group, so
-            // the ordinary levels are whole groups below `primary_offset`,
-            // itself at most `slots`.
-            unsafe { ctrl_ptr.add(start).cast::<[u8; GROUP_SIZE]>().write(bucket) };
+        let mut last = [CTRL_EMPTY; LANES];
+        last[lanes..].fill(CTRL_PADDING);
+        // SAFETY: the ordinary levels are whole buckets below
+        // `primary_offset`, itself at most `slots`, and each bucket ends with
+        // its last group.
+        let write = |start: usize| unsafe { ctrl_ptr.add(start).cast::<[u8; LANES]>().write(last) };
+        let stride = self.bucket_stride();
+        if stride == LANES {
+            // A constant step, which the compiler can unroll.
+            (0..self.primary_offset).step_by(LANES).for_each(write);
+        } else {
+            (stride - LANES..self.primary_offset)
+                .step_by(stride)
+                .for_each(write);
         }
     }
 
@@ -221,22 +246,24 @@ impl FunnelShape {
         }
         let config = PaperConfig::new(n, reserve.exponent()).map_err(|_| ShapeError::Infeasible)?;
         let plan = config.funnel_plan().map_err(|_| ShapeError::Infeasible)?;
-        // A bucket's lanes, or its head group if that holds more.
-        let bucket_slots = plan.beta().max(GROUP_SIZE);
+        // A bucket's lanes and the padding of its last group.
+        let lanes = bucket::group_lanes(plan.beta());
+        let bucket_slots = plan.beta().div_ceil(lanes) * lanes;
         let mut offset = 0_usize;
         let mut unpadded = 0_usize;
         let mut levels = Vec::new();
         levels
             .try_reserve_exact(plan.alpha())
             .map_err(|_| ShapeError::Alloc)?;
-        for (level_index, bucket_count) in plan.ordinary_bucket_counts().enumerate() {
+        let prf = FunnelPrf::new(FUNNEL_PROBE_SEED);
+        let mut multiplier = prf.chain_multiplier(0);
+        for bucket_count in plan.ordinary_bucket_counts() {
             // A draw from no buckets would still name bucket zero.
             if bucket_count == 0 {
                 return Err(ShapeError::Infeasible);
             }
             levels.push(LevelShape {
-                multiplier: FunnelPrf::ordinary_multiplier(level_index as u64)
-                    .ok_or(ShapeError::Infeasible)?,
+                multiplier,
                 buckets: bucket_count,
                 offset,
             });
@@ -249,15 +276,19 @@ impl FunnelShape {
                 .ok_or(ShapeError::Oversize)?;
             // No overflow: at most the padded count above.
             unpadded += bucket_count * plan.beta();
+            multiplier = multiplier.wrapping_mul(prf.level_step());
         }
-        // The head placement walks its levels unchecked.
+        // The placement walk reads the head's levels unchecked.
         if levels.len() <= OVERFLOW_LEVEL {
             return Err(ShapeError::Infeasible);
         }
         let primary_offset = offset;
         let primary_len = plan.special_primary_len();
-        let primary_range =
-            PreparedProbeRange::new(primary_len).map_err(|_| ShapeError::Infeasible)?;
+        let fallback_bucket_count = plan.fallback_bucket_count();
+        // A draw from an empty range would still name index zero.
+        if primary_len == 0 || fallback_bucket_count == 0 {
+            return Err(ShapeError::Infeasible);
+        }
         let fallback_offset = primary_offset
             .checked_add(primary_len)
             .ok_or(ShapeError::Oversize)?;
@@ -268,20 +299,17 @@ impl FunnelShape {
         if slots - (offset - unpadded) != n {
             return Err(ShapeError::Infeasible);
         }
-        let loglog_ceiling =
-            u8::try_from(plan.loglog_ceiling()).map_err(|_| ShapeError::Infeasible)?;
         Ok(Self {
             n,
             max_insertions: config.max_insertions(),
             levels: levels.into_boxed_slice(),
             beta: plan.beta(),
-            loglog_ceiling: usize::from(loglog_ceiling),
+            loglog_ceiling: plan.loglog_ceiling(),
             primary_offset,
-            primary_range,
+            primary_len,
             fallback_offset,
             fallback_bucket_width: plan.fallback_bucket_width(),
-            fallback_bucket_range: PreparedProbeRange::new(plan.fallback_bucket_count())
-                .map_err(|_| ShapeError::Infeasible)?,
+            fallback_bucket_count,
             slots,
         })
     }

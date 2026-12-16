@@ -1,4 +1,4 @@
-use super::config::GROUP_SIZE;
+use super::config::{GROUP_SIZE, NARROW_GROUP_SIZE};
 use super::simd;
 
 /// Bits per slot in [`BitMask`]: 8 for NEON/SWAR-8, 1 elsewhere.
@@ -15,14 +15,20 @@ pub(crate) const BITMASK_SLOT_BIT: u32 = BITMASK_STRIDE - 1;
 #[cfg(not(opthash_scalar_group))]
 pub(crate) const BITMASK_SLOT_BIT: u32 = 0;
 
-/// Zero bits above the last lane of a group mask.
+/// Zero bits above the last lane of a narrow group mask.
 #[allow(clippy::cast_possible_truncation)]
-const BITMASK_UNUSED_BITS: u32 = u64::BITS - GROUP_SIZE as u32 * BITMASK_STRIDE;
+const BITMASK_UNUSED_BITS: u32 = u64::BITS - NARROW_GROUP_SIZE as u32 * BITMASK_STRIDE;
 
-/// The lane a lead walk measures from: the group's last when the backend
-/// leads with the highest match, its first when it leads with the lowest.
+// A lead walk from the last lane measures a group mask from the narrow
+// group's last lane, so a backend that leads from there scans groups no
+// wider than narrow ones.
+const _: () = assert!(!simd::LEADS_FROM_LAST_LANE || GROUP_SIZE == NARROW_GROUP_SIZE);
+
+/// The lane of a narrow group a lead walk measures from: the group's last
+/// when the backend leads with the highest match, its first when it leads
+/// with the lowest.
 pub(crate) const LEAD_ORIGIN: usize = if simd::LEADS_FROM_LAST_LANE {
-    GROUP_SIZE - 1
+    NARROW_GROUP_SIZE - 1
 } else {
     0
 };
@@ -38,8 +44,9 @@ impl BitMask {
     ///
     /// # Safety
     ///
-    /// The mask is a non-empty group mask, or what [`Self::without_lead`]
-    /// leaves of one: each set lane fills its stride from the slot bit.
+    /// The mask is a non-empty group mask of either width, narrow if
+    /// [`simd::LEADS_FROM_LAST_LANE`], or what [`Self::without_lead`] leaves
+    /// of one: each set lane fills its stride from the slot bit.
     #[inline]
     // The stride is one where a group mask holds one bit per slot.
     #[allow(clippy::modulo_one)]
@@ -135,28 +142,17 @@ mod tests {
     #[test]
     fn a_lead_walk_visits_the_matches_from_the_leading_end() {
         const FP: u8 = 0x80 | 7;
-        // One bit of `chosen` per lane. Miri takes the sets of eight lanes,
-        // and repeats each in the upper half of a wider group.
-        let sets = if cfg!(miri) {
-            1 << u8::BITS
-        } else {
-            1_u32 << GROUP_SIZE
-        };
-        for set in 0..sets {
-            let chosen = if cfg!(miri) {
-                set | set << u8::BITS
-            } else {
-                set
-            };
-            let controls: [u8; GROUP_SIZE] = core::array::from_fn(|lane| {
+        // One bit of `chosen` per lane.
+        for chosen in 0..1_u32 << NARROW_GROUP_SIZE {
+            let controls: [u8; NARROW_GROUP_SIZE] = core::array::from_fn(|lane| {
                 if chosen >> lane & 1 == 1 {
                     FP
                 } else {
                     CTRL_EMPTY
                 }
             });
-            // SAFETY: `controls` is one whole group.
-            let mask = unsafe { simd::eq_mask_group(controls.as_ptr(), FP) };
+            // SAFETY: `controls` is one whole narrow group.
+            let mask = unsafe { simd::eq_mask::<NARROW_GROUP_SIZE>(controls.as_ptr(), FP) };
             let mut expected: Vec<usize> = mask.clone().collect();
             if simd::LEADS_FROM_LAST_LANE {
                 expected.reverse();
@@ -164,7 +160,7 @@ mod tests {
             let mut walked = Vec::new();
             let mut matches = mask;
             while matches.0 != 0 {
-                // SAFETY: `matches` is a group mask less lead lanes, and not
+                // SAFETY: `matches` is a narrow group mask less lead lanes, and not
                 // empty.
                 let (lane, entry, rest) = unsafe {
                     (

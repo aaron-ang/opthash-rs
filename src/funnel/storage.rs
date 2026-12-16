@@ -13,7 +13,6 @@ use crate::error::TryReserveError;
 use crate::exact::probe::FunnelPrf;
 use crate::membership::MembershipRegion;
 use crate::raw::arena::{self, Arena, ArenaSlots, SlotEntry};
-use crate::raw::config::GROUP_SIZE;
 use crate::raw::control;
 use crate::raw::iter::OccupiedIndices;
 
@@ -32,11 +31,12 @@ impl FunnelScan {
     pub(super) fn new(shape: &FunnelShape, entries: usize) -> Self {
         let mode = if entries <= shape.slots / 4 {
             FunnelScanMode::Sparse(OccupiedIndices::new())
-        } else if shape.beta < GROUP_SIZE && shape.primary_offset != 0 {
+        } else if shape.bucket_stride() != shape.beta && shape.primary_offset != 0 {
             FunnelScanMode::Dense(DenseScan {
                 next: 0,
                 lane_end: shape.beta,
                 lanes: shape.beta,
+                padding: shape.bucket_stride() - shape.beta,
                 padded_end: shape.primary_offset,
             })
         } else {
@@ -47,15 +47,16 @@ impl FunnelScan {
 }
 
 /// A slot-by-slot scan over the lanes that can hold entries. Below
-/// `padded_end` a bucket's group holds its `lanes` lanes and then padding,
+/// `padded_end` a bucket holds its `lanes` lanes and then `padding` lanes,
 /// so the scan runs to `lane_end`, the end of the current bucket's lanes, and
-/// then steps to the next group; from `padded_end` on it runs to the end of
-/// the slots.
+/// then steps past the padding to the next bucket; from `padded_end` on it
+/// runs to the end of the slots.
 #[derive(Clone, Debug)]
 pub(super) struct DenseScan {
     pub(super) next: usize,
     pub(super) lane_end: usize,
     pub(super) lanes: usize,
+    pub(super) padding: usize,
     pub(super) padded_end: usize,
 }
 
@@ -67,6 +68,7 @@ impl DenseScan {
             next,
             lane_end: slots,
             lanes: 0,
+            padding: 0,
             padded_end: 0,
         }
     }
@@ -99,10 +101,10 @@ pub(super) fn scan_storage<K, V>(
                     }
                 }
             }
-            let group_end = dense.lane_end - dense.lanes + GROUP_SIZE;
-            if group_end < dense.padded_end {
-                dense.next = group_end;
-                dense.lane_end = group_end + dense.lanes;
+            let bucket_end = dense.lane_end + dense.padding;
+            if bucket_end < dense.padded_end {
+                dense.next = bucket_end;
+                dense.lane_end = bucket_end + dense.lanes;
             } else if dense.lane_end < slots {
                 dense.next = dense.padded_end;
                 dense.lane_end = slots;
@@ -196,10 +198,10 @@ unsafe impl<T: Send> Send for FlatStorage<T> {}
 unsafe impl<T: Sync> Sync for FlatStorage<T> {}
 
 // SAFETY: storage is only stamped at offsets carved from an arena laid out by
-// `funnel_layout` with at least `capacity` ctrl bytes (plus group padding) and
+// `funnel_layout` with `capacity` ctrl bytes plus the shape's tail and
 // `capacity` slots, whose ctrl bytes `try_allocate_with_ctrl_zeroed` starts
-// EMPTY, and is re-stamped before that arena is freed. The group of padding
-// bytes past the slots holds `CTRL_PADDING` and is never stamped, and a
+// EMPTY, and is re-stamped before that arena is freed. The tail past the
+// slots, at least a group, holds `CTRL_PADDING` and is never stamped, and a
 // bucket's padding lanes hold the same byte, which is not occupied.
 unsafe impl<T> ArenaSlots<T> for FlatStorage<T> {
     const PADDED_TAIL: bool = true;
@@ -242,7 +244,7 @@ pub(super) fn try_allocate_storage<K, V, A: Allocator>(
     alloc: &A,
 ) -> Result<FunnelStorageBuild<K, V>, TryReserveError> {
     let n = geometry.slots;
-    let shape = funnel_layout::<K, V>(geometry.slots, geometry.n)?;
+    let shape = funnel_layout::<K, V>(geometry)?;
     let arena = Arena::try_allocate_with_ctrl_zeroed(shape.layout, shape.control_bytes, alloc)?;
     // The arena zeroes control bytes only; an empty filter must read as
     // "nothing recorded".
@@ -250,16 +252,13 @@ pub(super) fn try_allocate_storage<K, V, A: Allocator>(
     unsafe { shape.membership.clear::<FilterUnit>(arena.as_ptr()) };
     // SAFETY: the arena holds `geometry.slots` control bytes and no entry.
     unsafe { geometry.reset_ordinary_controls(arena.as_ptr()) };
-    if n != 0 {
-        // SAFETY: an arena with slots holds one group of control bytes past
-        // them, which no slot owns.
-        unsafe {
-            arena
-                .as_ptr()
-                .add(n)
-                .cast::<[u8; GROUP_SIZE]>()
-                .write([CTRL_PADDING; GROUP_SIZE]);
-        }
+    // SAFETY: the arena holds `geometry.ctrl_tail()` control bytes past the
+    // slots, which no slot owns.
+    unsafe {
+        arena
+            .as_ptr()
+            .add(n)
+            .write_bytes(CTRL_PADDING, geometry.ctrl_tail());
     }
     let storage = FlatStorage {
         ctrl_ptr: arena.as_ptr(),
@@ -278,18 +277,16 @@ pub(super) fn try_allocate_storage<K, V, A: Allocator>(
     Ok((arena, storage, membership))
 }
 
-/// Layout of an arena with `slots` slots, `n` of which hold entries.
-pub(super) fn funnel_layout<K, V>(slots: usize, n: usize) -> Result<FunnelLayout, TryReserveError> {
-    let control_bytes = if slots == 0 {
-        0
-    } else {
-        slots
-            .checked_add(GROUP_SIZE)
-            .ok_or(TryReserveError::CapacityOverflow)?
-    };
-    let (base_layout, data_offset) = arena::layout_for_extents::<K, V>(control_bytes, slots)?;
-    // One filter unit an entry.
-    let (layout, membership) = MembershipRegion::extend_words::<FilterUnit>(base_layout, n)?;
+/// Layout of an arena for `shape`: a control byte per slot and the
+/// [tail](FunnelShape::ctrl_tail) past them, an entry per slot, and a filter
+/// unit per entry.
+pub(super) fn funnel_layout<K, V>(shape: &FunnelShape) -> Result<FunnelLayout, TryReserveError> {
+    let control_bytes = shape
+        .slots
+        .checked_add(shape.ctrl_tail())
+        .ok_or(TryReserveError::CapacityOverflow)?;
+    let (base_layout, data_offset) = arena::layout_for_extents::<K, V>(control_bytes, shape.slots)?;
+    let (layout, membership) = MembershipRegion::extend_words::<FilterUnit>(base_layout, shape.n)?;
     Ok(FunnelLayout {
         layout,
         data_offset,
@@ -321,10 +318,11 @@ unsafe impl<K: Sync, V: Sync> Sync for FunnelGeneration<K, V> {}
 impl<K, V> FunnelGeneration<K, V> {
     /// An empty generation for `shape` under `prf`, in a fresh arena.
     pub(super) fn try_allocate<A: Allocator>(
-        shape: FunnelShape,
+        mut shape: FunnelShape,
         prf: FunnelPrf,
         alloc: &A,
     ) -> Result<Self, TryReserveError> {
+        shape.use_prf(prf);
         let (arena, storage, membership) = try_allocate_storage(&shape, alloc)?;
         Ok(Self {
             shape,

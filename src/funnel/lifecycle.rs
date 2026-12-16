@@ -17,10 +17,9 @@ use crate::raw::rebuild;
 
 /// Initial probe seed.
 pub(super) const FUNNEL_PROBE_SEED: u64 = probe::WYHASH_DEFAULT_SECRET[3];
-/// Added to the probe seed by each placement-recovery rebuild. The seed is
-/// added to the key hash ahead of the fold, so a reseed translates every hash
-/// by this step.
-const FUNNEL_RESEED_STEP: u64 = probe::WYHASH_DEFAULT_SECRET[0];
+/// Added to the probe seed by each placement-recovery rebuild, which also
+/// draws the fold multiplier afresh; see [`FunnelPrf::reseeded`].
+pub(super) const FUNNEL_RESEED_STEP: u64 = probe::WYHASH_DEFAULT_SECRET[0];
 
 impl<K, V, S, A> FunnelTable<K, V, S, A>
 where
@@ -37,9 +36,10 @@ where
         let (arena, storage, membership) = storage::try_allocate_storage(&shape, &alloc)?;
         let mut table = Self {
             head: [HeadLevel::UNWRITTEN; HEAD_ENTRIES],
-            entries_base: 0,
-            head_left: 0,
-            head_lanes: shape.head_lanes(),
+            len: 0,
+            wide_bucket: shape.wide_bucket(),
+            wide_group: shape.wide_group(),
+            last_lanes: shape.last_lanes(),
             shape,
             storage,
             reserve_fraction,
@@ -48,17 +48,14 @@ where
             arena,
             epoch: EpochState::initial(),
             exceptional_placement: false,
-            walk_unmatched: false,
             prf: FunnelPrf::new(FUNNEL_PROBE_SEED),
             membership,
             stale_membership: 0,
-            refreshed_deletes: 0,
-            settle_left: 1,
-            settle_armed: 1,
+            tombstones: 0,
+            settle_left: 0,
         };
         head::write_head_levels(&mut table.head, &table.shape, &table.storage);
-        table.set_entries(0);
-        table.set_exceptional_placement(false);
+        table.arm_settle();
         Ok(table)
     }
 
@@ -85,43 +82,74 @@ where
         // entry was dropped.
         unsafe { self.shape.reset_ordinary_controls(self.storage.ctrl_ptr()) };
         self.settle_counts();
-        self.refreshed_deletes = 0;
-        self.set_exceptional_placement(false);
-        // Before the counts, which arm the next settle from the filter's
-        // stale count.
+        self.exceptional_placement = false;
         self.clear_membership();
-        self.set_entries(0);
+        self.tombstones = 0;
+        self.len = 0;
     }
 
     pub(super) fn resize_with_transition(&mut self, slots: usize, transition: EpochTransition) {
         let shape = FunnelShape::from_slots(slots, self.reserve_fraction)
             .expect("compatible Funnel resize geometry");
-        let (padded, n) = (shape.slots, shape.n);
+        let layout = storage::funnel_layout::<K, V>(&shape)
+            .expect("constructed Funnel layout")
+            .layout;
         if self.try_resize_to(shape, transition).is_err() {
-            let layout =
-                storage::funnel_layout::<K, V>(padded, n).expect("constructed Funnel layout");
-            allocator_api2::alloc::handle_alloc_error(layout.layout)
+            allocator_api2::alloc::handle_alloc_error(layout)
         }
     }
 
     /// Moves every entry into fresh storage for `shape`. A placement-recovery
-    /// rebuild also advances the probe seed. Each key is hashed in place
+    /// rebuild also redraws the probe seed. Each key is hashed in place
     /// before its entry is copied, and the old storage is freed only after
-    /// the last copy, so `Err` or a panicking hasher leaves the table intact.
+    /// the last copy, so `Err` or a panicking hasher leaves the table as the
+    /// last finished rebuild left it.
+    ///
+    /// An entry the rebuild places outside its walk without sharing its
+    /// hash with an entry of that walk is one a fresh draw may place, so the
+    /// table redraws: at the same size once, then growing with each further
+    /// draw. A shrink's redraw grows no larger than the slots the table had
+    /// before it. Such a redraw is best-effort: if it would grow past that
+    /// bound or its shape or allocation fails, the committed rebuild stands,
+    /// and lookups reach the displaced entry outside its walk.
     pub(super) fn try_resize_to(
         &mut self,
         shape: FunnelShape,
-        transition: EpochTransition,
+        mut transition: EpochTransition,
     ) -> Result<(), TryReserveError> {
-        let prf = if matches!(transition, EpochTransition::PlacementRecovery) {
+        let mut redraw = transition == EpochTransition::PlacementRecovery;
+        let shrink_bound = (shape.n < self.shape.n).then_some(self.shape.n);
+        let prf = if redraw {
             self.prf.reseeded(FUNNEL_RESEED_STEP)
         } else {
             self.prf
         };
-        let generation = FunnelGeneration::try_allocate(shape, prf, &self.alloc)?;
-        let recovered = rebuild::rebuild(self, generation)?;
-        self.refreshed_deletes = 0;
-        self.epoch.start_epoch(transition, recovered);
-        Ok(())
+        let mut generation = FunnelGeneration::try_allocate(shape, prf, &self.alloc)?;
+        loop {
+            let displaced = rebuild::rebuild(self, generation)?;
+            self.tombstones = self.stale_membership;
+            self.epoch.start_epoch(transition, redraw || displaced);
+            if !displaced || self.displaced_share_hashes() {
+                return Ok(());
+            }
+            let slots = if redraw {
+                self.next_growth_slots(self.entries())
+            } else {
+                Some(self.shape.n)
+            };
+            let next = slots
+                .filter(|&slots| shrink_bound.is_none_or(|bound| slots <= bound))
+                .and_then(|slots| FunnelShape::from_slots(slots, self.reserve_fraction).ok())
+                .and_then(|shape| {
+                    let prf = self.prf.reseeded(FUNNEL_RESEED_STEP);
+                    FunnelGeneration::try_allocate(shape, prf, &self.alloc).ok()
+                });
+            let Some(next) = next else {
+                return Ok(());
+            };
+            generation = next;
+            redraw = true;
+            transition = EpochTransition::PlacementRecovery;
+        }
     }
 }

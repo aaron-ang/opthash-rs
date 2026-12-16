@@ -10,5 +10,5 @@ set -ex
 
 export MIRIFLAGS="${MIRIFLAGS:--Zmiri-strict-provenance}"
 
-cargo +nightly miri nextest run --no-fail-fast "$@"
+cargo +nightly miri nextest run "$@"
 cargo +nightly miri test --doc
